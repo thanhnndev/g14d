@@ -1,6 +1,6 @@
 # Face unlock with the IR camera (Phase 7 research)
 
-Status 2026-12-12: research only, no code, nothing downloaded. Hardware checked on the machine; models, Howdy and prior
+Status 2026-12-12: research only, no code; benchmark models downloaded (section 5). Hardware checked on the machine; models, Howdy and prior
 art from their published docs and source (links below). **No model is chosen yet**: the shortlist in section 3 has to
 be benchmarked on this camera first (false accept / false reject, latency p50/p99), and that needs the downloads in
 section 5.
@@ -265,7 +265,7 @@ should know it applies there too.
    `/etc/pam.d/passwd` would try to re-key the `login` keyring with the new login password and fail (old password ≠
    keyring password). Expected effect: keyring keeps the sealed password; to verify.
 
-## 5. Downloads needed for the benchmark (none done; each needs a yes)
+## 5. Downloads needed for the benchmark
 
 | # | What | From | Size | Licence | Needed for |
 |---|---|---|---|---|---|
@@ -285,7 +285,9 @@ ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0  face_detection
 2b0e941e6f16cc048c20aee0c8e31f569118f65d702914540f7bfdc14048d78a  face_recognition_sface_2021dec_int8.onnx
 ```
 
-Models go under a git-ignored path (e.g. `bench/face/models/`), checked against these hashes.
+Downloaded 2026-12-12 with the user's yes (items 1 and 2) to `~/.local/share/g14d/face/models/` (user-local, outside
+the repo; `*.onnx` is git-ignored). All five files above, including the fp32 `2023mar` YuNet, match these sha256 values
+and sizes. Item 3 (`onnxruntime-cpu`) is installed by the user with `sudo pacman`.
 
 ## 6. Open questions
 

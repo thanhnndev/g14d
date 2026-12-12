@@ -19,3 +19,6 @@ linux-migration-backup/
 /packaging/*/xdna-driver/
 /packaging/*/*.pkg.tar.*
 /packaging/*/*.log
+
+# Model weights: downloaded by the user, never committed
+*.onnx

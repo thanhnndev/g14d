@@ -351,9 +351,9 @@ What this machine has (checked 2026-12-12, read-only):
 - ☐ Enrollment from the CLI (`g14 face enroll`, several angles, glasses on/off), later in the GUI.
 - ☐ Benchmark before choosing models: false-reject rate over ≥100 genuine attempts (light, dark, glasses, angles),
   false-accept against other faces and printed / on-screen photos, time from PAM call to result (p50/p99), CPU vs NPU.
-  Numbers committed under `bench/face/`. Needs the downloads in [face-unlock.md §5](docs/face-unlock.md#5-downloads-needed-for-the-benchmark-none-done-each-needs-a-yes)
-  (YuNet ~0.3 MB, SFace ~49 MB, `onnxruntime-cpu` 7 MiB; optional NC `buffalo_s` 159 MB for comparison): not fetched,
-  waiting for the user's yes.
+  Numbers committed under `bench/face/`. Needs the downloads in [face-unlock.md §5](docs/face-unlock.md#5-downloads-needed-for-the-benchmark)
+  YuNet + SFace downloaded 2026-12-12 to `~/.local/share/g14d/face/models/` (sha256 verified); `onnxruntime-cpu` to be
+  installed by the user; optional NC `buffalo_s` not fetched.
 - ☐ Test each path on the machine: sudo in a terminal, polkit prompt, Noctalia lock screen, greetd login; and that a
   broken camera or service never locks the user out (password still works, no faillock hits).
 

@@ -13,9 +13,9 @@ Last reviewed 2026-12-12.
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
 | NPU bring-up | Plugin rebuilt for XRT 2.25 and loads | `xrt-smi examine` with unlimited memlock | Re-login (`realtime` group not active yet, `ulimit -l` = 8192) |
 | Mic | `Denoiser` trait only | NPU smoke test, then benchmark | NPU bring-up |
-| Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, offline checks in PipeWire | Listen on the real speakers, fixed graph topology, install path | — |
+| Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
-| Daemon / CLI / tray / GUI | `g14 speaker list` / `render` (offline) | Daemon after the speaker chain is stable | — |
+| Daemon / CLI / tray / GUI | `g14 speaker list` / `render` / `controls` / `measured` (offline); GUI toolkits reviewed from docs | Daemon after the speaker chain is stable; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
 
 Nothing is installed on the system by g14d yet. Every speaker test so far ran in an isolated PipeWire filter-chain feeding a
 private null sink.
@@ -107,17 +107,20 @@ and **Game + Performance**.
   - Leveler: stereo-linked 10 ms RMS detector, measured static curve, expander taper to 0 dB at −90 dBFS so silence is
     not lifted, attack/release smoothing in dB. Matches the measured curve within 0.5 dB on steady sines.
   - Limiter: 1.5 ms look-ahead (72 samples at 48 kHz), sliding minimum + moving average; full-scale noise held at the
-    −0.3 dBFS ceiling.
-- ☑ Offline verification in a real PipeWire filter-chain (isolated `pipewire -c filter-chain.conf`, private null sink, the
-  recorder checked to be on its monitor, nothing to the speakers), tones at −20 dBFS against the Windows data:
+    −0.3 dBFS ceiling. `Output level` control (0..1) ramped per sample over 10 ms, used to fade around preset switches.
+- ☑ Offline verification in a real PipeWire filter-chain, rerun with `tools/verify/verify.sh` (isolated
+  `pipewire -c filter-chain.conf`, private null sink removed afterwards, the recorder checked to be on its monitor, nothing
+  to the speakers), tones at −20 dBFS against the Windows data:
 
   | Preset | Mono shape (RMS / max) | Side − mid (RMS / max) | Level steps −60…−1 dBFS at 1 kHz |
   |---|---|---|---|
-  | Dynamic | 0.31 / 0.6 dB | 0.37 / 0.9 dB | within 0.3 dB |
-  | Game + Performance | 0.26 / 0.5 dB | 0.52 / 1.1 dB | within 0.3 dB |
-  | Movie | 0.73 / 1.6 dB | 0.58 / 0.9 dB | not run |
-  | Music | 0.58 dB | 0.02 dB (no widener) | not run |
-  | Voice | 0.46 dB | 0.05 dB (no widener) | not run |
+  | Dynamic | 0.31 / 0.6 dB | 0.37 / 0.9 dB | 0.13 / 0.27 dB |
+  | Game + Performance | 0.26 / 0.5 dB | 0.52 / 1.1 dB | 0.21 / 0.34 dB |
+  | Movie | 0.73 / 1.6 dB | 0.58 / 0.9 dB | 0.09 / 0.14 dB |
+  | Music | 0.58 / 0.9 dB | 0.02 dB (widener bypassed) | 0.07 / 0.14 dB |
+  | Voice | 0.46 / 0.9 dB | 0.05 dB (widener bypassed) | 0.30 / 0.51 dB |
+
+  Same numbers with the fixed graph (`bq_raw` slots) as with the earlier per-preset graph.
 
   Linear columns use flat leveler gains; side − mid is ~1.5 dB lower with the leveler on, because a pure side tone
   comes out of the widener 10 dB louder (the Windows run had mid and side present together).
@@ -128,14 +131,24 @@ and **Game + Performance**.
 - ☐ **Listen on the real speakers** (Dynamic and Game + Performance first) at safe volume, with the user's go-ahead.
   Watch for limiter pumping, harshness from +24 dB leveler boost, and the amps' own protection kicking in.
 - ☐ Measure the Linux speaker path with the same loopback method as on Windows (PipeWire monitor), so curves compare directly.
-- ☐ Level steps through PipeWire for Movie, Music and Voice (only Dynamic and Game + Performance were run).
 - ☐ Replay the full Windows test program (`program2.json`) through the Linux chain and compare every feature, not only
   tones: sweeps per level, speech vs noise, correlation, settle times. Targets ±2 dB (EQ) and ±1 dB (leveler).
 - ☐ Install path: build and install `libg14d_dsp.so` where PipeWire finds it (`LADSPA_PATH` or an absolute plugin path),
   write the config to `~/.config/pipewire/filter-chain.conf.d/` or load it from the daemon, make the virtual sink the default.
 - ☐ Generate one filter-chain preset per profile into `presets/speaker/` (directory is still empty).
-- ☐ Preset switching by changing control values on the running filter (no reload, no dropout); measure the switch.
-  Needs a fixed graph first (see technical debt).
+- ☑ Preset switching on the running filter, no reload. The graph is the same for every preset (10 `bq_raw` EQ slots
+  per channel, 6 on the widener's side signal, widener always present, unused slots identity; Off is a flat set of
+  values). Click-free sequence (`g14 speaker switch <preset>`, what the daemon will send): set the limiter's
+  `Output level` to 0 (the plugin ramps it per sample over 10 ms), wait 60 ms, apply all new values while muted, wait
+  60 ms, ramp back to 1. Measured with `tools/verify/run.sh --switch` on a steady −40 dBFS tone:
+
+  | Switch | One `Props` update (`--switch-hard`) | Fade sequence (`--switch`) |
+  |---|---|---|
+  | Off → Game + Performance | no click (largest step 1.0× the tone's own) | no click (1.0×) |
+  | Game + Performance → Music | mild click (3.3×) | no click (1.0×) |
+  | Gap | none | 115–155 ms of silence |
+
+  Off passes the tone unchanged (−40 → −40 dBFS); after the switch the level settles where Windows measured it.
 - ☐ Measure the chain's latency and CPU cost at the default quantum.
 
 ### Features measured on Windows but not offered yet
@@ -155,14 +168,13 @@ and **Game + Performance**.
 
 ### Technical debt (speakers)
 
-- The graph topology differs between presets (band count, widener present or not), so switching presets today means
-  reloading the filter-chain. Fix: one fixed graph with the maximum band count per stage, unused bands at 0 dB, the
-  widener always present (side gain 0 dB = bypass).
+- The switch's 60 ms waits assume the largest quantum (2048). The daemon can read the running quantum and wait
+  "ramp + 2 blocks" instead, which would shorten the 115–155 ms gap at the default quantum.
+- Runtime switching writes coefficients for 48 kHz (`g14 speaker controls` / `switch`); the daemon must use the graph's
+  actual rate. The initial config carries coefficients for 44.1–192 kHz.
 - The leveler sits after the EQ and widener, so its detector sees EQ'd and widened signal: wide or bass-heavy content
   is levelled slightly harder than the 1 kHz mono measurement. Decide by listening and the full-program replay whether
   to move the detector before the linear part (side-chain) or leave it.
-- The verification scripts (`run.sh`, tone and level-step generators, analysers) only exist in a scratch directory.
-  Move them into `tools/verify/` so every result in this file can be rerun.
 - `fitted.rs` is generated but nothing checks it is current: add a test or CI step that reruns `tools/fit_eq.py` when
   the measurement repo is present and diffs the output. The fit also depends on a sibling checkout of
   `zephyrus-g14-linux-migration`; pin the commit in the generated header.
@@ -188,7 +200,8 @@ Needs the factory ICC files from the Windows backup (`GA403WM_1002_834C419C*.icm
 
 ## Phase 4 — Daemon, CLI, tray
 
-- ◐ `g14` CLI: `g14 speaker list`, `g14 speaker render <preset>` (offline only).
+- ◐ `g14` CLI (offline only): `g14 speaker list`, `render <preset>`, `controls <preset>` (one Props update),
+  `switch <preset>` (click-free fade sequence), `measured <preset>` (Windows gains, used by `tools/verify`).
 - ☐ `g14d` user service (systemd `--user`): owns presets, display rules, mic backend selection; D-Bus API for clients.
   The binary is a stub today.
 - ☐ CLI against the daemon: `g14 speaker set dynamic`, `g14 mic status`, `g14 display rules`.
@@ -197,8 +210,54 @@ Needs the factory ICC files from the Windows backup (`GA403WM_1002_834C419C*.icm
 
 ## Phase 5 — GUI
 
-- ☐ Pick the toolkit by measurement on this laptop: startup time, idle CPU, RSS, 60 fps spectrum cost.
-  Candidates from research: iced 0.14 (current favourite), Slint, GPUI Kit. Rune is too new (first release pending).
+The GUI is a settings window opened now and then; the daemon and the tray (StatusNotifierItem over D-Bus) need no GPU.
+So the toolkit is judged on cost while open and on never waking the NVIDIA GPU, not on idle cost when closed.
+
+Docs review (2026-12-12, docs and web only, nothing built). **Proposal: iced 0.14 on its tiny-skia software renderer;
+runner-up Slint 1.17 on its software renderer.** To be confirmed by the benchmark below.
+
+| | iced 0.14 | Slint 1.17 | GPUI Kit 0.13 (Zed's GPUI) |
+|---|---|---|---|
+| Renderer on Linux | wgpu or tiny-skia (software), `ICED_BACKEND` | Skia, FemtoVG (GL / wgpu), Skia-software, software; `SLINT_BACKEND` | wgpu (Vulkan) only, no documented software fallback |
+| Wakes the NVIDIA GPU? | Not in software mode (inference, to measure); wgpu needs the workaround below | Same as iced | Always Vulkan: needs the workaround |
+| Layer shell (quick panel) | `iced_layershell` (third-party, active) | third-party `layer-shika` only | in upstream GPUI; unverified in the kit's pinned GPUI |
+| Idle | 0.14 redraws only when needed | redraws on property changes | redraws on request (inference); empty wgpu window reported ~100 MB |
+| EQ curve, meters | `canvas` with `Cache` (cached curve, meter redrawn per frame) | `Path` element | best chart API (`Plot`, scales) |
+| Licence for MIT g14d | MIT | Royalty-free 2.0 with an "About Slint" notice, or GPLv3 binaries | Apache-2.0 (unverified) |
+| Maturity | pre-1.0, breaking release ~yearly; COSMIC desktop uses it | stable 1.x, ~quarterly; 1.17 adds `SystemTrayIcon` | fast-moving, pinned to GPUI |
+
+Left out: Rune (still `0.0.0-dev` snapshots), libcosmic (COSMIC-bound, git-only), Dioxus native / Xilem / Freya
+(alpha; Xilem needs GPU compute), egui (workable fallback, non-native look), relm4 / gtk4 (solid fallback with
+`gtk4-layer-shell`, but C stack and GTK 4.16+ defaults to Vulkan).
+
+Why software rendering: **NVIDIA's Vulkan driver wakes the dGPU when any Vulkan instance is created**, even if the app
+then picks the iGPU; loader filters reportedly do not help, only keeping the NVIDIA ICD out of the list does
+(`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json` or `VK_LOADER_DRIVERS_SELECT`). Sources: NVIDIA and
+CachyOS forums, Arch wiki "Vulkan". A software renderer never loads GPU libraries; any GPU-rendered GUI must set that
+variable before it starts. Risk of software rendering: a full 2880×1800 repaint at 60 fps may cost too much CPU if the
+toolkit repaints more than the meter; the benchmark decides.
+
+Possibly better for the quick panel: Noctalia is believed to be Quickshell (Qt/QML) based (unverified); a Noctalia
+plugin talking to the g14d D-Bus API may beat any Rust layer-shell window.
+
+Findings on this laptop:
+
+- The Radeon iGPU (`0000:65:00.0`) is PCI class `0x0380` (display controller), not `0x0300` (VGA). Code that picks
+  "the first VGA device" picks the NVIDIA GPU (`0000:64:00.0`).
+- The NVIDIA GPU is runtime-active at idle: Umbriel and Stremio hold `/dev/nvidia*` open. So "does the GUI wake the
+  dGPU" cannot be read from `runtime_status`; check instead that the GUI process never opens `/dev/nvidia*`.
+  Why Umbriel keeps the dGPU awake is a battery question for the compositor, outside g14d (noted under Open questions).
+
+- ☐ Benchmark iced and Slint (GPUI Kit only if wanted) with the same small window: 6 presets, a 10-band EQ curve
+  (~512 points, log axis) redrawn only when a slider moves, a 60 fps meter on fake data, a 20-row table, dark theme.
+  iced in tiny-skia and wgpu (+ `VK_DRIVER_FILES`) mode, Slint in software and Skia/FemtoVG mode. Measure:
+  - time to first frame; VmRSS after 5 s and VmHWM;
+  - CPU idle with the window open (target < 0.5 %), CPU with the meter at 60 fps at 2880×1800 and at 150 % scale;
+  - dGPU contact: `/proc/<pid>/fd` and `/proc/<pid>/maps` must show no `nvidia`; dGPU `runtime_status` (only
+    meaningful once Umbriel stops holding it);
+  - stripped release binary size, clean build time, one-line rebuild time; fractional scaling at 125 % and 150 %.
+  Downloads needed (rough estimate, ask first): iced ~250–350 crates, ~150–250 MB sources, 1.5–3 GB `target/`;
+  Slint similar (more if Skia fetches prebuilt binaries); GPUI Kit ~500–700 crates, ~400–600 MB, 4–8 GB `target/`.
 - ☐ Settings window: speaker presets with live EQ curve, mic engine and level meter, per-app display rules.
 - ☐ Optional quick panel (layer-shell) or a Noctalia plugin talking to the g14d D-Bus API.
 
@@ -220,3 +279,4 @@ Needs the factory ICC files from the Windows backup (`GA403WM_1002_834C419C*.icm
 - Can Umbriel change ICC / HDR per output at runtime?
 - Do Umbriel / Noctalia support StatusNotifierItem tray and wlr-layer-shell for a quick panel?
 - Is the static fit good enough by ear, or does the adaptive 1–5 kHz behaviour matter on real content?
+- Why does Umbriel keep the NVIDIA GPU open (runtime-active at idle), and what does it cost on battery?

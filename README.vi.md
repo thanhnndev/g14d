@@ -1,0 +1,40 @@
+[English](README.md) | Tiếng Việt
+
+# g14d
+
+Ứng dụng Rust native, gọn nhẹ cho **ASUS ROG Zephyrus G14 2025 (GA403WM)** trên Linux (CachyOS, compositor Umbriel, shell Noctalia).
+
+g14d làm những phần OEM mà Windows có **và asusctl không có**:
+
+| Mảng | g14d làm gì | Trạng thái |
+|---|---|---|
+| Loa | Dựng lại đáp ứng loa Dolby Atmos đã đo (EQ, virtualizer, dialog enhancer, leveler, limiter) bằng PipeWire filter-chain | Nghiên cứu |
+| Mic | Chống ồn thời gian thực; chọn engine bằng benchmark, **ưu tiên thử NPU (XDNA2) trước** | Benchmark |
+| Màn hình | Profile màu theo app: đổi ICC factory của GameVisual và chế độ HDR khi app tương ứng được focus | Nghiên cứu |
+
+Trạng thái: **pre-alpha, chưa dùng được.** Kế hoạch và thứ tự làm nằm trong [ROADMAP.md](ROADMAP.md).
+
+## g14d không làm gì
+
+Điều khiển phần cứng ASUS giữ nguyên ở **[asusctl / asusd](https://gitlab.com/asus-linux/asusctl)**, g14d không viết lại.
+Trên máy này asusctl 6.5 đã có: profile hiệu năng, fan curve 3 quạt, giới hạn sạc, firmware attribute (MUX, tắt dGPU, TGP,
+PPT, panel overdrive, boot sound), đèn bàn phím Aura và lệnh Slash.
+
+g14d chỉ thêm phần ASUS khi đã kiểm tra là asusctl không làm được trên model này. Nếu thiếu, ưu tiên gửi patch cho asusctl.
+
+## Nguyên tắc thiết kế
+
+- **Không có daemon root.** g14d chạy trong phiên người dùng; quyền phần cứng đi qua asusd.
+- **DSP âm thanh chạy trong PipeWire**, không chạy trong g14d. Đổi preset là đổi tham số của filter đang chạy, nên không mất tiếng.
+  Phần PipeWire không có sẵn thì viết thành plugin LADSPA (`g14d-dsp`).
+- **Chọn bằng số đo.** Mọi lựa chọn engine đều được benchmark trên chính máy này trước khi làm mặc định; kết quả nằm trong `bench/`.
+- **Lúc rảnh gần như không tốn tài nguyên.** Daemon ngủ chờ sự kiện; GUI chỉ chạy khi mở.
+- **Không dùng code hay file của Dolby.** Chuỗi xử lý loa dựng lại từ số đo loopback, không dùng binary hay file tuning của Dolby.
+
+## Liên quan
+
+- [zephyrus-g14-linux-migration](https://github.com/thanhnndev/zephyrus-g14-linux-migration): số đo Dolby (19 trạng thái) và nghiên cứu migration.
+
+## License
+
+MIT. Không liên kết với ASUS, Dolby Laboratories, AMD hay Cirrus Logic.

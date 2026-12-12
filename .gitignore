@@ -1,0 +1,13 @@
+/target
+*.wav
+*.flac
+/bench/**/out/
+/bench/**/data/
+*.icm
+*.icc
+
+# Proprietary files from the Windows backup: never commit
+/private/
+*.wmfw
+*.bin
+linux-migration-backup/

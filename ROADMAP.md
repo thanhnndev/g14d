@@ -16,7 +16,7 @@ Last reviewed 2026-12-12.
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14 speaker list` / `render` / `controls` / `measured` (offline); GUI toolkits reviewed from docs | Daemon after the speaker chain is stable; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
-| Face login (IR) | Research only: IR camera found (`/dev/video2`, 640×400 GREY); PAM stacks of greetd / sudo / lock screen read | IR emitter check, design note, model licences | Model + crate downloads (ask first) |
+| Face login (IR) | IR emitter works out of the box (lit/dark alternating frames, 15 fps); design + model survey in [docs/face-unlock.md](docs/face-unlock.md); shortlist YuNet + SFace | Benchmark YuNet + SFace on IR frames (false accept/reject, p50/p99); webcam LED + sunlight checks at the machine | Model downloads + `onnxruntime-cpu` install (ask first) |
 
 Nothing is installed on the system by g14d yet. Every speaker test so far ran in an isolated PipeWire filter-chain feeding a
 private null sink.

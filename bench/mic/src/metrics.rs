@@ -72,7 +72,7 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
 }
 
 /// In-place iterative radix-2 FFT on (re, im).
-fn fft(re: &mut [f64], im: &mut [f64]) {
+pub fn fft(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
     let mut j = 0;
     for i in 1..n {

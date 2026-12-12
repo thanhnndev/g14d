@@ -1,8 +1,8 @@
 # Microphone noise suppression: benchmark design and first numbers
 
-Status 2026-12-12. ROADMAP Phase 1b/1c. **No engine is chosen.** Only delay and CPU cost are measured so far, for the two
-engines already installed on this machine (RNNoise, WebRTC NS). Quality needs speech, and there is no speech on this
-machine yet: it needs the user's own recordings and/or downloads listed at the end, each waiting for a yes.
+Status 2026-12-12. ROADMAP Phase 1b/1c. **No engine is chosen.** Delay and CPU cost are measured for RNNoise, WebRTC NS,
+GTCRN and DTLN; DNSMOS scoring works. Quality needs speech, and there is no speech on this machine yet: it needs the
+user's own recordings and/or the remaining downloads listed at the end, each waiting for a yes.
 
 The NPU route is parked until an ONNX model runs on the NPU ([npu-onnx.md](npu-onnx.md)). Every candidate below is
 measured on the CPU first; NPU variants become an extra column later.
@@ -20,10 +20,25 @@ target/release/g14d-bench-mic noise          # noise-only attenuation (synthetic
 target/release/g14d-bench-mic timing         # per-frame cost + PipeWire-quantum simulation
 target/release/g14d-bench-mic eval --clean c.wav (--noise n.wav --snr 0,5,10,20 | --noisy y.wav) [--channel 0|1|mix] [--out dir]
 target/release/g14d-bench-mic run --engine rnnoise --in x.wav --out y.wav [--channel 0|1|mix]
+target/release/g14d-bench-mic real --in rec.wav [--channel 0|1|mix] [--out dir]   # every engine, scored by DNSMOS
+target/release/g14d-bench-mic dnsmos a.wav b.wav ...
+target/release/g14d-bench-mic probe gtcrn/gtcrn.onnx                              # model inputs/outputs
 ```
 
+The ONNX engines and DNSMOS need `./fetch-models.sh` (pinned commits, sha256-checked, ~5.3 MB, into git-ignored
+`data/models/`) and `ORT_DYLIB_PATH` pointing at a full ONNX Runtime ≥ 1.20 (see "ONNX Runtime" below).
+
 - Engines today: `passthrough` (harness check), `rnnoise` (system `librnnoise` 0.2, FFI), `webrtc-ns-{low,moderate,high,veryhigh}`
-  (system `webrtc-audio-processing-1` 1.3 through a 40-line C++ shim, `bench/mic/shim/`; NS only, no HPF/AGC/AEC).
+  (system `webrtc-audio-processing-1` 1.3 through a 40-line C++ shim, `bench/mic/shim/`; NS only, no HPF/AGC/AEC),
+  `gtcrn`, `gtcrn-simple`, `dtln` (ONNX, CPU EP, one thread).
+- The 16 kHz models are wrapped as 48 kHz engines: 97-tap linear-phase FIR 48k→16k (passband to ~7 kHz, 1 ms delay),
+  a FIFO to the model's hop, the model with the upstream streaming DSP ported to Rust (GTCRN: `stream/gtcrn_stream.py`,
+  STFT 512 / hop 256 / sqrt-Hann, three caches; DTLN: `real_time_processing_onnx.py`, block 512 / shift 128, two stages),
+  a FIFO back, and the same FIR 16k→48k. Consequence: **everything above ~7.6 kHz is removed**, so these engines turn the
+  48 kHz mic into a wideband (16 kHz) one. That is part of what DNSMOS and listening judge.
+- The ports have not been compared sample by sample with the upstream Python (that needs upstream's test WAVs or a Python
+  stack, neither fetched). Evidence they are right so far: measured delay equals the computed one to the sample, and
+  both models raise SI-SDR by ~8 dB on a synthetic 0 dB mix (smoke test, not reported as quality).
 - Everything runs mono at 48 kHz in 10 ms frames (480 samples). The internal mic is stereo; `--channel` picks 0, 1 or the
   mean. Which one is better is itself a measurement on the real recordings (the two capsules may differ).
 - Inputs at other rates are resampled with the harness's own Kaiser-sinc resampler (48k→10k→48k round trip: 64 dB SI-SDR).
@@ -35,7 +50,7 @@ target/release/g14d-bench-mic run --engine rnnoise --in x.wav --out y.wav [--cha
 | SI-SDR (dB) | yes | implemented (`metrics.rs`); selftest: pink noise at N dB SNR gives N ± 0.05 dB |
 | STOI (0..1) | yes | implemented after Taal 2011 / pystoi layout; selftest: STOI(x,x)=1, falls with SNR. **Not yet cross-checked against pystoi** (download 6) |
 | PESQ (WB, MOS-LQO) | yes | not implemented (ITU-T P.862 reference code). Planned through the Python `pesq` package for measurement only (download 6) |
-| DNSMOS P.835 (SIG, BAK, OVRL) | **no** | the only automatic score for the user's real recordings. Needs the ONNX models (download 4) |
+| DNSMOS P.835 (SIG, BAK, OVRL) + P.808 | **no** | the only automatic score for the user's real recordings. ☑ ported from `dnsmos_local.py` (`dnsmos.rs`). P.835 takes raw 16 kHz audio, so it is exact up to resampling; P.808 needs a librosa mel spectrogram, re-implemented and not cross-checked. Smoke test: synthetic voiced signal BAK 3.68, same at 0 dB pink SNR BAK 1.18, after RNNoise 3.51 |
 | Blind ABX listening | no | the user, on the processed files from `run`/`eval --out` |
 | Algorithmic latency | — | measured by cross-correlation (`latency`), not taken from papers |
 | Frame adapter latency | — | computed and checked by simulation (`timing`) |
@@ -91,18 +106,30 @@ multiple of 480 (e.g. `node.latency = 480/48000`) makes it 0. To be confirmed in
 
 ## First numbers (CPU, synthetic signals; delay and cost only)
 
-Raw output, conditions and versions: [bench/mic/results/2026-12-12-cpu-rnnoise-webrtc.md](../bench/mic/results/2026-12-12-cpu-rnnoise-webrtc.md)
-(Performance profile, AC, governor `performance`, one pinned core).
+Raw output, conditions and versions: [2026-12-12-cpu-rnnoise-webrtc.md](../bench/mic/results/2026-12-12-cpu-rnnoise-webrtc.md),
+[2026-12-12-cpu-onnx-gtcrn-dtln.md](../bench/mic/results/2026-12-12-cpu-onnx-gtcrn-dtln.md) (Performance profile, AC,
+governor `performance`, one pinned core; ONNX Runtime 1.23.2 CPU EP, one thread).
 
-| Engine | Algorithmic latency (measured) | + adapter at power-of-two quantum | p50 / p99 per 10 ms frame | CPU, % of one core | Pink noise −45 dBFS | Fan-like (tonal) −45 dBFS |
-|---|---|---|---|---|---|---|
-| RNNoise 0.2 | **959 samples, 20.0 ms** | +9.3 ms | 43 / 50 µs | 0.44 % | −67 dB | −22 dB |
-| WebRTC NS (all 4 levels) | **335 samples, 7.0 ms** | +9.3 ms | 7.7 / 9.3 µs | 0.08 % | −9 / −15 / −20 / −23 dB | −8 / −14 / −20 / −22 dB |
+| Engine | Algorithmic latency (measured) | + adapter at power-of-two quantum | p50 / p99 per 10 ms frame | CPU, % of one core | Pink −45 dBFS | Fan-like (tonal) −45 dBFS | Pink −30 dBFS |
+|---|---|---|---|---|---|---|---|
+| RNNoise 0.2 | **959 samples, 20.0 ms** | +9.3 ms | 43 / 50 µs | 0.44 % | −67 dB | −22 dB | −80 dB |
+| WebRTC NS (low / moderate / high / very high) | **335 samples, 7.0 ms** | +9.3 ms | 7.7 / 9.3 µs | 0.08 % | −9 / −15 / −20 / −23 dB | −8 / −14 / −20 / −22 dB | −9 / −15 / −20 / −22 dB |
+| GTCRN (`gtcrn.onnx`; `gtcrn_simple` same output) | **1536 samples, 32.0 ms** (incl. 2 ms resampling) | +9.3 ms | 382 / 436 µs (one call per 16 ms) | 2.5 % | −9 dB | −9 dB | −20 dB |
+| DTLN | **1536 samples, 32.0 ms** (incl. 2 ms resampling) | +9.3 ms | 139 / 266 µs (one call per 8 ms) | 1.7 % | −9 dB | −9 dB | −29 dB |
+
+The 32 ms of the two 16 kHz models splits into 2 ms of resampling, a hop FIFO of 6 ms (DTLN) or 14 ms (GTCRN), because
+160-sample blocks at 16 kHz do not divide their 128 / 256-sample hops, and a model window of 24 ms (DTLN) or 16 ms
+(GTCRN). A wrapper that feeds the model at its own hop (384 or 768 samples at 48 kHz) would save the FIFO part; to
+measure live.
 
 What this says, and what it does not:
 
-- Both are far below any deadline: the worst callback at quantum 64 (1.33 ms budget) was 76 µs for RNNoise. Cost will
-  not decide between these two; it will matter for DeepFilterNet3.
+- All four are far below any deadline: the worst callback at quantum 64 (1.33 ms budget) was 76 µs for RNNoise and
+  615 µs for GTCRN (about half the budget, with ORT allocating per call). Cost will not decide between them on AC; it
+  matters for battery and for DeepFilterNet3. GTCRN costs more than DTLN here despite far fewer parameters: per-call
+  ONNX Runtime overhead dominates such a small graph. Worth re-measuring with bound I/O buffers.
+- The neural models remove much less of quiet (−45 dBFS) stationary noise than RNNoise or WebRTC at high levels, and more
+  at −30 dBFS: their behaviour depends on input level, so the user's real gain setting matters for the comparison.
 - RNNoise's delay is twice the 10 ms often quoted for it; measured here on the installed 0.2 library
   (cross-correlation peak 0.99, harness passthrough measures 0).
 - RNNoise all but gates broadband stationary noise, but removes only 22 dB of a tonal fan-like signal (180 Hz blade tone
@@ -116,40 +143,50 @@ What this says, and what it does not:
 |---|---|---|---|---|---|---|
 | RNNoise | `rnnoise` 0.2 (pacman, pulled in by Telegram): `librnnoise.so`, header, built-in model | BSD-3-Clause | 48 kHz, 480-sample frames | built into the library | FFI to system lib (as in the bench), or the pure-Rust `nnnoiseless` crate (not in the cargo cache; ports the original RNNoise model, not 0.2's) | ◐ delay + cost measured |
 | WebRTC NS (+AGC, +AEC) | `webrtc-audio-processing-1` 1.3 (pacman, required by `pipewire-audio`); PipeWire's `libspa-aec-webrtc.so` + `module-echo-cancel` | BSD-3-Clause | 48 kHz (3-band split internally), 10 ms | DSP, no model | C++ shim (as in the bench) or PipeWire's `module-echo-cancel` as its own node. Only candidate with echo cancellation: likely AEC in front of whichever NS wins | ◐ NS delay + cost measured; AEC not yet (needs `13-speech-echo`) |
-| GTCRN | nothing | MIT ([Xiaobin-Rong/gtcrn](https://github.com/Xiaobin-Rong/gtcrn)) | 16 kHz → resample 48k↔16k both ways | ~48k params; streaming ONNX `stream/onnx_models/gtcrn_simple.onnx` 535 190 B, `gtcrn.onnx` 352 084 B | `ort` + ONNX Runtime CPU (see below); resampler + STFT in Rust | ⚠ download 1 |
+| GTCRN | models fetched 2026-12-12 (`fetch-models.sh`) | MIT ([Xiaobin-Rong/gtcrn](https://github.com/Xiaobin-Rong/gtcrn)) | 16 kHz → resample 48k↔16k both ways | ~48k params; streaming ONNX `stream/onnx_models/gtcrn_simple.onnx` 535 190 B, `gtcrn.onnx` 352 084 B | `ort` + ONNX Runtime CPU (see below); resampler + STFT in Rust (done in the bench) | ◐ delay + cost measured |
 | DeepFilterNet3 | nothing | MIT OR Apache-2.0 ([Rikorose/DeepFilterNet](https://github.com/Rikorose/DeepFilterNet)) | 48 kHz | `models/DeepFilterNet3_onnx.tar.gz` 7 983 136 B; low-latency variant `DeepFilterNet3_ll_onnx.tar.gz` 36 359 660 B | upstream `deep_filter` crate (`libDF`, tract) or its prebuilt LADSPA plugin; porting its DSP to `ort` is real work | ⚠ download 3 |
-| DTLN | nothing | MIT ([breizhn/DTLN](https://github.com/breizhn/DTLN)) | 16 kHz → resample | two ONNX stages: `pretrained_model/model_1.onnx` 1 458 237 B + `model_2.onnx` 2 510 010 B | `ort` + ONNX Runtime CPU; two sessions per block, LSTM states carried | ⚠ download 2 |
+| DTLN | models fetched 2026-12-12 | MIT ([breizhn/DTLN](https://github.com/breizhn/DTLN)) | 16 kHz → resample | two ONNX stages: `pretrained_model/model_1.onnx` 1 458 237 B + `model_2.onnx` 2 510 010 B | `ort` + ONNX Runtime CPU; two sessions per block, LSTM states carried (done in the bench) | ◐ delay + cost measured |
 | `noise-suppression-for-voice` (werman) | not installed | **GPL-3.0** | 48 kHz | RNNoise inside | not a separate candidate: it is RNNoise plus a VAD gate as a LADSPA/LV2 plugin; GPL-3.0 code cannot be linked into the MIT binary | dropped |
 
 Latency figures in the upstream READMEs (e.g. DTLN's 32 ms block / 8 ms shift, DeepFilterNet's ~40 ms with look-ahead)
 are not repeated as results: each gets measured by `latency` like the two above.
 
-**ONNX Runtime for the benchmark, without a download:** the cargo cache already has `ort`/`ort-sys` `2.0.0-rc.9`, and a
-throw-away crate with `ort = { version = "=2.0.0-rc.9", default-features = false, features = ["load-dynamic", "ndarray"] }`
-resolves and builds fully offline. A full ONNX Runtime **1.32** already exists on disk as Microsoft Edge's private copy,
-`/opt/microsoft/msedge/libonnxruntime.so` (13 MB, exports `OrtGetApiBase`). Pointing `ORT_DYLIB_PATH` at it is enough to
-benchmark GTCRN, DTLN and DNSMOS on the CPU. It is a benchmark-only trick, never a shipping dependency: for shipping,
-Arch `extra/onnxruntime-cpu` 1.29 (MIT, 6.97 MiB download, 25.6 MiB installed) is a system install and the user's call.
+**ONNX Runtime.** The cargo cache already had `ort`/`ort-sys` `2.0.0-rc.9`; the bench uses it with `load-dynamic`, built
+offline. The runtime library itself is chosen with `ORT_DYLIB_PATH`:
 
-## Download list (nothing fetched; each needs a yes)
+- Microsoft Edge's private `/opt/microsoft/msedge/libonnxruntime.so` (ORT 1.32) does **not** work: it is a reduced build
+  and none of the six models loads (no kernels for `Pow`(7), `LSTM`(7), `Sqrt`(6), `ReduceMax`(12)).
+- The numbers above used a full **ONNX Runtime 1.23.2** (`libonnxruntime.so.1.23.2`, 22 MB) that already sat on this
+  disk in another local project, loaded read-only. Benchmark-only; nothing of it is copied into this repo.
+- For shipping (or to reproduce on a clean machine): Arch `extra/onnxruntime-cpu` 1.29 (MIT, 6.97 MiB download, 25.6 MiB
+  installed, plus `cpuinfo` 0.1 MiB) is a system install and the user's call; or `ort`'s own `download-binaries`.
+
+## Download list (each needs a yes)
+
+Items 1, 2 and 4 were approved and fetched on 2026-12-12 (sizes and sha256 as listed in `fetch-models.sh`). The rest
+are still open.
 
 | # | What | From | Size | Licence | Unblocks |
 |---|---|---|---|---|---|
-| 1 | GTCRN streaming ONNX: `gtcrn_simple.onnx`, `gtcrn.onnx` | github.com/Xiaobin-Rong/gtcrn, `main`, `stream/onnx_models/` | 0.89 MB | MIT | GTCRN on CPU (later the NPU column) |
-| 2 | DTLN ONNX: `model_1.onnx`, `model_2.onnx` | github.com/breizhn/DTLN, `master`, `pretrained_model/` | 3.97 MB | MIT | DTLN on CPU |
+| 1 ☑ | GTCRN streaming ONNX: `gtcrn_simple.onnx`, `gtcrn.onnx` | github.com/Xiaobin-Rong/gtcrn, `main`, `stream/onnx_models/` | 0.89 MB | MIT | GTCRN on CPU (later the NPU column) |
+| 2 ☑ | DTLN ONNX: `model_1.onnx`, `model_2.onnx` | github.com/breizhn/DTLN, `master`, `pretrained_model/` | 3.97 MB | MIT | DTLN on CPU |
 | 3a | DeepFilterNet3 prebuilt LADSPA: `libdeep_filter_ladspa-0.5.6-x86_64-unknown-linux-gnu.so` | github.com/Rikorose/DeepFilterNet release `v0.5.6` | 52.7 MB | MIT OR Apache-2.0 | DFN3 in the bench (loaded with `dlopen`) and in an isolated filter-chain. A prebuilt binary that would be executed |
 | 3b | *or* DeepFilterNet3 ONNX: `models/DeepFilterNet3_onnx.tar.gz` | same repo, `main` | 7.98 MB | MIT OR Apache-2.0 | DFN3 through `ort`, after porting its feature/deep-filter DSP (days, not hours) |
-| 4 | DNSMOS P.835 + P.808: `DNSMOS/DNSMOS/sig_bak_ovr.onnx`, `DNSMOS/DNSMOS/model_v8.onnx` | github.com/microsoft/DNS-Challenge, `master` | 1.38 MB | CC-BY-4.0 (repository) | quality scores on the real recordings |
+| 4 ☑ | DNSMOS P.835 + P.808: `DNSMOS/DNSMOS/sig_bak_ovr.onnx`, `DNSMOS/DNSMOS/model_v8.onnx` | github.com/microsoft/DNS-Challenge, `master` | 1.38 MB | CC-BY-4.0 (repository) | quality scores on the real recordings |
 | 5 | VCTK-DEMAND test set: `clean_testset_wav.zip`, `noisy_testset_wav.zip`, `testset_txt.zip` | Edinburgh DataShare, doi:10.7488/ds/2117 | 147.18 + 162.68 + 0.43 MB | page's "End-user Licence" (to be read before use) | clean speech for set (1), paired set (2) |
 | 6 | Python reference metrics in a throw-away `uv` venv under the scratch dir (not system-wide): `numpy`, `scipy`, `pesq`, `pystoi` | PyPI | about 50–60 MB of wheels (exact sizes shown by `uv` before install; `pesq` may build from source) | BSD / BSD / MIT wrapper around ITU-T P.862 code / MIT | PESQ, and cross-checking the Rust STOI |
 
-Not needed now: a newer `ort`, `onnxruntime-cpu` (Edge's copy covers the benchmark), `nnnoiseless` (only if a
+Optional, small: upstream test WAVs to check the Rust ports sample by sample against the Python output —
+GTCRN `stream/test_wavs/mix.wav` + `enh_stream.wav` (same repo; size to be read before fetching).
+
+Not needed now: a newer `ort`, `onnxruntime-cpu` (a full 1.23.2 already on disk covers the benchmark), `nnnoiseless` (only if a
 pure-Rust RNNoise is wanted for shipping), the DFN3 low-latency model (only if DFN3 wins on quality but loses on delay).
 
 ## Next steps
 
-1. With the user's recordings 00–03: gain/clipping check, fan noise attenuation per engine (no download needed).
-2. With downloads 1, 2, 4: GTCRN and DTLN engines through `ort` + Edge's runtime, DNSMOS on all processed real recordings.
+1. With the user's recordings: gain/clipping check (00–03), then `real --in` on 10–13 → DNSMOS table for every engine
+   (no download needed any more), plus listening to the `--out` files.
+2. ☑ GTCRN and DTLN engines, DNSMOS scorer (2026-12-12).
 3. With 5 (+6): reference metrics table; STOI cross-check.
 4. With 3a or 3b: DeepFilterNet3.
 5. Live latency: wrap the leading engine(s) as a LADSPA plugin in `g14d-dsp` and measure end-to-end in an isolated

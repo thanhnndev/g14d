@@ -12,7 +12,7 @@ Last reviewed 2026-12-12.
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
 | NPU bring-up | `xrt-smi examine` sees `NPU Strix` (aie2p 6x8, FW 1.1.2.64); `xrt-smi validate` passes (no-op round trip ~52 µs warm) | ONNX on the NPU from Rust, dispatch latency p50/p99 | Ryzen AI SDK (Vitis AI EP) not downloaded yet ([plan](docs/npu-onnx.md)) |
-| Mic | `Denoiser` trait; `bench/mic` harness; RNNoise + WebRTC NS delay and CPU measured ([plan](docs/mic-benchmark.md)) | Quality numbers: user's recordings, then GTCRN / DTLN / DFN3 / DNSMOS | Model + dataset downloads (ask first); NPU column parked until ONNX runs on the NPU |
+| Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN; DNSMOS scorer ([plan](docs/mic-benchmark.md)) | Quality numbers on the user's own recordings (DNSMOS + listening) | User's recordings; DFN3 / VCTK-DEMAND / PESQ downloads (ask first); NPU column parked until ONNX runs on the NPU |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14 speaker list` / `render` / `controls` / `measured` (offline); GUI toolkits reviewed from docs | Daemon after the speaker chain is stable; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
@@ -65,9 +65,9 @@ variants become an extra column. Design, first numbers and download questions: [
 
 | Candidate | Runs on | Note | CPU bench |
 |---|---|---|---|
-| GTCRN | NPU, CPU | 48K params, ONNX, streaming variant, 16 kHz (needs resampling), MIT | ⚠ model download (0.9 MB) |
+| GTCRN | NPU, CPU | 48K params, ONNX, streaming variant, 16 kHz (needs resampling), MIT | ◐ measured: 32.0 ms delay, 2.5 % of a core |
 | DeepFilterNet3 | NPU (if ops map), CPU | 48 kHz, Rust implementation, heavier, MIT/Apache-2.0 | ⚠ download (LADSPA 52.7 MB or ONNX 8 MB) |
-| DTLN | NPU, CPU | LSTM; likely partial CPU fallback on NPU, MIT | ⚠ model download (4 MB) |
+| DTLN | NPU, CPU | LSTM; likely partial CPU fallback on NPU, MIT | ◐ measured: 32.0 ms delay, 1.7 % of a core |
 | RNNoise | CPU | system `librnnoise` 0.2 (installed); `nnnoiseless` is the pure-Rust option | ◐ measured: 20.0 ms delay, 0.44 % of a core |
 | WebRTC NS + AGC + AEC | CPU | built into PipeWire `module-echo-cancel`; the only one with echo cancellation | ◐ NS measured: 7.0 ms delay, 0.08 % of a core |
 
@@ -85,11 +85,11 @@ NPU variants are quantized (BF16 / INT8) and checked for ops silently falling ba
     noise floor first).
 - ◐ Metrics:
   - Quality with reference: PESQ (☐, needs download), STOI (◐ implemented, cross-check vs pystoi pending), SI-SDR (☑).
-  - Quality without reference: DNSMOS on the real recordings (⚠ model download); blind ABX listening (☐).
+  - Quality without reference: DNSMOS on the real recordings (◐ scorer ported, waits for recordings); blind ABX listening (☐).
   - Latency: algorithmic latency (☑ measured by cross-correlation) + measured end-to-end through PipeWire, at the default
     quantum (1024) and a low one (☐). Found: 480-sample engines need +448 samples (9.3 ms) of adapter delay at every
     power-of-two quantum; a quantum that is a multiple of 480 removes it (to confirm live).
-  - Cost: CPU % of one core, p99 time per frame, missed deadlines (◐ offline, RNNoise + WebRTC), battery power draw (☐).
+  - Cost: CPU % of one core, p99 time per frame, missed deadlines (◐ offline: RNNoise, WebRTC, GTCRN, DTLN), battery power draw (☐).
 - ☐ Publish `bench/mic/RESULTS.md` with the table and the decision.
 
 ### 1d. Integration

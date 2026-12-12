@@ -1,4 +1,5 @@
 //! Engines under test, each behind `g14d_denoise::Denoiser`. Mono, 48 kHz, 10 ms frames.
+use crate::onnx_engines::{Dtln, Gtcrn, Wrap16};
 use g14d_denoise::Denoiser;
 use std::ffi::c_void;
 
@@ -139,6 +140,9 @@ pub const NAMES: &[&str] = &[
     "webrtc-ns-moderate",
     "webrtc-ns-high",
     "webrtc-ns-veryhigh",
+    "gtcrn",
+    "gtcrn-simple",
+    "dtln",
 ];
 
 pub fn make(name: &str) -> Option<Box<dyn Denoiser>> {
@@ -149,6 +153,9 @@ pub fn make(name: &str) -> Option<Box<dyn Denoiser>> {
         "webrtc-ns-moderate" => Box::new(WebrtcNs::new(1)),
         "webrtc-ns-high" => Box::new(WebrtcNs::new(2)),
         "webrtc-ns-veryhigh" => Box::new(WebrtcNs::new(3)),
+        "gtcrn" => Box::new(Wrap16::new(Gtcrn::new("gtcrn/gtcrn.onnx"))),
+        "gtcrn-simple" => Box::new(Wrap16::new(Gtcrn::new("gtcrn/gtcrn_simple.onnx"))),
+        "dtln" => Box::new(Wrap16::new(Dtln::new())),
         _ => return None,
     })
 }

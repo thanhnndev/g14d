@@ -1,8 +1,12 @@
 //! `g14d-bench-mic`: offline benchmark of microphone noise-suppression engines.
 //! See docs/mic-benchmark.md for the design and what each number means.
 #![allow(clippy::chunks_exact_to_as_chunks)]
+mod dnsmos;
+mod dsp;
 mod engines;
 mod metrics;
+mod onnx;
+mod onnx_engines;
 mod signals;
 mod wav;
 
@@ -315,6 +319,35 @@ fn cmd_run(a: &[String]) {
     wav::write_mono_f32(&PathBuf::from(arg(a, "--out").expect("--out")), RATE, &y).unwrap();
 }
 
+/// Every engine on one real recording, scored by DNSMOS (no reference exists).
+fn cmd_real(a: &[String]) {
+    let path = arg(a, "--in").expect("--in");
+    let x = load_mono48(path, arg(a, "--channel").unwrap_or("0"));
+    let out = arg(a, "--out").map(PathBuf::from);
+    let mut d = dnsmos::Dnsmos::new();
+    println!("DNSMOS P.835 (SIG, BAK, OVRL; 1–5, higher is better) and P.808, {path}\n");
+    println!("| engine | SIG | BAK | OVRL | P.808 | 9 s segments |");
+    println!("|---|---|---|---|---|---|");
+    for name in NAMES {
+        let mut e = make(name).unwrap();
+        let y = run_all(e.as_mut(), &x);
+        let s = d.score(&y, RATE);
+        let label = if *name == "passthrough" {
+            "unprocessed"
+        } else {
+            name
+        };
+        println!(
+            "| {label} | {:.3} | {:.3} | {:.3} | {:.3} | {} |",
+            s.sig, s.bak, s.ovrl, s.p808, s.segments
+        );
+        if let Some(dir) = &out {
+            std::fs::create_dir_all(dir).unwrap();
+            wav::write_mono_f32(&dir.join(format!("{name}.wav")), RATE, &y).unwrap();
+        }
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a.first().map(String::as_str) {
@@ -324,6 +357,23 @@ fn main() {
         Some("noise") => cmd_noise(),
         Some("eval") => cmd_eval(&a),
         Some("run") => cmd_run(&a),
+        Some("real") => cmd_real(&a),
+        Some("dnsmos") => {
+            let mut d = dnsmos::Dnsmos::new();
+            for f in &a[1..] {
+                let w = wav::read(&PathBuf::from(f)).unwrap();
+                let s = d.score(&w.channels[0], w.rate);
+                println!(
+                    "{f}: SIG {:.3} BAK {:.3} OVRL {:.3} P808 {:.3} ({} segments)",
+                    s.sig, s.bak, s.ovrl, s.p808, s.segments
+                );
+            }
+        }
+        Some("probe") => {
+            for m in &a[1..] {
+                onnx::probe(m);
+            }
+        }
         Some("gen-synth") => {
             // Synthetic WAVs to smoke-test `eval` end to end. Not speech; numbers from them mean nothing.
             let d = PathBuf::from(arg(&a, "--out").expect("--out"));
@@ -339,6 +389,8 @@ fn main() {
                 "usage: g14d-bench-mic selftest | latency | timing [--seconds N] | noise\n\
                  \x20      | eval --clean c.wav (--noise n.wav [--snr 0,5,10,20] | --noisy y.wav) [--channel 0|1|mix] [--out dir]\n\
                  \x20      | run --engine NAME --in x.wav --out y.wav [--channel 0|1|mix]\n\
+                 \x20      | real --in rec.wav [--channel 0|1|mix] [--out dir]   (all engines, DNSMOS)\n\
+                 \x20      | dnsmos a.wav b.wav ...   | probe model.onnx ...\n\
                  engines: {NAMES:?}"
             );
             std::process::exit(2);

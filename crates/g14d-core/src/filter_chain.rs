@@ -1,16 +1,21 @@
-//! Render a [`SpeakerChain`] as a PipeWire `libpipewire-module-filter-chain` config (SPA-JSON).
+//! Render the speaker chain as a PipeWire `libpipewire-module-filter-chain` config (SPA-JSON), and the control values
+//! that switch a running chain from one preset to another.
 //!
-//! Graph:
+//! The graph is the same for every preset, so a preset is only a set of control values: switching presets is a
+//! `Props` update on the running filter, with no reload and no dropout.
 //!
 //! ```text
-//! L ─► eq_l_0 … eq_l_n ─┬─► mid  (½L + ½R) ──────────────────────────────┬─► out_l (M + S') ─┐
-//! R ─► eq_r_0 … eq_r_n ─┴─► side (g·½L − g·½R) ─► ms_0 … ms_k ─► (S') ───┴─► out_r (M − S') ─┴─► leveler ─► limiter
+//! L ─► eq_l_0 … eq_l_9 ─┬─► mid  (½L + ½R) ───────────────────────────────┬─► out_l (M + S') ─┐
+//! R ─► eq_r_0 … eq_r_9 ─┴─► side (g·L − g·R) ─► ms_0 … ms_5 ─► (S') ──────┴─► out_r (M − S') ─┴─► leveler ─► limiter
 //! ```
 //!
-//! The mid/side widener exists only for states with a virtualizer. Linear stages use PipeWire builtins (`bq_*`,
-//! `mixer`, `copy`); the leveler and limiter are the LADSPA plugins from `g14d-dsp`.
+//! Every biquad slot is a `bq_raw` node, whose coefficients can change at runtime, so a slot can be a shelf in one
+//! preset and a peak in another. Unused slots hold identity coefficients. Without a virtualizer the side gain is ½, which
+//! makes `out_l = L` and `out_r = R`. Linear stages are PipeWire builtins; the leveler and limiter are the LADSPA plugins
+//! from `g14d-dsp`.
 
-use crate::biquad::Band;
+use crate::biquad::{Band, Coeffs};
+use crate::measured::LEVELS_DBFS;
 use crate::preset::SpeakerChain;
 use std::fmt::Write as _;
 
@@ -31,6 +36,8 @@ pub mod dsp {
     pub const ATTACK: &str = "Attack s";
     pub const RELEASE: &str = "Release s";
     pub const CEILING: &str = "Ceiling dBFS";
+    /// Limiter output level, 0..1, ramped inside the plugin; used to fade out and in around a preset switch.
+    pub const OUTPUT_LEVEL: &str = "Output level";
 }
 
 /// Where the processed audio goes and what the virtual sink is called.
@@ -55,7 +62,21 @@ impl Target {
     }
 }
 
+/// Biquad slots per channel for the EQ. `tools/fit_eq.py` fits at most this many bands.
+pub const EQ_SLOTS: usize = 10;
+/// Biquad slots on the side signal of the widener.
+pub const WIDENER_SLOTS: usize = 6;
+/// Graph rates the initial `bq_raw` coefficients are given for; PipeWire picks the closest to the graph rate.
+pub const CONFIG_RATES: [u32; 5] = [44_100, 48_000, 88_200, 96_000, 192_000];
+
 const CHANNELS: [&str; 2] = ["l", "r"];
+const IDENTITY: Coeffs = Coeffs {
+    b0: 1.0,
+    b1: 0.0,
+    b2: 0.0,
+    a1: 0.0,
+    a2: 0.0,
+};
 
 fn q(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
@@ -65,94 +86,241 @@ fn port(node: &str, p: &str) -> String {
     q(&format!("{node}:{p}"))
 }
 
-fn band_node(out: &mut String, name: &str, b: &Band) {
+fn eq_node(c: &str, i: usize) -> String {
+    format!("eq_{c}_{i}")
+}
+
+fn ms_node(i: usize) -> String {
+    format!("ms_{i}")
+}
+
+/// Coefficients for `slots` biquads: the bands, then identity.
+///
+/// # Panics
+/// If there are more bands than slots (the fit tool and the tests keep them within the limit).
+fn slot_coeffs(bands: &[Band], slots: usize, sample_rate: f64) -> Vec<Coeffs> {
+    assert!(
+        bands.len() <= slots,
+        "{} bands do not fit in {slots} slots",
+        bands.len()
+    );
+    let mut out: Vec<Coeffs> = bands.iter().map(|b| b.coeffs(sample_rate)).collect();
+    out.resize(slots, IDENTITY);
+    out
+}
+
+/// Gain of the `side` mixer: ½ for a bypassed widener.
+fn side_gain(chain: &SpeakerChain) -> f64 {
+    0.5 * chain
+        .widener
+        .as_ref()
+        .map_or(1.0, |w| 10f64.powf(w.gain_db / 20.0))
+}
+
+fn widener_bands(chain: &SpeakerChain) -> &[Band] {
+    chain.widener.as_ref().map_or(&[], |w| &w.bands)
+}
+
+/// One control port value, addressed as `node:port` like PipeWire's filter-chain `Props`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Control {
+    pub name: String,
+    pub value: f64,
+}
+
+/// Every control value of the graph for a chain at a graph rate: biquad coefficients, mixer gains, leveler and limiter.
+pub fn controls(chain: &SpeakerChain, sample_rate: f64) -> Vec<Control> {
+    let mut out = Vec::new();
+    let mut push = |name: String, value: f64| out.push(Control { name, value });
+    let biquad = |push: &mut dyn FnMut(String, f64), node: &str, k: &Coeffs| {
+        for (p, v) in [
+            ("b0", k.b0),
+            ("b1", k.b1),
+            ("b2", k.b2),
+            ("a0", 1.0),
+            ("a1", k.a1),
+            ("a2", k.a2),
+        ] {
+            push(format!("{node}:{p}"), v);
+        }
+    };
+    for c in CHANNELS {
+        for (i, k) in slot_coeffs(&chain.eq, EQ_SLOTS, sample_rate)
+            .iter()
+            .enumerate()
+        {
+            biquad(&mut push, &eq_node(c, i), k);
+        }
+    }
+    let g = side_gain(chain);
+    push("side:Gain 1".into(), g);
+    push("side:Gain 2".into(), -g);
+    for (i, k) in slot_coeffs(widener_bands(chain), WIDENER_SLOTS, sample_rate)
+        .iter()
+        .enumerate()
+    {
+        biquad(&mut push, &ms_node(i), k);
+    }
+    let lev = &chain.leveler;
+    for (level, gain) in LEVELS_DBFS.iter().zip(lev.gain_db) {
+        push(
+            format!("leveler:{}", dsp::leveler_gain_port(*level)),
+            f64::from(gain),
+        );
+    }
+    push(format!("leveler:{}", dsp::ATTACK), f64::from(lev.attack_s));
+    push(
+        format!("leveler:{}", dsp::RELEASE),
+        f64::from(lev.release_s),
+    );
+    push(
+        format!("limiter:{}", dsp::CEILING),
+        f64::from(chain.limiter_ceiling_dbfs),
+    );
+    push(format!("limiter:{}", dsp::OUTPUT_LEVEL), 1.0);
+    out
+}
+
+/// Wait after asking the limiter to fade out, before touching anything upstream: the plugin's 10 ms ramp plus two
+/// blocks at the largest quantum on this machine (2048 frames = 42.7 ms at 48 kHz), since a `Props` update only lands
+/// at the next block.
+pub const FADE_WAIT_MS: u32 = 60;
+/// Wait after applying the new values before fading back in, so filter transients decay while muted.
+pub const SETTLE_WAIT_MS: u32 = 60;
+
+/// One `Props` update and how long to wait before the next one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchStep {
+    pub controls: Vec<Control>,
+    pub wait_ms: u32,
+}
+
+fn output_level(value: f64) -> Control {
+    Control {
+        name: format!("limiter:{}", dsp::OUTPUT_LEVEL),
+        value,
+    }
+}
+
+/// Click-free preset switch on a running filter: fade the output out in the limiter, apply the new values while
+/// muted, fade back in. Biquad coefficients and mixer gains jump at a block boundary, which clicks on a loud signal;
+/// the limiter's output ramp is per sample, so the jump happens in silence.
+pub fn switch_steps(chain: &SpeakerChain, sample_rate: f64) -> Vec<SwitchStep> {
+    let mut values = controls(chain, sample_rate);
+    for c in &mut values {
+        if c.name.ends_with(dsp::OUTPUT_LEVEL) {
+            c.value = 0.0;
+        }
+    }
+    vec![
+        SwitchStep {
+            controls: vec![output_level(0.0)],
+            wait_ms: FADE_WAIT_MS,
+        },
+        SwitchStep {
+            controls: values,
+            wait_ms: SETTLE_WAIT_MS,
+        },
+        SwitchStep {
+            controls: vec![output_level(1.0)],
+            wait_ms: 0,
+        },
+    ]
+}
+
+/// The `Props` param that applies `controls` to the running filter, for `pw-cli set-param <id> Props '<this>'` on the
+/// filter's capture node.
+pub fn props_json(controls: &[Control]) -> String {
+    let mut s = String::from("{ params = [");
+    for c in controls {
+        let _ = write!(s, " {} {}", q(&c.name), c.value);
+    }
+    s.push_str(" ] }");
+    s
+}
+
+fn raw_node(out: &mut String, name: &str, bands: &[Band], slot: usize, slots: usize) {
+    let mut coeffs = String::new();
+    for rate in CONFIG_RATES {
+        let k = slot_coeffs(bands, slots, f64::from(rate))[slot];
+        let _ = write!(
+            coeffs,
+            "{{ rate = {rate} b0 = {} b1 = {} b2 = {} a0 = 1.0 a1 = {} a2 = {} }} ",
+            k.b0, k.b1, k.b2, k.a1, k.a2
+        );
+    }
     let _ = writeln!(
         out,
-        "          {{ type = builtin name = {name} label = {label} control = {{ \"Freq\" = {f:.2} \"Q\" = {q:.4} \"Gain\" = {g:.2} }} }}",
-        label = b.kind.label(),
-        f = b.freq_hz,
-        q = b.q,
-        g = b.gain_db,
+        "          {{ type = builtin name = {name} label = bq_raw config = {{ coefficients = [ {coeffs}] }} }}"
     );
 }
 
-/// Render the full `context.modules` block for a chain.
+fn mixer(out: &mut String, name: &str, g1: f64, g2: f64) {
+    let _ = writeln!(
+        out,
+        "          {{ type = builtin name = {name} label = mixer control = {{ \"Gain 1\" = {g1} \"Gain 2\" = {g2} }} }}"
+    );
+}
+
+/// Render the full `context.modules` block with `chain` as the initial preset.
 pub fn render(chain: &SpeakerChain, target: &Target) -> String {
-    let bands = &chain.eq;
     let mut nodes = String::new();
     let mut links: Vec<(String, String)> = Vec::new();
     let mut inputs = Vec::new();
 
-    // Per-channel EQ. `pre[c]` is the port carrying channel c after it.
-    let mut pre = Vec::new();
+    // Per-channel EQ.
     for c in CHANNELS {
-        if bands.is_empty() {
-            let name = format!("in_{c}");
-            let _ = writeln!(
-                nodes,
-                "          {{ type = builtin name = {name} label = copy }}"
-            );
-            inputs.push(port(&name, "In"));
-            pre.push(port(&name, "Out"));
-            continue;
-        }
-        for (i, b) in bands.iter().enumerate() {
-            let name = format!("eq_{c}_{i}");
-            band_node(&mut nodes, &name, b);
+        for i in 0..EQ_SLOTS {
+            raw_node(&mut nodes, &eq_node(c, i), &chain.eq, i, EQ_SLOTS);
             if i == 0 {
-                inputs.push(port(&name, "In"));
+                inputs.push(port(&eq_node(c, 0), "In"));
             } else {
-                links.push((port(&format!("eq_{c}_{}", i - 1), "Out"), port(&name, "In")));
+                links.push((port(&eq_node(c, i - 1), "Out"), port(&eq_node(c, i), "In")));
             }
         }
-        pre.push(port(&format!("eq_{c}_{}", bands.len() - 1), "Out"));
     }
+    let pre = CHANNELS.map(|c| port(&eq_node(c, EQ_SLOTS - 1), "Out"));
 
-    // Mid/side widener. `post[c]` is the port feeding the leveler.
-    let mut post = pre.clone();
-    if let Some(w) = &chain.widener {
-        let g = 0.5 * 10f64.powf(w.gain_db / 20.0);
-        let mixer = |nodes: &mut String, name: &str, g1: f64, g2: f64| {
-            let _ = writeln!(
-                nodes,
-                "          {{ type = builtin name = {name} label = mixer control = {{ \"Gain 1\" = {g1:.6} \"Gain 2\" = {g2:.6} }} }}"
-            );
-        };
-        mixer(&mut nodes, "mid", 0.5, 0.5);
-        mixer(&mut nodes, "side", g, -g);
-        for node in ["mid", "side"] {
-            links.push((pre[0].clone(), port(node, "In 1")));
-            links.push((pre[1].clone(), port(node, "In 2")));
-        }
-        let mut side_out = port("side", "Out");
-        for (i, b) in w.bands.iter().enumerate() {
-            let name = format!("ms_{i}");
-            band_node(&mut nodes, &name, b);
-            links.push((side_out, port(&name, "In")));
-            side_out = port(&name, "Out");
-        }
-        mixer(&mut nodes, "out_l", 1.0, 1.0);
-        mixer(&mut nodes, "out_r", 1.0, -1.0);
-        for node in ["out_l", "out_r"] {
-            links.push((port("mid", "Out"), port(node, "In 1")));
-            links.push((side_out.clone(), port(node, "In 2")));
-        }
-        post = vec![port("out_l", "Out"), port("out_r", "Out")];
+    // Mid/side widener, always present (bypassed by its control values when a preset has none).
+    let g = side_gain(chain);
+    mixer(&mut nodes, "mid", 0.5, 0.5);
+    mixer(&mut nodes, "side", g, -g);
+    for node in ["mid", "side"] {
+        links.push((pre[0].clone(), port(node, "In 1")));
+        links.push((pre[1].clone(), port(node, "In 2")));
+    }
+    let mut side_out = port("side", "Out");
+    for i in 0..WIDENER_SLOTS {
+        raw_node(
+            &mut nodes,
+            &ms_node(i),
+            widener_bands(chain),
+            i,
+            WIDENER_SLOTS,
+        );
+        links.push((side_out, port(&ms_node(i), "In")));
+        side_out = port(&ms_node(i), "Out");
+    }
+    mixer(&mut nodes, "out_l", 1.0, 1.0);
+    mixer(&mut nodes, "out_r", 1.0, -1.0);
+    for node in ["out_l", "out_r"] {
+        links.push((port("mid", "Out"), port(node, "In 1")));
+        links.push((side_out.clone(), port(node, "In 2")));
     }
 
     // Leveler and limiter (stereo-linked LADSPA plugins from g14d-dsp).
     let lev = &chain.leveler;
     let mut lev_controls = String::new();
-    for (level, gain) in crate::measured::LEVELS_DBFS.iter().zip(lev.gain_db.iter()) {
+    for (level, gain) in LEVELS_DBFS.iter().zip(lev.gain_db.iter()) {
         let _ = write!(
             lev_controls,
-            "{} = {gain:.2} ",
+            "{} = {gain} ",
             q(&dsp::leveler_gain_port(*level))
         );
     }
     let _ = write!(
         lev_controls,
-        "{} = {:.3} {} = {:.3}",
+        "{} = {} {} = {}",
         q(dsp::ATTACK),
         lev.attack_s,
         q(dsp::RELEASE),
@@ -166,14 +334,15 @@ pub fn render(chain: &SpeakerChain, target: &Target) -> String {
     );
     let _ = writeln!(
         nodes,
-        "          {{ type = ladspa name = limiter plugin = {p} label = {l} control = {{ {c} = {v:.2} }} }}",
+        "          {{ type = ladspa name = limiter plugin = {p} label = {l} control = {{ {c} = {v} {o} = 1.0 }} }}",
         p = q(dsp::PLUGIN),
         l = q(dsp::LIMITER_LABEL),
         c = q(dsp::CEILING),
         v = chain.limiter_ceiling_dbfs,
+        o = q(dsp::OUTPUT_LEVEL),
     );
-    links.push((post[0].clone(), port("leveler", dsp::IN_L)));
-    links.push((post[1].clone(), port("leveler", dsp::IN_R)));
+    links.push((port("out_l", "Out"), port("leveler", dsp::IN_L)));
+    links.push((port("out_r", "Out"), port("leveler", dsp::IN_R)));
     links.push((port("leveler", dsp::OUT_L), port("limiter", dsp::IN_L)));
     links.push((port("leveler", dsp::OUT_R), port("limiter", dsp::IN_R)));
     let outputs = [port("limiter", dsp::OUT_L), port("limiter", dsp::OUT_R)];
@@ -181,7 +350,7 @@ pub fn render(chain: &SpeakerChain, target: &Target) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# Generated by g14d from measured state `{}`. Do not edit: regenerate instead.",
+        "# Generated by g14d, initial preset `{}`. Do not edit: regenerate instead.",
         chain.label
     );
     let _ = writeln!(out, "context.modules = [");
@@ -270,17 +439,49 @@ mod tests {
         depth == 0
     }
 
+    fn all_chains() -> Vec<SpeakerChain> {
+        SpeakerPreset::ALL
+            .into_iter()
+            .map(SpeakerPreset::chain_or_flat)
+            .collect()
+    }
+
+    /// Topology of a config: node names and labels, and links, without any values.
+    fn topology(conf: &str) -> Vec<String> {
+        conf.lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                if l.starts_with("{ type =") {
+                    let name = l.split("name = ").nth(1)?.split_whitespace().next()?;
+                    let label = l.split("label = ").nth(1)?.split_whitespace().next()?;
+                    Some(format!("node {name} {label}"))
+                } else if l.starts_with("{ output =")
+                    || l.starts_with("inputs")
+                    || l.starts_with("outputs")
+                {
+                    Some(l.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     #[test]
     fn every_preset_renders_a_consistent_graph() {
-        for p in SpeakerPreset::ALL {
-            let Some(chain) = p.chain() else { continue };
+        for chain in all_chains() {
             let conf = render(&chain, &Target::ga403wm_speakers());
-            assert!(balanced(&conf), "{p:?}: unbalanced braces\n{conf}");
+            assert!(
+                balanced(&conf),
+                "{}: unbalanced braces\n{conf}",
+                chain.label
+            );
             let names = node_names(&conf);
             for r in referenced_nodes(&conf) {
                 assert!(
                     names.contains(&r),
-                    "{p:?}: link to undefined node {r}\n{conf}"
+                    "{}: link to undefined node {r}",
+                    chain.label
                 );
             }
             assert!(conf.contains(dsp::LEVELER_LABEL) && conf.contains(dsp::LIMITER_LABEL));
@@ -289,12 +490,101 @@ mod tests {
     }
 
     #[test]
-    fn widener_only_when_measured() {
+    fn every_preset_has_the_same_graph() {
         let t = Target::ga403wm_speakers();
-        let dynamic = render(&SpeakerPreset::Dynamic.chain().unwrap(), &t);
-        assert!(dynamic.contains("name = side") && dynamic.contains("name = out_r"));
-        let music = render(&SpeakerPreset::Music.chain().unwrap(), &t);
-        assert!(!music.contains("mixer"));
+        let chains = all_chains();
+        let first = topology(&render(&chains[0], &t));
+        assert!(first.len() > 2 * EQ_SLOTS + WIDENER_SLOTS);
+        for c in &chains[1..] {
+            assert_eq!(
+                topology(&render(c, &t)),
+                first,
+                "{} changes the graph",
+                c.label
+            );
+        }
+    }
+
+    #[test]
+    fn every_preset_sets_the_same_controls() {
+        let names = |c: &SpeakerChain| -> Vec<String> {
+            controls(c, 48_000.0).into_iter().map(|c| c.name).collect()
+        };
+        let chains = all_chains();
+        let first = names(&chains[0]);
+        for c in &chains[1..] {
+            assert_eq!(names(c), first, "{}", c.label);
+        }
+        // Every control addresses a node of the graph.
+        let conf = render(&chains[0], &Target::ga403wm_speakers());
+        let nodes = node_names(&conf);
+        for n in &first {
+            assert!(nodes.contains(n.split(':').next().unwrap()), "{n}");
+        }
+    }
+
+    #[test]
+    fn fitted_chains_fit_the_slots() {
+        for c in all_chains() {
+            assert!(c.eq.len() <= EQ_SLOTS, "{}", c.label);
+            assert!(widener_bands(&c).len() <= WIDENER_SLOTS, "{}", c.label);
+        }
+    }
+
+    #[test]
+    fn off_is_a_pass_through() {
+        let flat = controls(&SpeakerChain::flat(), 48_000.0);
+        let get = |n: &str| flat.iter().find(|c| c.name == n).unwrap().value;
+        for node in ["eq_l_0", "eq_r_9", "ms_0", "ms_5"] {
+            assert_eq!(get(&format!("{node}:b0")), 1.0);
+            assert_eq!(get(&format!("{node}:a1")), 0.0);
+        }
+        // side gain ½: out_l = M + S = L, out_r = M − S = R.
+        assert_eq!(get("side:Gain 1"), 0.5);
+        assert_eq!(get("side:Gain 2"), -0.5);
+        assert_eq!(get("leveler:Gain at -40 dBFS"), 0.0);
+    }
+
+    #[test]
+    fn music_bypasses_the_widener() {
+        let c = controls(&SpeakerPreset::Music.chain().unwrap(), 48_000.0);
+        let get = |n: &str| c.iter().find(|c| c.name == n).unwrap().value;
+        assert_eq!(get("side:Gain 1"), 0.5);
+        assert_eq!(get("ms_0:b0"), 1.0, "music: widener slots are identity");
+        let d = controls(&SpeakerPreset::Dynamic.chain().unwrap(), 48_000.0);
+        let get = |n: &str| d.iter().find(|c| c.name == n).unwrap().value;
+        assert_ne!(get("ms_0:b0"), 1.0, "dynamic: widener bands are set");
+    }
+
+    #[test]
+    fn switch_fades_out_applies_muted_then_fades_in() {
+        let steps = switch_steps(&SpeakerPreset::Music.chain().unwrap(), 48_000.0);
+        let level = |s: &SwitchStep| {
+            s.controls
+                .iter()
+                .find(|c| c.name == "limiter:Output level")
+                .map(|c| c.value)
+        };
+        assert_eq!(steps.len(), 3);
+        assert_eq!(level(&steps[0]), Some(0.0));
+        assert_eq!(steps[0].controls.len(), 1, "fade-out changes nothing else");
+        assert!(steps[0].wait_ms >= FADE_WAIT_MS);
+        assert_eq!(level(&steps[1]), Some(0.0), "new values are applied muted");
+        assert_eq!(
+            steps[1].controls.len(),
+            controls(&SpeakerChain::flat(), 48_000.0).len()
+        );
+        assert_eq!(level(&steps[2]), Some(1.0));
+        assert_eq!(steps[2].controls.len(), 1);
+    }
+
+    #[test]
+    fn props_json_lists_name_value_pairs() {
+        let j = props_json(&[Control {
+            name: "side:Gain 1".into(),
+            value: 0.5,
+        }]);
+        assert_eq!(j, r#"{ params = [ "side:Gain 1" 0.5 ] }"#);
     }
 
     #[test]

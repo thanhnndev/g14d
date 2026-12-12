@@ -8,7 +8,7 @@ use crate::measured::{self, MeasuredState};
 /// Speaker processing preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeakerPreset {
-    /// No processing: the filter-chain is not loaded.
+    /// No processing: flat control values on the running filter ([`SpeakerChain::flat`]).
     Off,
     /// Dolby "Dynamic", the Windows default. Priority preset.
     Dynamic,
@@ -45,6 +45,11 @@ impl SpeakerPreset {
         Self::ALL.into_iter().find(|p| p.id() == id)
     }
 
+    /// Chain to apply to the running filter: the measured chain, or [`SpeakerChain::flat`] for Off.
+    pub fn chain_or_flat(self) -> SpeakerChain {
+        self.chain().unwrap_or_else(SpeakerChain::flat)
+    }
+
     /// Measured Dolby state this preset rebuilds (`None` for [`SpeakerPreset::Off`]).
     pub fn measured(self) -> Option<&'static MeasuredState> {
         let label = match self {
@@ -58,7 +63,7 @@ impl SpeakerPreset {
         measured::find(label)
     }
 
-    /// Processing chain for this preset (`None` for [`SpeakerPreset::Off`]).
+    /// Processing chain rebuilt from the measurement (`None` for [`SpeakerPreset::Off`]).
     pub fn chain(self) -> Option<SpeakerChain> {
         self.measured().and_then(SpeakerChain::from_measured)
     }
@@ -123,6 +128,22 @@ impl SpeakerChain {
             leveler,
             limiter_ceiling_dbfs: LIMITER_CEILING_DBFS,
         })
+    }
+
+    /// Pass-through chain for [`SpeakerPreset::Off`]: flat EQ, widener bypassed, leveler at 0 dB. The limiter stays at
+    /// its ceiling so nothing clips.
+    pub fn flat() -> Self {
+        Self {
+            label: "off",
+            eq: Vec::new(),
+            widener: None,
+            leveler: LevelerParams {
+                gain_db: [0.0; 6],
+                attack_s: crate::leveler::DEFAULT_ATTACK_S,
+                release_s: 0.5,
+            },
+            limiter_ceiling_dbfs: LIMITER_CEILING_DBFS,
+        }
     }
 
     /// Predicted level of the linear part at `freq_hz` for mono input (L = R), dB, without the leveler.

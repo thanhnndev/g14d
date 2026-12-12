@@ -22,7 +22,7 @@ pub const LIMITER_ID: c_ulong = 7_140_602;
 
 const AUDIO_PORTS: usize = 4; // In L, In R, Out L, Out R
 const LEVELER_PORTS: usize = AUDIO_PORTS + LEVELS_DBFS.len() + 2; // gains, attack, release
-const LIMITER_PORTS: usize = AUDIO_PORTS + 1; // ceiling
+const LIMITER_PORTS: usize = AUDIO_PORTS + 2; // ceiling, output level
 
 enum Kind {
     Leveler(Box<leveler::Leveler>),
@@ -143,6 +143,10 @@ fn limiter_descriptor() -> &'static Built {
             dsp::CEILING.into(),
             Port::control("", -20.0, 0.0, ladspa::HINT_DEFAULT_0),
         ));
+        ports.push((
+            dsp::OUTPUT_LEVEL.into(),
+            Port::control("", 0.0, 1.0, ladspa::HINT_DEFAULT_1),
+        ));
         debug_assert_eq!(ports.len(), LIMITER_PORTS);
         build(
             LIMITER_ID,
@@ -243,7 +247,8 @@ unsafe extern "C" fn run(h: Handle, n: c_ulong) {
         }
         Kind::Limiter(lim) => {
             let ceiling = unsafe { control(p, AUDIO_PORTS, -0.3) };
-            lim.process(ceiling, out_l, out_r);
+            let level = unsafe { control(p, AUDIO_PORTS + 1, 1.0) };
+            lim.process(ceiling, level, out_l, out_r);
         }
     }
 }

@@ -115,7 +115,7 @@ fn limiter_never_exceeds_ceiling() {
             *a *= burst;
             *b *= burst;
         }
-        lim.process(ceiling_db, &mut l, &mut r);
+        lim.process(ceiling_db, 1.0, &mut l, &mut r);
         let peak = l.iter().chain(r.iter()).fold(0f32, |m, v| m.max(v.abs()));
         assert!(
             peak <= ceiling * (1.0 + 1e-5),
@@ -129,11 +129,48 @@ fn limiter_is_transparent_below_ceiling_apart_from_latency() {
     let mut lim = Limiter::new(FS);
     let input = sine(-12.0, 440.0, 0.5);
     let (mut l, mut r) = (input.clone(), input.clone());
-    lim.process(-0.3, &mut l, &mut r);
+    lim.process(-0.3, 1.0, &mut l, &mut r);
     let d = lim.latency();
     for i in d..input.len() {
         assert!((l[i] - input[i - d]).abs() < 1e-6, "sample {i}");
     }
+}
+
+#[test]
+fn limiter_fades_out_and_in_without_steps() {
+    // A loud 1 kHz tone; fade out in one block, back in two blocks later. The ramp must be smooth (no sample step much
+    // larger than the tone's own) and reach silence within FADE_S.
+    use g14d_dsp::limiter::FADE_S;
+    let mut lim = Limiter::new(FS);
+    let input = sine(-3.0, 1000.0, 0.5);
+    let (mut l, mut r) = (input.clone(), input.clone());
+    let block = 1024;
+    let mut levels = Vec::new();
+    for (i, (cl, cr)) in l.chunks_mut(block).zip(r.chunks_mut(block)).enumerate() {
+        let level = if (4..8).contains(&i) { 0.0 } else { 1.0 };
+        lim.process(-0.3, level, cl, cr);
+        levels.push(lim.output_level());
+    }
+    let own_step = input
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0f32, f32::max);
+    let step = l
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        step <= own_step * 1.05,
+        "fade step {step} vs tone {own_step}"
+    );
+    let fade = (FADE_S * FS) as usize;
+    let silent_from = 4 * block + fade + lim.latency() + 1;
+    assert!(
+        l[silent_from..8 * block].iter().all(|v| v.abs() < 1e-6),
+        "not silent after the fade"
+    );
+    assert_eq!(levels[5], 0.0);
+    assert_eq!(*levels.last().unwrap(), 1.0);
 }
 
 #[test]
@@ -174,6 +211,7 @@ fn ladspa_descriptors_match_generated_presets() {
         assert!(lev_names.iter().any(|n| n == p), "leveler port {p}");
     }
     assert!(names(lim).iter().any(|n| n == dsp::CEILING));
+    assert!(names(lim).iter().any(|n| n == dsp::OUTPUT_LEVEL));
 }
 
 #[test]

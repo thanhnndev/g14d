@@ -5,6 +5,9 @@
 //! Every value averaged at output time covers the delayed sample, so the gain is at most its `r`: no overshoot,
 //! and the gain ramps over the look-ahead instead of stepping.
 //!
+//! After limiting, an output level (0..1) is applied with a linear ramp of [`FADE_S`], so a host can fade the output out
+//! and in per sample while it changes coefficients upstream, which would otherwise click.
+//!
 //! All buffers are allocated in [`Limiter::new`]; [`Limiter::process`] does not allocate.
 
 use g14d_core::leveler::smoothing_coeff;
@@ -13,6 +16,8 @@ use g14d_core::leveler::smoothing_coeff;
 pub const LOOKAHEAD_S: f32 = 0.0015;
 /// Gain recovery time constant.
 pub const RELEASE_S: f32 = 0.060;
+/// Time for the output level to ramp from 1 to 0 (or back).
+pub const FADE_S: f32 = 0.010;
 
 pub struct Limiter {
     w: usize,
@@ -32,6 +37,9 @@ pub struct Limiter {
     avg_pos: usize,
     avg_sum: f64,
     release_c: f32,
+    // Output level ramp.
+    level: f32,
+    level_step: f32,
 }
 
 impl Limiter {
@@ -52,6 +60,8 @@ impl Limiter {
             avg_pos: 0,
             avg_sum: 0.0,
             release_c: smoothing_coeff(RELEASE_S, sample_rate),
+            level: 1.0,
+            level_step: 1.0 / (FADE_S * sample_rate).max(1.0),
         };
         l.reset();
         l
@@ -73,6 +83,12 @@ impl Limiter {
         self.avg_ring.fill(1.0);
         self.avg_pos = 0;
         self.avg_sum = (self.w + 1) as f64;
+        self.level = 1.0;
+    }
+
+    /// Output level currently applied (moves toward the requested level by the fade ramp).
+    pub fn output_level(&self) -> f32 {
+        self.level
     }
 
     fn dq_back(&self) -> usize {
@@ -97,8 +113,10 @@ impl Limiter {
         self.dq_val[self.dq_head]
     }
 
-    /// Process one block in place on two channels. `l` and `r` must have the same length.
-    pub fn process(&mut self, ceiling_dbfs: f32, l: &mut [f32], r: &mut [f32]) {
+    /// Process one block in place on two channels. `l` and `r` must have the same length. `output_level` (clamped to
+    /// 0..1) is reached by a ramp of [`FADE_S`]; since it is at most 1, the ceiling still holds.
+    pub fn process(&mut self, ceiling_dbfs: f32, output_level: f32, l: &mut [f32], r: &mut [f32]) {
+        let target = output_level.clamp(0.0, 1.0);
         let ceiling = 10f32.powf(ceiling_dbfs.min(0.0) / 20.0);
         let len = (self.w + 1) as f64;
         for (xl, xr) in l.iter_mut().zip(r.iter_mut()) {
@@ -123,8 +141,10 @@ impl Limiter {
             self.delay_l[self.pos] = *xl;
             self.delay_r[self.pos] = *xr;
             self.pos = (self.pos + 1) % self.w;
-            *xl = dl * g;
-            *xr = dr * g;
+            let delta = (target - self.level).clamp(-self.level_step, self.level_step);
+            self.level += delta;
+            *xl = dl * g * self.level;
+            *xr = dr * g * self.level;
         }
     }
 }

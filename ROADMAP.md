@@ -315,13 +315,23 @@ What this machine has (checked 2026-12-12, read-only):
 - ☐ PAM conversation: send a `PAM_TEXT_INFO` ("Looking for your face…"). Verify how noctalia-greeter and the Noctalia
   lock screen show it, and whether they start the PAM conversation before a key is pressed (otherwise face unlock
   only starts after Enter).
-- ☐ **Keyring.** The login keyring is encrypted with the login password; with face login at the greeter,
-  `pam_gnome_keyring` gets no password and the keyring stays locked. Options to evaluate: (1) password at the greeter,
-  face for lock screen / sudo / polkit (Howdy's usual advice; keyring already unlocked in the session); (2) a keyring
-  secret sealed to the TPM (`systemd-creds` / tpm2) and released only after a face match; (3) empty keyring password —
-  rejected. Pick with the user. Note: a keyring sharing the login password is what makes option 1 work, but it does
-  not help face login at the greeter: no password is typed, so there is nothing to unlock it with; the first app that
-  needs a secret then asks for the password anyway.
+- ◐ **Keyring.** Decided with the user 2026-12-12: **face only, everywhere, greeter included.** Personal machine, one
+  user, one enrolled face; the password stays only as the emergency fallback (camera broken, service down).
+  The login keyring is encrypted with a password; face login types none, so `pam_gnome_keyring` has nothing to
+  unlock it with. Options weighed: (1) password at the greeter — rejected by the user; (3) empty keyring password —
+  keyring stored in plain text, readable by anyone who boots this disk from a USB stick (no disk encryption here);
+  (2) **chosen for research:** a random keyring password (not the login password) sealed to this machine's TPM2 with
+  `systemd-creds`; after a face match the root service unseals it and the PAM module sets `PAM_AUTHTOK`, so
+  `pam_gnome_keyring` unlocks the keyring as if it had been typed. To check:
+  - TPM2 present (`/dev/tpmrm0`, version 2). Secure Boot is **off** and nothing is measured (`bootctl`: Measured OS no),
+    so a PCR policy has nothing to bind to: the seal then only stops a disk taken out of this laptop, not a USB boot on
+    it. Binding to PCR 7 needs Secure Boot on (a user decision, outside g14d).
+  - Root is btrfs on `nvme0n1p2`, **not encrypted**; the keyring password is the only thing protecting stored secrets
+    at rest.
+  - PAM order: in `/etc/pam.d/greetd` a `sufficient` face module would end the auth stack before
+    `pam_gnome_keyring.so` runs; it needs `[success=N default=ignore]` to jump over `pam_unix` to the keyring line.
+  - How to set the keyring password to the sealed value once (Seahorse / Secret Service `ChangeLock` prompt), and
+    create the `login` keyring that does not exist yet.
 - ☐ Which services get face auth, as a user setting: lock screen, sudo, polkit, greeter. Each is one
   `auth sufficient pam_g14face.so` line above the existing `include`; g14d prints the exact lines and the user installs
   them (sudo is theirs). An uninstall must restore the original files.

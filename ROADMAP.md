@@ -17,7 +17,10 @@ Goal: choose the noise-suppression engine from data, not opinion. Raw (unprocess
 
 ### 1a. Bring up the NPU
 
-- ☐ Install `xrt` and `xrt-plugin-amdxdna` (both in the CachyOS repos); confirm `xrt-smi examine` sees the Strix NPU.
+- ◐ Install `xrt` and `xrt-plugin-amdxdna` (both in the CachyOS repos); confirm `xrt-smi examine` sees the Strix NPU.
+  Installed, but the repo plugin (2.21.75) is ABI-incompatible with repo XRT (2.25): 0 devices found. Next: build the plugin
+  from `amd/xdna-driver` at the release matching XRT 2.25 (userspace only, keep the in-tree `amdxdna` kernel driver), and
+  report the mismatch to Arch packaging.
   Already confirmed on this machine: `amdxdna` loaded, `/dev/accel/accel0` present, firmware `amdnpu/17f0_10` loaded.
 - ☐ Run a trivial ONNX model on the NPU from Rust (`ort` crate, Vitis AI / AMD EP, `load-dynamic`).
   AMD only supports Ubuntu 24.04 officially, so record exactly which libraries were needed and from where.

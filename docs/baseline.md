@@ -50,7 +50,7 @@ ALSA cards: `0` NVIDIA HDMI, `1` AMD HDMI (ATI R6xx), **`2` Realtek ALC285** (la
 | Device | AMD XDNA2 `1022:17f0` rev `10`, subsystem `1043:20cf`, PCI `0000:66:00.1` |
 | Kernel driver | in-tree `amdxdna` (`amdxdna_accel_driver 0.10.0`), node `/dev/accel/accel0` (`root:render`, mode 0666) |
 | Firmware | `amdnpu/17f0_10/npu_7.sbin` |
-| Userspace | none at baseline. `xrt` `2.25.0` and `xrt-plugin-amdxdna` `2.21.75` are available in the CachyOS repos |
+| Userspace | `xrt` `2.25.0` + `xrt-plugin-amdxdna` `2.21.75` from the CachyOS repos (installed 2026-12-12). **Broken:** the plugin was built against an older XRT and fails to load (`undefined symbol xrt_core::elf_int::get_partition_size(xrt::elf const&)`; XRT 2.25 only exports `xrt::elf::get_partition_size()`), so `xrt-smi examine` reports 0 devices |
 
 ## Display
 

@@ -1,6 +1,7 @@
 # ONNX on the NPU: what is missing and the plan
 
-Status 2026-12-12: **blocked on downloads that the user has not approved yet.** Nothing below has been downloaded.
+Status 2026-12-12: the NPU runs AMD's own test kernels (`xrt-smi validate` passes). ONNX is **blocked on downloads
+the user has not approved yet** (Ryzen AI SDK, container image, newer `ort`).
 
 ## What works
 
@@ -30,10 +31,9 @@ case the ROADMAP's distrobox fallback is meant to separate out.
 
 ## Plan (each step needs a yes before anything is fetched)
 
-1. **`xrt-smi validate` archive** — `xrt_smi_strx.a` for XRT 2.25 from `github.com/Xilinx/VTD` (`archive/`), into
-   `~/.local/share/xrt/2.25.0/amdxdna/bins/`. Small (single archive, expected a few MB; size to be checked before
-   fetching). Gives AMD's own throughput/latency self-test on the NPU with no SDK at all. Note: performance mode needs
-   admin rights; the user would run `sudo xrt-smi validate` themselves if wanted.
+1. ☑ **`xrt-smi validate` archive** — done 2026-12-12 (`Xilinx/VTD` `a51edafd80`, 64 MB). All tests pass; warm no-op
+   round trip ~52 µs average, INT8 GEMM ~28–31 TOPS. See [baseline.md](baseline.md#npu). This shows the NPU executes
+   work on Arch's XRT 2.25 + the rebuilt plugin, so a failure later in the SDK route is a library problem, not the NPU.
 2. **Ryzen AI SDK 1.9.0** (`ryzen_ai-1.9.0.tgz`, from the AMD Ryzen AI Software installer page; user downloads it
    because of the account/licence step). Size not published; earlier releases were several GB. Unpack under a scratch
    path, do not run its installer on the host: first list the shared libraries and their `NEEDED` entries to see whether
@@ -50,7 +50,6 @@ case the ROADMAP's distrobox fallback is meant to separate out.
 
 ## Questions for the user
 
-- OK to download `xrt_smi_strx.a` (XRT 2.25) from `github.com/Xilinx/VTD`?
 - Will you download `ryzen_ai-1.9.0.tgz` (and `RAI_1.9_Linux_NPU_XRT.zip`) from AMD's site, and where should they go?
 - OK to pull the `ubuntu:24.04` image for the fallback container?
 - OK to fetch a newer `ort` / `ort-sys` from crates.io if rc.9 lacks what is needed?

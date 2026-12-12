@@ -74,10 +74,26 @@ Device(s) Present
 
 `xrt-smi examine -r platform`: `NPU Strix`, power mode `default`, 8 columns, estimated power 0.000 W, temperature N/A.
 
-`xrt-smi validate` does not run yet: it needs a test archive that no package ships
-(`Error: Archive not found: amdxdna/bins/xrt_smi_strx.a`; it suggests `smi_install_archive.sh xrt_smi_strx.a 2.25.0` or
-downloading from `github.com/Xilinx/VTD` into `~/.local/share/xrt/2.25.0/amdxdna/bins/`). Also warns that without admin
-rights it cannot set the performance mode and runs in default mode. Not downloaded: waiting for the user's OK.
+### `xrt-smi validate` (2026-12-12)
+
+Needs a test archive that no package ships: `amdxdna/bins/xrt_smi_strx.a`. Taken from `github.com/Xilinx/VTD`, file
+`archive/strx/xrt_smi_strx.a` at commit `a51edafd80` (2026-08-18, the closest after the XRT 2.25 build date 2026-08-05;
+VTD has no 2.25 tag), 66 826 978 bytes, sha256 `1d3a9b2195619c40e5e9303d61a0c399385ba178cff29482d8d3aa861f4af35d`
+(git blob matches that commit). Installed to `~/.local/share/xrt/2.25.0/amdxdna/bins/` (user-local, AMD binary, not in
+the repo). Run as a normal user, so `Power Mode : default` (performance mode needs admin).
+
+All tests `[PASSED]`. Results over repeated runs (each value is XRT's own average, not a distribution):
+
+| Test | What it does | Result |
+|---|---|---|
+| `latency` | end-to-end round trip of a no-op kernel (`nop.elf`) | 81 µs on the first run; 11 more runs: 71, 95, 83, 87, 82, 66, 61, 51, 51, 53, 52 µs |
+| `throughput` | no-op dispatch rate | 66 760 op/s first run; then 92 012, 93 453, 93 975 op/s |
+| `gemm` | INT8 GEMM | 4.2 TOPS first (cold) run; then 31.2, 28.3, 28.1 TOPS |
+
+Reading: the first runs after idle are slow (clocks ramp up in default power mode); warmed up, a dispatch round trip
+through XRT is ~50–60 µs. That is the floor under any NPU denoiser on this stack: per 10 ms audio frame it costs
+~0.5–1 % of the frame budget before the model itself runs. These are XRT averages; p50/p99 from our own code still need
+to be measured (ROADMAP Phase 1a).
 
 ONNX on the NPU: not run yet. Nothing on this machine provides the Vitis AI execution provider (Arch `onnxruntime-*`
 1.29 packages have CPU/CUDA/ROCm only; no Ryzen AI files installed). See ROADMAP Phase 1a.

@@ -11,7 +11,7 @@ Last reviewed 2026-12-12.
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
-| NPU bring-up | `xrt-smi examine` sees `NPU Strix` (aie2p 6x8, FW 1.1.2.64) with the rebuilt plugin | ONNX on the NPU from Rust, dispatch latency | Downloads not yet approved: Ryzen AI SDK (Vitis AI EP), `xrt-smi validate` archive ([plan](docs/npu-onnx.md)) |
+| NPU bring-up | `xrt-smi examine` sees `NPU Strix` (aie2p 6x8, FW 1.1.2.64); `xrt-smi validate` passes (no-op round trip ~52 µs warm) | ONNX on the NPU from Rust, dispatch latency p50/p99 | Ryzen AI SDK (Vitis AI EP) not downloaded yet ([plan](docs/npu-onnx.md)) |
 | Mic | `Denoiser` trait only | NPU smoke test, then benchmark | NPU bring-up |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
@@ -43,8 +43,9 @@ Goal: choose the noise-suppression engine from data, not opinion. Raw (unprocess
   - ☑ `xrt-smi` needs to lock 64 MB; memlock limit was 8 MB. Fixed by the `realtime` group (memlock unlimited, active
     after reboot). `xrt-smi examine` (2026-12-12): `NPU Strix`, `aie2p`, topology `6x8`, NPU firmware `1.1.2.64`,
     `amdxdna` in-tree; full output in [docs/baseline.md](docs/baseline.md#npu).
-  - ⚠ `xrt-smi validate` needs `amdxdna/bins/xrt_smi_strx.a`, which no package ships (from `github.com/Xilinx/VTD`).
-    Download not yet approved.
+  - ☑ `xrt-smi validate` (archive `xrt_smi_strx.a` from `Xilinx/VTD` `a51edafd80`, user-local): gemm, latency,
+    throughput all PASSED in default power mode. Warm: no-op round trip ~51–53 µs average (cold first run 81 µs),
+    ~93 000 op/s, INT8 GEMM ~28–31 TOPS (cold 4.2). Details in [docs/baseline.md](docs/baseline.md#npu).
   - ◐ Report the plugin/XRT mismatch to Arch / CachyOS packaging: drafted in
     [docs/packaging-report-xrt-plugin-amdxdna.md](docs/packaging-report-xrt-plugin-amdxdna.md), not filed.
 - ⚠ Run a trivial ONNX model on the NPU from Rust (`ort` crate, Vitis AI / AMD EP, `load-dynamic`).

@@ -1,0 +1,891 @@
+//! g14d settings window: the one app for the G14. ASUS controls go through asusd's D-Bus API (asusctl's daemon,
+//! never reimplemented), speakers through the g14d daemon.
+//!
+//! Renderer: tiny-skia (software) only, so the window never loads a GPU driver and never wakes the NVIDIA GPU.
+//!
+//! Development aids (environment): `G14D_GUI_PAGE=<page name>` opens that page, `G14D_GUI_SCREENSHOT=<file.ppm>` saves
+//! the window as rendered once, 2 s after start.
+
+mod dbus;
+mod fan;
+mod ui;
+
+use dbus::{Asus, Buses, FanCurve, Power, Profile, SpeakerState, Write};
+use iced::widget::{
+    Canvas, Column, column, container, row, scrollable, slider, space, text, toggler,
+};
+use iced::{Element, Fill, Length, Size, Subscription, Task, Theme, time, window};
+
+fn main() -> iced::Result {
+    iced::application(App::new, App::update, App::view)
+        .title("g14d")
+        .theme(App::theme)
+        .subscription(App::subscription)
+        .window(window::Settings {
+            size: Size::new(1040.0, 740.0),
+            min_size: Some(Size::new(820.0, 560.0)),
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "g14d".into(),
+                ..Default::default()
+            },
+            ..window::Settings::default()
+        })
+        .antialiasing(true)
+        .run()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Performance,
+    Gpu,
+    Battery,
+    Lighting,
+    Audio,
+    Display,
+    General,
+}
+
+impl Page {
+    const ALL: [Page; 7] = [
+        Page::Performance,
+        Page::Gpu,
+        Page::Battery,
+        Page::Lighting,
+        Page::Audio,
+        Page::Display,
+        Page::General,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Page::Performance => "Performance",
+            Page::Gpu => "GPU",
+            Page::Battery => "Battery",
+            Page::Lighting => "Lighting",
+            Page::Audio => "Audio",
+            Page::Display => "Display",
+            Page::General => "General",
+        }
+    }
+}
+
+/// What to read again after a write.
+#[derive(Debug, Clone, Copy)]
+enum Reload {
+    Asus,
+    Curves,
+    Speaker,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Connected(Result<Buses, String>),
+    AsusLoaded(Result<Asus, String>),
+    CurvesLoaded(Profile, Result<Vec<FanCurve>, String>),
+    SpeakerLoaded(Result<SpeakerState, String>),
+    Nav(Page),
+    Write(Write, Reload),
+    Written(Reload, Result<(), String>),
+    FanProfile(Profile),
+    FanSelect(usize),
+    Fan(fan::Edit),
+    ChargeDrag(u8),
+    ChargeRelease,
+    AttrDrag(&'static str, i32),
+    AttrRelease,
+    SlashDrag(u8),
+    SlashRelease,
+    ToggleLimits,
+    DismissError,
+    TakeScreenshot,
+    Screenshot(window::Screenshot),
+}
+
+struct App {
+    page: Page,
+    buses: Option<Buses>,
+    asus: Option<Asus>,
+    speaker: Result<SpeakerState, String>,
+    power: Power,
+    fan_profile: Profile,
+    fan_select: usize,
+    curves: Vec<FanCurve>,
+    charge_drag: Option<u8>,
+    attr_drag: Option<(&'static str, i32)>,
+    slash_drag: Option<u8>,
+    limits_open: bool,
+    error: Option<String>,
+    screenshot: Option<std::path::PathBuf>,
+}
+
+impl App {
+    fn new() -> (Self, Task<Message>) {
+        (
+            Self {
+                page: std::env::var("G14D_GUI_PAGE")
+                    .ok()
+                    .and_then(|n| {
+                        Page::ALL
+                            .into_iter()
+                            .find(|p| p.name().eq_ignore_ascii_case(&n))
+                    })
+                    .unwrap_or(Page::Performance),
+                buses: None,
+                asus: None,
+                speaker: Err("Connecting…".into()),
+                power: dbus::read_power(),
+                fan_profile: Profile::Performance,
+                fan_select: 0,
+                curves: Vec::new(),
+                charge_drag: None,
+                attr_drag: None,
+                slash_drag: None,
+                limits_open: false,
+                error: None,
+                screenshot: std::env::var_os("G14D_GUI_SCREENSHOT").map(Into::into),
+            },
+            Task::perform(dbus::connect(), Message::Connected),
+        )
+    }
+
+    fn theme(&self) -> Theme {
+        ui::theme()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        if self.screenshot.is_some() {
+            time::every(std::time::Duration::from_secs(2)).map(|_| Message::TakeScreenshot)
+        } else {
+            Subscription::none()
+        }
+    }
+
+    fn reload(&self, what: Reload) -> Task<Message> {
+        let Some(b) = &self.buses else {
+            return Task::none();
+        };
+        match what {
+            Reload::Asus => Task::perform(dbus::load_asus(b.system.clone()), Message::AsusLoaded),
+            Reload::Curves => {
+                let p = self.fan_profile;
+                Task::perform(dbus::load_curves(b.system.clone(), p), move |r| {
+                    Message::CurvesLoaded(p, r)
+                })
+            }
+            Reload::Speaker => Task::perform(
+                dbus::load_speaker(b.session.clone()),
+                Message::SpeakerLoaded,
+            ),
+        }
+    }
+
+    fn write(&self, w: Write, then: Reload) -> Task<Message> {
+        match &self.buses {
+            Some(b) => Task::perform(dbus::apply(b.clone(), w), move |r| {
+                Message::Written(then, r)
+            }),
+            None => Task::none(),
+        }
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Connected(Ok(b)) => {
+                self.buses = Some(b);
+                return Task::batch([self.reload(Reload::Asus), self.reload(Reload::Speaker)]);
+            }
+            Message::Connected(Err(e)) => self.error = Some(format!("D-Bus: {e}")),
+            Message::AsusLoaded(Ok(a)) => {
+                let first = self.asus.is_none();
+                if first {
+                    // Open the fan editor on the profile that is active now.
+                    self.fan_profile = a.profile;
+                }
+                self.asus = Some(a);
+                self.power = dbus::read_power();
+                if first {
+                    return self.reload(Reload::Curves);
+                }
+            }
+            Message::AsusLoaded(Err(e)) => self.error = Some(format!("asusd: {e}")),
+            Message::CurvesLoaded(p, Ok(c)) => {
+                if p == self.fan_profile {
+                    self.curves = c;
+                    self.fan_select = self.fan_select.min(self.curves.len().saturating_sub(1));
+                }
+            }
+            Message::CurvesLoaded(_, Err(e)) => self.error = Some(format!("Fan curves: {e}")),
+            Message::SpeakerLoaded(r) => self.speaker = r,
+            Message::Nav(p) => {
+                self.page = p;
+                self.power = dbus::read_power();
+                if p == Page::Audio {
+                    return self.reload(Reload::Speaker);
+                }
+            }
+            Message::Write(w, then) => return self.write(w, then),
+            Message::Written(then, r) => {
+                if let Err(e) = r {
+                    self.error = Some(e);
+                }
+                return self.reload(then);
+            }
+            Message::FanProfile(p) => {
+                self.fan_profile = p;
+                return self.reload(Reload::Curves);
+            }
+            Message::FanSelect(i) => self.fan_select = i,
+            Message::Fan(fan::Edit::Move(i, t, pwm)) => {
+                if let Some(c) = self.curves.get_mut(self.fan_select) {
+                    c.temp[i] = t;
+                    c.pwm[i] = pwm;
+                }
+            }
+            Message::Fan(fan::Edit::Done) => {
+                if let Some(c) = self.curves.get(self.fan_select) {
+                    // Editing a curve turns the custom curve on for this fan.
+                    let c = FanCurve {
+                        enabled: true,
+                        ..c.clone()
+                    };
+                    return self.write(Write::FanCurve(self.fan_profile, c), Reload::Curves);
+                }
+            }
+            Message::ChargeDrag(v) => self.charge_drag = Some(v),
+            Message::ChargeRelease => {
+                if let Some(v) = self.charge_drag.take() {
+                    return self.write(Write::ChargeLimit(v), Reload::Asus);
+                }
+            }
+            Message::AttrDrag(k, v) => self.attr_drag = Some((k, v)),
+            Message::AttrRelease => {
+                if let Some((k, v)) = self.attr_drag.take() {
+                    return self.write(Write::Attr(k.to_string(), v), Reload::Asus);
+                }
+            }
+            Message::SlashDrag(v) => self.slash_drag = Some(v),
+            Message::SlashRelease => {
+                if let (Some(v), Some(a)) = (self.slash_drag.take(), self.aura()) {
+                    return self.write(Write::SlashBrightness(a.path.clone(), v), Reload::Asus);
+                }
+            }
+            Message::ToggleLimits => self.limits_open = !self.limits_open,
+            Message::DismissError => self.error = None,
+            Message::TakeScreenshot => {
+                return window::latest()
+                    .and_then(window::screenshot)
+                    .map(Message::Screenshot);
+            }
+            Message::Screenshot(shot) => {
+                if let Some(path) = self.screenshot.take() {
+                    let mut ppm =
+                        format!("P6\n{} {}\n255\n", shot.size.width, shot.size.height).into_bytes();
+                    ppm.extend(
+                        shot.rgba
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .flat_map(|px| [px[0], px[1], px[2]]),
+                    );
+                    if let Err(e) = std::fs::write(&path, ppm) {
+                        eprintln!("g14d-gui: screenshot {}: {e}", path.display());
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn aura(&self) -> Option<&dbus::Aura> {
+        self.asus.as_ref().and_then(|a| a.aura.as_ref())
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let nav = Column::with_children(
+            Page::ALL.map(|p| ui::nav_item(p.name(), p == self.page, Message::Nav(p))),
+        )
+        .spacing(2);
+        let sidebar = container(
+            column![
+                text("g14d").size(18),
+                ui::note("Zephyrus G14"),
+                space::vertical().height(14),
+                nav,
+            ]
+            .spacing(2),
+        )
+        .padding([18, 10])
+        .width(180)
+        .height(Fill)
+        .style(|_| container::Style {
+            background: Some(ui::BG.into()),
+            ..container::Style::default()
+        });
+
+        let header = row![
+            ui::title(self.page.name()),
+            space::horizontal(),
+            ui::note(power_text(self.power)),
+        ]
+        .align_y(iced::Center);
+
+        let body: Element<'_, Message> = match (&self.asus, self.page) {
+            (_, Page::Audio) => self.audio(),
+            (Some(a), Page::Performance) => self.performance(a),
+            (Some(a), Page::Gpu) => gpu(a),
+            (Some(a), Page::Battery) => self.battery(a),
+            (Some(a), Page::Lighting) => self.lighting(a),
+            (Some(a), Page::Display) => display(a),
+            (Some(a), Page::General) => general(a),
+            (None, _) => ui::card(ui::note("Reading asusd…")),
+        };
+
+        let mut content = column![header, body].spacing(14).padding([18, 22]);
+        if let Some(e) = &self.error {
+            content = content.push(ui::card(
+                row![
+                    text(e.as_str()).size(13).color(ui::BAD).width(Fill),
+                    ui::link("Dismiss", Message::DismissError),
+                ]
+                .spacing(12)
+                .align_y(iced::Center),
+            ));
+        }
+
+        let divider = container(space::vertical())
+            .width(1)
+            .height(Fill)
+            .style(|_| container::Style {
+                background: Some(ui::RAISED.into()),
+                ..container::Style::default()
+            });
+        row![
+            sidebar,
+            divider,
+            scrollable(content).width(Fill).height(Fill)
+        ]
+        .into()
+    }
+
+    fn performance<'a>(&'a self, a: &'a Asus) -> Element<'a, Message> {
+        let profiles = || Profile::ALL.map(|p| (p, p.name().to_string()));
+        let active = format!(
+            "Now {} · {}",
+            a.profile.name(),
+            if self.power.on_ac == Some(false) {
+                "on battery"
+            } else {
+                "on AC"
+            }
+        );
+        let modes = ui::section(
+            "Profile",
+            Some(ui::note(active).into()),
+            row![
+                column![
+                    ui::label("On AC"),
+                    ui::segmented(profiles(), Some(a.on_ac), |p| {
+                        Message::Write(Write::ProfileOnAc(p), Reload::Asus)
+                    }),
+                ]
+                .spacing(6)
+                .width(Fill),
+                column![
+                    ui::label("On battery"),
+                    ui::segmented(profiles(), Some(a.on_battery), |p| {
+                        Message::Write(Write::ProfileOnBattery(p), Reload::Asus)
+                    }),
+                ]
+                .spacing(6)
+                .width(Fill),
+            ]
+            .spacing(14),
+        );
+
+        let fans: Element<'_, Message> = match self.curves.get(self.fan_select) {
+            Some(curve) => {
+                let enabled = self.curves.iter().any(|c| c.enabled);
+                let fan_names: Vec<(usize, String)> = self
+                    .curves
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (i, c.fan.clone()))
+                    .collect();
+                let profile = self.fan_profile;
+                let editor: Element<'_, fan::Edit> = Canvas::new(fan::Editor { curve })
+                    .width(Fill)
+                    .height(230)
+                    .into();
+                ui::section(
+                    "Fan curve",
+                    None,
+                    column![
+                        row![
+                            container(ui::segmented(
+                                profiles(),
+                                Some(profile),
+                                Message::FanProfile
+                            ))
+                            .width(Length::FillPortion(3)),
+                            container(ui::segmented(
+                                fan_names,
+                                Some(self.fan_select),
+                                Message::FanSelect
+                            ))
+                            .width(Length::FillPortion(2)),
+                        ]
+                        .spacing(10),
+                        editor.map(Message::Fan),
+                        row![
+                            toggler(enabled)
+                                .label("Custom curves")
+                                .text_size(13)
+                                .on_toggle(move |on| Message::Write(
+                                    Write::FansEnabled(profile, on),
+                                    Reload::Curves
+                                )),
+                            space::horizontal(),
+                            ui::note(if enabled {
+                                "Drag a point to edit."
+                            } else {
+                                "Firmware curve. Drag a point to customise it."
+                            }),
+                            space::horizontal().width(16),
+                            ui::link(
+                                "Reset to default",
+                                Message::Write(Write::FanDefaults(profile), Reload::Curves)
+                            ),
+                        ]
+                        .align_y(iced::Center),
+                    ]
+                    .spacing(10),
+                )
+            }
+            None => ui::section("Fan curve", None, ui::note("asusd reports no fan curves.")),
+        };
+
+        const LIMITS: [(&str, &str, &str); 6] = [
+            ("ppt_pl1_spl", "CPU sustained (PL1)", "W"),
+            ("ppt_pl2_sppt", "CPU boost (PL2)", "W"),
+            ("ppt_pl3_fppt", "CPU fast boost (PL3)", "W"),
+            ("nv_tgp", "GPU power (TGP)", "W"),
+            ("nv_dynamic_boost", "GPU dynamic boost", "W"),
+            ("nv_temp_target", "GPU temperature target", "°C"),
+        ];
+        let mut limits = column![
+            row![
+                ui::link(
+                    if self.limits_open {
+                        "▾  Power limits"
+                    } else {
+                        "▸  Power limits"
+                    },
+                    Message::ToggleLimits
+                ),
+                space::horizontal(),
+                ui::note("advanced"),
+            ]
+            .align_y(iced::Center)
+        ]
+        .spacing(12);
+        if self.limits_open {
+            for (key, name, unit) in LIMITS {
+                let Some(attr) = a.attr(key).filter(|x| x.min < x.max) else {
+                    continue;
+                };
+                let value = match self.attr_drag {
+                    Some((k, v)) if k == key => v,
+                    _ => attr.value,
+                };
+                limits = limits.push(
+                    row![
+                        text(name).size(13).width(190),
+                        slider(attr.min..=attr.max, value, move |v| Message::AttrDrag(
+                            key, v
+                        ))
+                        .on_release(Message::AttrRelease),
+                        text(format!("{value} {unit}")).size(13).width(64),
+                        ui::link(
+                            "Default",
+                            Message::Write(Write::AttrDefault(key.to_string()), Reload::Asus)
+                        ),
+                    ]
+                    .spacing(12)
+                    .align_y(iced::Center),
+                );
+            }
+            limits = limits.push(ui::note(
+                "Limits apply to the active profile; asusd may reset them when the profile changes.",
+            ));
+        }
+
+        column![modes, fans, ui::card(limits)].spacing(12).into()
+    }
+
+    fn battery<'a>(&'a self, a: &'a Asus) -> Element<'a, Message> {
+        let limit = self.charge_drag.unwrap_or(a.charge_limit);
+        let level = ui::section(
+            "Battery",
+            None,
+            row![
+                text(match self.power.percent {
+                    Some(p) => format!("{p} %"),
+                    None => "–".into(),
+                })
+                .size(28),
+                ui::note(match self.power.on_ac {
+                    Some(true) => "Plugged in",
+                    Some(false) => "On battery",
+                    None => "",
+                }),
+            ]
+            .spacing(14)
+            .align_y(iced::Center),
+        );
+        let charge = ui::section(
+            "Charge limit",
+            Some(text(format!("{limit} %")).size(13).into()),
+            column![
+                slider(20..=100, limit, Message::ChargeDrag)
+                    .step(5u8)
+                    .on_release(Message::ChargeRelease),
+                row![
+                    ui::note(
+                        "Stopping at 60–80 % keeps the battery healthy when the laptop stays plugged in."
+                    )
+                    .width(Fill),
+                    ui::secondary(
+                        "Charge to 100 % once",
+                        Message::Write(Write::FullChargeOnce, Reload::Asus)
+                    ),
+                ]
+                .spacing(12)
+                .align_y(iced::Center),
+            ]
+            .spacing(12),
+        );
+        column![level, charge].spacing(12).into()
+    }
+
+    fn lighting<'a>(&'a self, a: &'a Asus) -> Element<'a, Message> {
+        let Some(aura) = &a.aura else {
+            return ui::card(ui::note("asusd reports no keyboard lighting."));
+        };
+        let path = aura.path.clone();
+        let brightness = ui::section(
+            "Keyboard brightness",
+            None,
+            ui::segmented(
+                ["Off", "Low", "Medium", "High"]
+                    .into_iter()
+                    .zip(0u32..)
+                    .map(|(n, i)| (i, n.to_string())),
+                Some(aura.brightness),
+                move |v| Message::Write(Write::AuraBrightness(path.clone(), v), Reload::Asus),
+            ),
+        );
+        let data = aura.data.clone();
+        let path = aura.path.clone();
+        let mode_data = data.clone();
+        let mode_path = path.clone();
+        let effect = ui::section(
+            "Effect",
+            None,
+            column![
+                ui::segmented(
+                    aura.modes.iter().map(|&m| (m, mode_name(m).to_string())),
+                    Some(data.0),
+                    move |m| {
+                        let mut d = mode_data.clone();
+                        d.0 = m;
+                        Message::Write(Write::AuraMode(mode_path.clone(), d), Reload::Asus)
+                    }
+                ),
+                ui::label("Colour"),
+                row(SWATCHES.iter().map(|&c| {
+                    let mut d = data.clone();
+                    d.2 = c;
+                    swatch(
+                        c,
+                        data.2 == c,
+                        Message::Write(Write::AuraMode(path.clone(), d), Reload::Asus),
+                    )
+                }))
+                .spacing(8),
+            ]
+            .spacing(10),
+        );
+        let mut page = column![brightness, effect].spacing(12);
+        if let Some((enabled, bright)) = aura.slash {
+            let path = aura.path.clone();
+            let value = self.slash_drag.unwrap_or(bright);
+            page = page.push(ui::section(
+                "Slash light bar",
+                Some(ui::note("Not confirmed on GA403WM").into()),
+                row![
+                    toggler(enabled)
+                        .label("On")
+                        .text_size(13)
+                        .on_toggle(move |on| {
+                            Message::Write(Write::SlashEnabled(path.clone(), on), Reload::Asus)
+                        }),
+                    space::horizontal().width(24),
+                    text("Brightness").size(13),
+                    slider(0..=255u8, value, Message::SlashDrag).on_release(Message::SlashRelease),
+                ]
+                .spacing(12)
+                .align_y(iced::Center),
+            ));
+        }
+        page.into()
+    }
+
+    fn audio(&self) -> Element<'_, Message> {
+        let s = match &self.speaker {
+            Ok(s) => s,
+            Err(e) => {
+                return ui::section(
+                    "Speakers",
+                    None,
+                    column![
+                        text(e.as_str()).size(13),
+                        ui::note("Start it with `systemctl --user start g14d`, then try again."),
+                        ui::secondary("Try again", Message::Nav(Page::Audio)),
+                    ]
+                    .spacing(10),
+                );
+            }
+        };
+        let current = s.presets.iter().find(|p| p.0 == s.current);
+        let current_profile = current.map_or("", |p| p.1.as_str());
+        let mut profiles: Vec<&str> = Vec::new();
+        for p in &s.presets {
+            if !profiles.contains(&p.1.as_str()) {
+                profiles.push(&p.1);
+            }
+        }
+        let chips = row(profiles.iter().map(|&prof| {
+            // A profile chip selects that profile's Windows default (listed first).
+            let first = s
+                .presets
+                .iter()
+                .find(|p| p.1 == prof)
+                .map(|p| p.0.clone())
+                .unwrap_or_default();
+            ui::chip(
+                prof.to_string(),
+                prof == current_profile,
+                Message::Write(Write::SpeakerPreset(first), Reload::Speaker),
+            )
+        }))
+        .spacing(6)
+        .wrap();
+
+        let options: Vec<(usize, String)> = s
+            .presets
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.1 == current_profile)
+            .map(|(i, p)| {
+                let opt = p.2.split_once(" · ").map_or("Default", |(_, o)| o);
+                (i, capitalise(opt))
+            })
+            .collect();
+        let selected = s.presets.iter().position(|p| p.0 == s.current);
+        let ids: Vec<String> = s.presets.iter().map(|p| p.0.clone()).collect();
+
+        let status = if s.running {
+            ui::status(true, "● Running")
+        } else {
+            ui::status(false, "● Stopped")
+        };
+        let mut body = column![chips].spacing(12);
+        if options.len() > 1 {
+            body = body.push(ui::label(if current_profile == "Custom" {
+                "Options"
+            } else {
+                "Intelligent EQ"
+            }));
+            body = body.push(ui::segmented(options, selected, move |i| {
+                Message::Write(Write::SpeakerPreset(ids[i].clone()), Reload::Speaker)
+            }));
+        }
+        body = body.push(ui::note(match current {
+            Some(p) => format!("{} · rebuilt from the Windows measurement", p.2),
+            None => s.current.clone(),
+        }));
+        if !s.error.is_empty() {
+            body = body.push(text(s.error.as_str()).size(13).color(ui::BAD));
+        }
+        let speakers = ui::section("Speakers", Some(status), body);
+        let mic = ui::section(
+            "Microphone",
+            None,
+            ui::note("Noise suppression arrives once the engine is chosen (CPU or NPU)."),
+        );
+        column![speakers, mic].spacing(12).into()
+    }
+}
+
+fn gpu(a: &Asus) -> Element<'_, Message> {
+    let mut page = Column::new().spacing(12);
+    if let Some(mux) = a.attr("gpu_mux_mode") {
+        page = page.push(ui::section(
+            "GPU mode",
+            None,
+            column![
+                ui::segmented(
+                    mux.possible.iter().map(|&v| (v, mux_name(v).to_string())),
+                    Some(mux.value),
+                    |v| Message::Write(Write::Attr("gpu_mux_mode".into(), v), Reload::Asus),
+                ),
+                ui::note(
+                    "Hybrid drives the panel from the Radeon iGPU and wakes the RTX only when an app asks for it. \
+                     Discrete wires the panel to the RTX: faster in games, much shorter on battery. \
+                     Takes effect after a reboot."
+                ),
+            ]
+            .spacing(10),
+        ));
+    }
+    if let Some(d) = a.attr("dgpu_disable") {
+        page = page.push(ui::section(
+            "NVIDIA GPU",
+            None,
+            row![
+                toggler(d.value == 0)
+                    .label("Enabled")
+                    .text_size(13)
+                    .on_toggle(|on| Message::Write(
+                        Write::Attr("dgpu_disable".into(), i32::from(!on)),
+                        Reload::Asus
+                    )),
+                space::horizontal(),
+                ui::note("Off saves the most power; apps that need CUDA stop working."),
+            ]
+            .align_y(iced::Center),
+        ));
+    }
+    page.into()
+}
+
+fn display(a: &Asus) -> Element<'_, Message> {
+    let mut page = Column::new().spacing(12);
+    if let Some(o) = a.attr("panel_overdrive") {
+        page = page.push(ui::section(
+            "Panel",
+            None,
+            row![
+                toggler(o.value == 1)
+                    .label("Overdrive")
+                    .text_size(13)
+                    .on_toggle(|on| Message::Write(
+                        Write::Attr("panel_overdrive".into(), i32::from(on)),
+                        Reload::Asus
+                    )),
+                space::horizontal(),
+                ui::note("Faster pixel response, less blur in motion."),
+            ]
+            .align_y(iced::Center),
+        ));
+    }
+    page = page.push(ui::section(
+        "Colour profile per app",
+        None,
+        ui::note(
+            "Factory ICC and HDR per focused app arrive with the display part of the g14d daemon.",
+        ),
+    ));
+    page.into()
+}
+
+fn general(a: &Asus) -> Element<'_, Message> {
+    let mut page = Column::new().spacing(12);
+    if let Some(s) = a.attr("boot_sound") {
+        page = page.push(ui::section(
+            "Startup",
+            None,
+            toggler(s.value == 1)
+                .label("Boot sound")
+                .text_size(13)
+                .on_toggle(|on| {
+                    Message::Write(
+                        Write::Attr("boot_sound".into(), i32::from(on)),
+                        Reload::Asus,
+                    )
+                }),
+        ));
+    }
+    page = page.push(ui::section(
+        "About",
+        None,
+        column![
+            text(format!("g14d {}", env!("CARGO_PKG_VERSION"))).size(13),
+            text(format!("asusd {}", a.version)).size(13),
+            ui::note("ASUS controls go through asusd; g14d replaces rog-control-center."),
+        ]
+        .spacing(4),
+    ));
+    page.into()
+}
+
+const SWATCHES: [(u8, u8, u8); 8] = [
+    (255, 255, 255),
+    (195, 184, 255),
+    (90, 140, 255),
+    (40, 210, 200),
+    (100, 220, 120),
+    (255, 200, 60),
+    (255, 120, 40),
+    (255, 40, 80),
+];
+
+fn swatch<'a>(c: (u8, u8, u8), on: bool, msg: Message) -> Element<'a, Message> {
+    iced::widget::button(space::horizontal().width(26).height(26))
+        .padding(0)
+        .on_press(msg)
+        .style(move |_, _| iced::widget::button::Style {
+            background: Some(iced::Color::from_rgb8(c.0, c.1, c.2).into()),
+            border: iced::Border {
+                color: if on { ui::TEXT } else { ui::LINE },
+                width: if on { 2.5 } else { 1.0 },
+                radius: 999.0.into(),
+            },
+            ..iced::widget::button::Style::default()
+        })
+        .into()
+}
+
+fn mode_name(m: u32) -> &'static str {
+    match m {
+        0 => "Static",
+        1 => "Breathe",
+        2 => "Rainbow cycle",
+        3 => "Rainbow wave",
+        10 => "Pulse",
+        _ => "Other",
+    }
+}
+
+fn mux_name(v: i32) -> &'static str {
+    match v {
+        0 => "Discrete (MUX)",
+        1 => "Hybrid",
+        _ => "Unknown",
+    }
+}
+
+fn power_text(p: Power) -> String {
+    match (p.percent, p.on_ac) {
+        (Some(pc), Some(true)) => format!("Plugged in · {pc} %"),
+        (Some(pc), _) => format!("On battery · {pc} %"),
+        _ => String::new(),
+    }
+}
+
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}

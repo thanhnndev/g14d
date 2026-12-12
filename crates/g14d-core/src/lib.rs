@@ -1,15 +1,13 @@
-//! Shared types for g14d: presets, per-app display rules, config.
+//! Shared core of g14d: speaker presets rebuilt from the Dolby loopback measurements, biquad maths, the PipeWire
+//! filter-chain generator, and per-app display rules. Standard library only, no I/O.
 //!
 //! ASUS hardware control is NOT here: that belongs to asusctl/asusd.
 
-/// Speaker processing preset, rebuilt from the loopback measurements in
-/// `zephyrus-g14-linux-migration/dolby-capture`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpeakerPreset {
-    Off,
-    Dynamic,
-    GamePerformance,
-    Movie,
-    Music,
-    Voice,
-}
+pub mod biquad;
+pub mod display;
+pub mod filter_chain;
+pub mod leveler;
+pub mod measured;
+pub mod preset;
+
+pub use preset::{SpeakerChain, SpeakerPreset};

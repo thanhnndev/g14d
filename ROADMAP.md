@@ -18,9 +18,11 @@ Goal: choose the noise-suppression engine from data, not opinion. Raw (unprocess
 ### 1a. Bring up the NPU
 
 - ◐ Install `xrt` and `xrt-plugin-amdxdna` (both in the CachyOS repos); confirm `xrt-smi examine` sees the Strix NPU.
-  Installed, but the repo plugin (2.21.75) is ABI-incompatible with repo XRT (2.25): 0 devices found. Next: build the plugin
-  from `amd/xdna-driver` at the release matching XRT 2.25 (userspace only, keep the in-tree `amdxdna` kernel driver), and
-  report the mismatch to Arch packaging.
+  The repo plugin (2.21.75) is ABI-incompatible with repo XRT (2.25): 0 devices found. Fixed by rebuilding the plugin
+  from `amd/xdna-driver` matched to the exact XRT commit ([packaging/xrt-plugin-amdxdna](packaging/xrt-plugin-amdxdna/PKGBUILD),
+  userspace only, in-tree `amdxdna` kernel driver kept): the plugin now loads. Next blocker: `xrt-smi` needs to lock 64 MB but
+  the user's memlock limit was 8 MB; user added to the `realtime` group (memlock unlimited), pending re-login.
+  Still to do: report the mismatch to Arch packaging.
   Already confirmed on this machine: `amdxdna` loaded, `/dev/accel/accel0` present, firmware `amdnpu/17f0_10` loaded.
 - ☐ Run a trivial ONNX model on the NPU from Rust (`ort` crate, Vitis AI / AMD EP, `load-dynamic`).
   AMD only supports Ubuntu 24.04 officially, so record exactly which libraries were needed and from where.
@@ -65,6 +67,10 @@ Source data: `zephyrus-g14-linux-migration/dolby-capture/data2`. Priority preset
 
 - ☐ Check the kernel speaker fix (CS35L56 woofers on DAC1): both woofers play, `AMP speaker` control level.
 - ☐ Measure the Linux speaker path with the same loopback method as on Windows (PipeWire monitor), so curves compare directly.
+- ◐ `g14d-core`: measured dynamics of all 19 states, preset → chain mapping, RBJ biquad maths, crossfeed gain from the
+  measured correlation, and a filter-chain generator (`g14 speaker render <preset>`). Every preset renders a config that
+  PipeWire's own parser accepts (`spa-json-dump`). Not loadable yet: the `g14d-dsp` leveler/limiter plugin does not exist,
+  and Intelligent EQ is not fitted (empty).
 - ☐ Linear part with PipeWire built-ins: Intelligent EQ (`param_eq` / `bq_*`), dialog enhancer (`bq_peaking`),
   virtualizer (low-passed out-of-phase crossfeed with `mixer`).
 - ☐ Dynamic part in `g14d-dsp` (LADSPA): volume leveler matching the measured curves (+23…+26 dB at −40 dBFS for Movie/Game,

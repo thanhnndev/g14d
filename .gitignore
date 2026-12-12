@@ -11,3 +11,11 @@
 *.wmfw
 *.bin
 linux-migration-backup/
+
+# makepkg build output
+/packaging/*/src/
+/packaging/*/pkg/
+/packaging/*/XRT/
+/packaging/*/xdna-driver/
+/packaging/*/*.pkg.tar.*
+/packaging/*/*.log

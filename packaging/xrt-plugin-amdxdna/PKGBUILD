@@ -1,0 +1,65 @@
+# Local rebuild of the AMD XDNA XRT plugin, matched to the XRT in the Arch/CachyOS repos.
+#
+# Why: extra/xrt-plugin-amdxdna 1:2.21.75 was built against an older XRT. With extra/xrt 1:2.25.0 it fails to load
+# (undefined symbol xrt_core::elf_int::get_partition_size), so xrt-smi finds 0 devices.
+#
+# What: build only the userspace shim (libxrt_driver_xdna.so) from amd/xdna-driver, with its XRT submodule pinned to the
+# exact commit the repo xrt 2.25.0 was built from. The kernel driver is NOT built: the in-tree amdxdna module is used.
+# Based on the Arch PKGBUILD by Torsten Keßler.
+#
+# Bump procedure when repo xrt changes: read the build hash from `xrt-smi examine` (Build hash), set _xrt_commit to it,
+# and set _xdna_commit to the amd/xdna-driver commit whose xrt submodule is the merge base of that hash with XRT master.
+
+pkgname=xrt-plugin-amdxdna
+pkgver=2.25.0
+epoch=1
+pkgrel=100
+pkgdesc='AMD XDNA NPU plugin for XRT (local rebuild matched to repo xrt)'
+arch=('x86_64')
+url='https://github.com/amd/xdna-driver'
+license=('LicenseRef-AMD-Proprietary AND Apache-2.0')
+depends=('glibc' 'libgcc' 'libstdc++' 'libdrm' 'xrt=1:2.25.0' 'jq')
+makedepends=('git' 'cmake' 'ninja' 'rapidjson' 'boost' 'python' 'pybind11' 'opencl-headers' 'ocl-icd')
+options=('!debug' '!lto')
+
+# amd/xdna-driver commit whose xrt submodule is the XRT 2.25 branch point (8bf2fc4c09).
+_xdna_commit=c2cb4244adb2db6262e8225d84204f173a799310
+# Xilinx/XRT commit of repo xrt 1:2.25.0 (xrt-smi "Build hash").
+_xrt_commit=3923b2b5be55dfea72dee3c49d5cf13c02eda25a
+
+source=(
+  "xdna-driver::git+${url}.git#commit=${_xdna_commit}"
+  "XRT::git+https://github.com/Xilinx/XRT.git#commit=${_xrt_commit}"
+)
+sha256sums=('SKIP' 'SKIP')
+
+prepare() {
+  cd xdna-driver
+  git submodule init
+  git config submodule.xrt.url "${srcdir}/XRT"
+  git -c protocol.file.allow=always submodule update --init
+  git -C xrt checkout -q "${_xrt_commit}"
+  git -C xrt submodule update --init --recursive
+
+  # No CPack, so XRT_PLUGIN_VERSION_STRING is set below.
+  sed -i '/pkg\.cmake/d' CMake/native.cmake
+  # Do not build the kernel module: the in-tree amdxdna driver is used.
+  sed -i '/add_subdirectory(driver)/d' src/CMakeLists.txt
+  # GCC 15+ warnings would fail the build.
+  find . -name '*.cmake' -exec sed -i 's/-Werror//' {} \;
+}
+
+build() {
+  cmake -Wno-dev -G Ninja -S xdna-driver -B build \
+    -D CMAKE_BUILD_TYPE=None \
+    -D CMAKE_INSTALL_PREFIX=/usr \
+    -D XRT_ENABLE_WERROR=OFF \
+    -D XRT_PLUGIN_VERSION_STRING="${pkgver}"
+  cmake --build build
+}
+
+package() {
+  DESTDIR="${pkgdir}" cmake --install build
+  rm -rf "${pkgdir}/bins"
+  install -Dm644 xdna-driver/LICENSE.amdnpu "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

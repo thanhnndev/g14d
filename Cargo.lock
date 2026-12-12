@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "g14"
 version = "0.0.1"
+dependencies = [
+ "g14d-core",
+]
 
 [[package]]
 name = "g14d"

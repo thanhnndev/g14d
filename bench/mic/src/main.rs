@@ -1,0 +1,347 @@
+//! `g14d-bench-mic`: offline benchmark of microphone noise-suppression engines.
+//! See docs/mic-benchmark.md for the design and what each number means.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+mod engines;
+mod metrics;
+mod signals;
+mod wav;
+
+use engines::{FRAME, NAMES, RATE, make, run_all};
+use std::{path::PathBuf, time::Instant};
+
+fn pin_to_cpu(cpu: usize) {
+    unsafe extern "C" {
+        fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+    }
+    let mut mask = [0u64; 16];
+    mask[cpu / 64] |= 1 << (cpu % 64);
+    let rc = unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
+    if rc != 0 {
+        eprintln!("warning: could not pin to CPU {cpu}");
+    }
+}
+
+fn pct(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// Smallest output pre-fill (samples) that lets a FIFO adapter feed frames of `f` from
+/// callbacks of `q` without underrun: max over callbacks of (k*q mod f) = f - gcd(f, q).
+fn adapter_latency(f: usize, q: usize) -> usize {
+    if q.is_multiple_of(f) {
+        0
+    } else {
+        f - gcd(f, q)
+    }
+}
+
+fn cmd_latency() {
+    println!(
+        "| engine | declared (samples) | measured lag (samples) | measured lag (ms) | xcorr peak |"
+    );
+    println!("|---|---|---|---|---|");
+    let n = RATE as usize * 10;
+    let mut x = signals::voiced(n, RATE, 7);
+    let bg = signals::pink(n, -55.0, 8);
+    x.iter_mut().zip(&bg).for_each(|(a, b)| *a += b);
+    for name in NAMES {
+        let mut e = make(name).unwrap();
+        let y = run_all(e.as_mut(), &x);
+        let h = n / 2;
+        let (lag, r) = metrics::best_lag(&x[h..], &y[h..], 4800);
+        println!(
+            "| {name} | {} | {lag} | {:.2} | {r:.3} |",
+            e.latency_samples(),
+            lag as f64 * 1000.0 / RATE as f64
+        );
+    }
+}
+
+fn cmd_timing(seconds: usize) {
+    pin_to_cpu(2);
+    let n = RATE as usize * seconds;
+    let mut x = signals::voiced(n, RATE, 11);
+    let bg = signals::pink(n, -45.0, 12);
+    x.iter_mut().zip(&bg).for_each(|(a, b)| *a += b);
+    let budget_frame = FRAME as f64 / RATE as f64 * 1e6;
+    println!(
+        "Per 10 ms frame ({seconds} s of audio, pinned to CPU 2, first 100 frames skipped). Times in µs.\n"
+    );
+    println!("| engine | p50 | p99 | p99.9 | max | mean | CPU % of one core |");
+    println!("|---|---|---|---|---|---|---|");
+    let mut per_engine = Vec::new();
+    for name in NAMES {
+        let mut e = make(name).unwrap();
+        let mut out = vec![0.0f32; FRAME];
+        let mut t = Vec::with_capacity(n / FRAME);
+        for fr in x.chunks_exact(FRAME) {
+            let s = Instant::now();
+            e.process(fr, &mut out);
+            t.push(s.elapsed().as_secs_f64() * 1e6);
+            std::hint::black_box(&out);
+        }
+        let mut s = t[100..].to_vec();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mean = s.iter().sum::<f64>() / s.len() as f64;
+        println!(
+            "| {name} | {:.1} | {:.1} | {:.1} | {:.1} | {mean:.1} | {:.2} |",
+            pct(&s, 0.5),
+            pct(&s, 0.99),
+            pct(&s, 0.999),
+            s[s.len() - 1],
+            mean / budget_frame * 100.0
+        );
+        per_engine.push(name);
+    }
+    println!(
+        "\nPer PipeWire-sized callback through a FIFO frame adapter (offline simulation, not a live graph)."
+    );
+    println!(
+        "Adapter latency = extra delay the adapter needs on top of the engine's own latency.\n"
+    );
+    println!(
+        "| engine | quantum | budget µs | adapter latency (samples / ms) | p99 µs | max µs | p99 % of budget | over budget |"
+    );
+    println!("|---|---|---|---|---|---|---|---|");
+    for name in per_engine {
+        for q in [1024usize, 256, 128, 64] {
+            let mut e = make(name).unwrap();
+            let lat = adapter_latency(FRAME, q);
+            let mut fifo_in: Vec<f32> = Vec::with_capacity(q + FRAME);
+            let mut frame_out = vec![0.0f32; FRAME];
+            let mut fifo_out: std::collections::VecDeque<f32> =
+                std::iter::repeat_n(0.0, lat).collect();
+            fifo_out.reserve(q + 2 * FRAME);
+            let mut cb_out = vec![0.0f32; q];
+            let mut t = Vec::with_capacity(n / q);
+            let mut underrun = false;
+            for block in x.chunks_exact(q) {
+                let s = Instant::now();
+                fifo_in.extend_from_slice(block);
+                let mut used = 0;
+                while fifo_in.len() - used >= FRAME {
+                    e.process(&fifo_in[used..used + FRAME], &mut frame_out);
+                    fifo_out.extend(frame_out.iter().copied());
+                    used += FRAME;
+                }
+                fifo_in.drain(..used);
+                if fifo_out.len() < q {
+                    underrun = true;
+                }
+                for o in cb_out.iter_mut() {
+                    *o = fifo_out.pop_front().unwrap_or(0.0);
+                }
+                t.push(s.elapsed().as_secs_f64() * 1e6);
+                std::hint::black_box(&cb_out);
+            }
+            assert!(!underrun, "adapter underrun: latency formula wrong");
+            let budget = q as f64 / RATE as f64 * 1e6;
+            let skip = (100 * FRAME / q).max(1);
+            let mut s = t[skip..].to_vec();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let over = s.iter().filter(|&&v| v > budget).count();
+            println!(
+                "| {name} | {q} | {budget:.0} | {lat} / {:.2} | {:.1} | {:.1} | {:.1} | {over} of {} |",
+                lat as f64 * 1000.0 / RATE as f64,
+                pct(&s, 0.99),
+                s[s.len() - 1],
+                pct(&s, 0.99) / budget * 100.0,
+                s.len()
+            );
+        }
+    }
+}
+
+fn cmd_noise() {
+    let n = RATE as usize * 10;
+    let h = n / 2;
+    let cases: Vec<(&str, Vec<f32>)> = vec![
+        ("pink −45 dBFS", signals::pink(n, -45.0, 21)),
+        ("fan-like −45 dBFS", signals::fan(n, -45.0, 22, RATE)),
+        ("pink −30 dBFS", signals::pink(n, -30.0, 23)),
+        (
+            "voiced synthetic −26 dBFS (not speech)",
+            signals::voiced(n, RATE, 24),
+        ),
+    ];
+    println!(
+        "Level change, last 5 s of 10 s, output minus input (dB). Noise rows: more negative = more removed."
+    );
+    println!(
+        "The voiced row is a synthetic signal, not speech: a large negative value only flags that an engine"
+    );
+    println!("treats it as noise; it is not a quality score.\n");
+    print!("| engine |");
+    for (c, _) in &cases {
+        print!(" {c} |");
+    }
+    println!();
+    println!("|---|{}", "---|".repeat(cases.len()));
+    for name in NAMES {
+        print!("| {name} |");
+        for (_, x) in &cases {
+            let mut e = make(name).unwrap();
+            let y = run_all(e.as_mut(), x);
+            print!(
+                " {:+.1} |",
+                metrics::rms_db(&y[h..]) - metrics::rms_db(&x[h..])
+            );
+        }
+        println!();
+    }
+}
+
+fn cmd_selftest() {
+    let n = RATE as usize * 6;
+    let x = signals::voiced(n, RATE, 31);
+    println!(
+        "STOI(x, x) = {:.4} (expect 1.0000)",
+        metrics::stoi(&x, &x, RATE).unwrap()
+    );
+    for snr in [20.0f32, 10.0, 5.0, 0.0, -5.0] {
+        let mut y = x.clone();
+        let nz = signals::pink(n, -26.0 - snr, 32);
+        y.iter_mut().zip(&nz).for_each(|(a, b)| *a += b);
+        println!(
+            "pink at {snr:>5} dB SNR: SI-SDR {:6.2} dB (expect ≈ SNR), STOI {:.3} (expect falling)",
+            metrics::si_sdr(&x, &y),
+            metrics::stoi(&x, &y, RATE).unwrap()
+        );
+    }
+    let sine: Vec<f32> = (0..n)
+        .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48000.0).sin())
+        .collect();
+    let down = metrics::resample(&sine, 48_000, 10_000);
+    let back = metrics::resample(&down, 10_000, 48_000);
+    let m = back.len().min(sine.len());
+    let mid = m / 4..3 * m / 4;
+    println!(
+        "resampler 1 kHz sine 48k→10k→48k: SI-SDR {:.1} dB, level {:+.3} dB",
+        metrics::si_sdr(&sine[mid.clone()], &back[mid.clone()]),
+        metrics::rms_db(&back[mid.clone()]) - metrics::rms_db(&sine[mid])
+    );
+}
+
+fn load_mono48(path: &str, channel: &str) -> Vec<f32> {
+    let w = wav::read(&PathBuf::from(path)).unwrap_or_else(|e| panic!("{e}"));
+    let x: Vec<f32> = match channel {
+        "mix" => (0..w.channels[0].len())
+            .map(|i| w.channels.iter().map(|c| c[i]).sum::<f32>() / w.channels.len() as f32)
+            .collect(),
+        c => w.channels[c.parse::<usize>().expect("--channel 0|1|mix")].clone(),
+    };
+    metrics::resample(&x, w.rate, RATE)
+}
+
+fn arg<'a>(a: &'a [String], k: &str) -> Option<&'a str> {
+    a.iter()
+        .position(|v| v == k)
+        .and_then(|i| a.get(i + 1))
+        .map(String::as_str)
+}
+
+fn cmd_eval(a: &[String]) {
+    let ch = arg(a, "--channel").unwrap_or("0");
+    let clean = load_mono48(arg(a, "--clean").expect("--clean"), ch);
+    // Either a paired noisy file (e.g. VCTK-DEMAND) or a noise file mixed at each --snr.
+    let paired = arg(a, "--noisy").map(|p| load_mono48(p, ch));
+    let noise = match &paired {
+        Some(_) => Vec::new(),
+        None => load_mono48(arg(a, "--noise").expect("--noise or --noisy"), ch),
+    };
+    let snrs: Vec<f32> = match &paired {
+        Some(_) => vec![f32::NAN],
+        None => arg(a, "--snr")
+            .unwrap_or("0,5,10,20")
+            .split(',')
+            .map(|v| v.parse().unwrap())
+            .collect(),
+    };
+    let out = arg(a, "--out").map(PathBuf::from);
+    let c_db = metrics::rms_db(&clean) as f32;
+    println!(
+        "SNR uses whole-file RMS of the clean file. Outputs aligned by cross-correlation (≤ 100 ms).\n"
+    );
+    println!("| SNR dB | engine | lag (samples) | SI-SDR dB | ΔSI-SDR | STOI | ΔSTOI |");
+    println!("|---|---|---|---|---|---|---|");
+    for snr in snrs {
+        let noisy: Vec<f32> = match &paired {
+            Some(p) => p[..p.len().min(clean.len())].to_vec(),
+            None => {
+                let mut nz: Vec<f32> = noise.iter().cycle().take(clean.len()).copied().collect();
+                signals::scale_to(&mut nz, c_db - snr);
+                clean.iter().zip(&nz).map(|(a, b)| a + b).collect()
+            }
+        };
+        let base_sdr = metrics::si_sdr(&clean, &noisy);
+        let base_stoi = metrics::stoi(&clean, &noisy, RATE).unwrap_or(f64::NAN);
+        println!("| {snr} | noisy | 0 | {base_sdr:.2} | — | {base_stoi:.3} | — |");
+        if let Some(d) = &out {
+            std::fs::create_dir_all(d).unwrap();
+            wav::write_mono_f32(&d.join(format!("snr{snr}_noisy.wav")), RATE, &noisy).unwrap();
+        }
+        for name in NAMES.iter().filter(|n| **n != "passthrough") {
+            let mut e = make(name).unwrap();
+            let y = run_all(e.as_mut(), &noisy);
+            let (lag, _) = metrics::best_lag(&noisy, &y, 4800);
+            let ya = &y[lag..];
+            let ca = &clean[..ya.len()];
+            let sdr = metrics::si_sdr(ca, ya);
+            let st = metrics::stoi(ca, ya, RATE).unwrap_or(f64::NAN);
+            println!(
+                "| {snr} | {name} | {lag} | {sdr:.2} | {:+.2} | {st:.3} | {:+.3} |",
+                sdr - base_sdr,
+                st - base_stoi
+            );
+            if let Some(d) = &out {
+                wav::write_mono_f32(&d.join(format!("snr{snr}_{name}.wav")), RATE, &y).unwrap();
+            }
+        }
+    }
+}
+
+fn cmd_run(a: &[String]) {
+    let name = arg(a, "--engine").expect("--engine");
+    let x = load_mono48(
+        arg(a, "--in").expect("--in"),
+        arg(a, "--channel").unwrap_or("0"),
+    );
+    let mut e = make(name).unwrap_or_else(|| panic!("unknown engine {name}; known: {NAMES:?}"));
+    let y = run_all(e.as_mut(), &x);
+    wav::write_mono_f32(&PathBuf::from(arg(a, "--out").expect("--out")), RATE, &y).unwrap();
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    match a.first().map(String::as_str) {
+        Some("selftest") => cmd_selftest(),
+        Some("latency") => cmd_latency(),
+        Some("timing") => cmd_timing(arg(&a, "--seconds").map_or(120, |v| v.parse().unwrap())),
+        Some("noise") => cmd_noise(),
+        Some("eval") => cmd_eval(&a),
+        Some("run") => cmd_run(&a),
+        Some("gen-synth") => {
+            // Synthetic WAVs to smoke-test `eval` end to end. Not speech; numbers from them mean nothing.
+            let d = PathBuf::from(arg(&a, "--out").expect("--out"));
+            std::fs::create_dir_all(&d).unwrap();
+            let n = RATE as usize * 8;
+            wav::write_mono_f32(&d.join("voiced.wav"), RATE, &signals::voiced(n, RATE, 41))
+                .unwrap();
+            wav::write_mono_f32(&d.join("fan.wav"), RATE, &signals::fan(n, -30.0, 42, RATE))
+                .unwrap();
+        }
+        _ => {
+            eprintln!(
+                "usage: g14d-bench-mic selftest | latency | timing [--seconds N] | noise\n\
+                 \x20      | eval --clean c.wav (--noise n.wav [--snr 0,5,10,20] | --noisy y.wav) [--channel 0|1|mix] [--out dir]\n\
+                 \x20      | run --engine NAME --in x.wav --out y.wav [--channel 0|1|mix]\n\
+                 engines: {NAMES:?}"
+            );
+            std::process::exit(2);
+        }
+    }
+}

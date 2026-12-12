@@ -39,3 +39,12 @@ python3 -I tools/verify/analyze.py switch /tmp/rec.raw /tmp/steady.json 4.0,10.0
 
 `--switch` times count from the start of playback; the analyser's times count from the start of the tone, 2.5 s later.
 `--switch-hard` sends the new values in one update instead of the fade sequence, to compare.
+
+## Daemon check
+
+`tools/verify/daemon.sh` builds the debug binaries and runs `g14d` on a private session bus (`dbus-run-session`) with
+private config, state and runtime directories and a private null sink as `speaker.sink`. It checks, by printing: the
+default preset on a fresh state, the filter output linked to the null sink, `g14 speaker set` and the live control value
+it leaves on the node, unknown ids rejected (CLI and raw `busctl`), the saved state, the watchdog restarting a killed
+filter-chain, the saved preset after a daemon restart, and no filter nodes left after stopping. It never touches the
+speakers, the default devices or the real session bus.

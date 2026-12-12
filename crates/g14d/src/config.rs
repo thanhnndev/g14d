@@ -1,0 +1,175 @@
+//! Locations and the plain `key = value` config and state files (no TOML parser: the workspace keeps its
+//! dependencies to zbus).
+//!
+//! - config: `$XDG_CONFIG_HOME/g14d/config` (default `~/.config/g14d/config`), written by the user;
+//! - state: `$XDG_STATE_HOME/g14d/state` (default `~/.local/state/g14d/state`), written by the daemon;
+//! - runtime: `$XDG_RUNTIME_DIR/g14d/` for the generated filter-chain config and its log.
+//!
+//! `G14D_CONFIG_DIR`, `G14D_STATE_DIR` and `G14D_RUNTIME_DIR` override the three directories (tests use them).
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+fn dir(override_var: &str, xdg_var: &str, home_fallback: &str) -> PathBuf {
+    if let Some(d) = env::var_os(override_var) {
+        return PathBuf::from(d);
+    }
+    let base = env::var_os(xdg_var).map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(home_fallback)
+    });
+    base.join("g14d")
+}
+
+pub fn config_dir() -> PathBuf {
+    dir("G14D_CONFIG_DIR", "XDG_CONFIG_HOME", ".config")
+}
+
+pub fn state_dir() -> PathBuf {
+    dir("G14D_STATE_DIR", "XDG_STATE_HOME", ".local/state")
+}
+
+pub fn runtime_dir() -> PathBuf {
+    if let Some(d) = env::var_os("G14D_RUNTIME_DIR") {
+        return PathBuf::from(d);
+    }
+    // Without XDG_RUNTIME_DIR there is no PipeWire session either; /tmp keeps the error readable.
+    PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into())).join("g14d")
+}
+
+/// Parse `key = value` lines; `#` starts a comment line; later keys win. Unparsable lines are returned as errors with
+/// their line number so a typo is reported instead of silently ignored.
+pub fn parse(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!(
+                "line {}: expected `key = value`, got `{line}`",
+                n + 1
+            ));
+        };
+        out.insert(k.trim().to_string(), v.trim().to_string());
+    }
+    Ok(out)
+}
+
+pub fn read(path: &Path) -> io::Result<BTreeMap<String, String>> {
+    match fs::read_to_string(path) {
+        Ok(t) => parse(&t).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {e}", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write `key = value` lines atomically (temp file + rename).
+pub fn write(path: &Path, header: &str, values: &BTreeMap<String, String>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut text = format!("# {header}\n");
+    for (k, v) in values {
+        text.push_str(&format!("{k} = {v}\n"));
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(tmp, path)
+}
+
+/// Speaker settings from the config file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeakerSettings {
+    /// Start the filter-chain at all (`speaker.enabled`, default true).
+    pub enabled: bool,
+    /// Sink the processed audio goes to (`speaker.sink`, default the GA403WM speakers).
+    pub sink: String,
+    /// Prefix of the filter's node names (`speaker.node_prefix`, default `g14d.speaker`).
+    pub node_prefix: String,
+    /// Name of the virtual sink (`speaker.description`, default `G14 Speakers`).
+    pub description: String,
+    /// Directory holding `libg14d_dsp.so` (`speaker.ladspa_path`); default: next to the g14d binary if it is there,
+    /// else `/usr/lib/ladspa`.
+    pub ladspa_path: PathBuf,
+}
+
+impl SpeakerSettings {
+    pub fn from_map(m: &BTreeMap<String, String>) -> Result<Self, String> {
+        let target = g14d_core::filter_chain::Target::ga403wm_speakers();
+        let get = |k: &str| m.get(k).cloned();
+        let enabled = match get("speaker.enabled").as_deref() {
+            None | Some("true") => true,
+            Some("false") => false,
+            Some(v) => {
+                return Err(format!(
+                    "speaker.enabled: expected true or false, got `{v}`"
+                ));
+            }
+        };
+        Ok(Self {
+            enabled,
+            sink: get("speaker.sink").unwrap_or(target.sink),
+            node_prefix: get("speaker.node_prefix").unwrap_or(target.node_prefix),
+            description: get("speaker.description").unwrap_or(target.description),
+            ladspa_path: get("speaker.ladspa_path")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_ladspa_path),
+        })
+    }
+}
+
+fn default_ladspa_path() -> PathBuf {
+    let plugin = format!("{}.so", g14d_core::filter_chain::dsp::PLUGIN);
+    if let Some(dir) = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        && dir.join(&plugin).exists()
+    {
+        return dir;
+    }
+    PathBuf::from("/usr/lib/ladspa")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_keys_comments_and_reports_bad_lines() {
+        let m = parse("# c\n speaker.sink = a.b \n\nspeaker.enabled=false\n").unwrap();
+        assert_eq!(m["speaker.sink"], "a.b");
+        assert_eq!(m["speaker.enabled"], "false");
+        assert!(parse("oops\n").unwrap_err().contains("line 1"));
+    }
+
+    #[test]
+    fn speaker_defaults_and_overrides() {
+        let d = SpeakerSettings::from_map(&BTreeMap::new()).unwrap();
+        assert!(d.enabled);
+        assert_eq!(d.sink, "alsa_output.pci-0000_65_00.6.analog-stereo");
+        let m = parse("speaker.sink = x\nspeaker.enabled = false").unwrap();
+        let s = SpeakerSettings::from_map(&m).unwrap();
+        assert_eq!((s.sink.as_str(), s.enabled), ("x", false));
+        assert!(SpeakerSettings::from_map(&parse("speaker.enabled = yes").unwrap()).is_err());
+    }
+
+    #[test]
+    fn write_then_read_round_trips() {
+        let dir = env::temp_dir().join(format!("g14d-config-test-{}", std::process::id()));
+        let path = dir.join("state");
+        let mut m = BTreeMap::new();
+        m.insert("speaker.preset".to_string(), "movie-detailed".to_string());
+        write(&path, "test", &m).unwrap();
+        assert_eq!(read(&path).unwrap(), m);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

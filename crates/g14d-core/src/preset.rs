@@ -5,44 +5,233 @@ use crate::fitted;
 use crate::leveler::LevelerParams;
 use crate::measured::{self, MeasuredState};
 
-/// Speaker processing preset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Intelligent EQ setting of the Game, Movie and Music profiles on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ieq {
+    Detailed,
+    /// The Windows default.
+    Balanced,
+    Warm,
+    Off,
+}
+
+impl Ieq {
+    pub const ALL: [Ieq; 4] = [Ieq::Detailed, Ieq::Balanced, Ieq::Warm, Ieq::Off];
+
+    /// Suffix of the measured state label (`movie_<suffix>`).
+    fn label_suffix(self) -> &'static str {
+        match self {
+            Ieq::Detailed => "detailed",
+            Ieq::Balanced => "balanced",
+            Ieq::Warm => "warm",
+            Ieq::Off => "off",
+        }
+    }
+
+    /// Suffix of the preset id; Balanced has none, so `movie` is Movie with Balanced IEQ.
+    fn id_suffix(self) -> &'static str {
+        match self {
+            Ieq::Detailed => "-detailed",
+            Ieq::Balanced => "",
+            Ieq::Warm => "-warm",
+            Ieq::Off => "-ieq-off",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Ieq::Detailed => "Detailed",
+            Ieq::Balanced => "Balanced",
+            Ieq::Warm => "Warm",
+            Ieq::Off => "IEQ off",
+        }
+    }
+}
+
+/// Profile as chosen on Windows; a [`SpeakerPreset`] is a profile plus its options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Profile {
+    Off,
+    Dynamic,
+    Game,
+    Movie,
+    Music,
+    Voice,
+    Custom,
+}
+
+impl Profile {
+    pub const ALL: [Profile; 7] = [
+        Profile::Off,
+        Profile::Dynamic,
+        Profile::Game,
+        Profile::Movie,
+        Profile::Music,
+        Profile::Voice,
+        Profile::Custom,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Profile::Off => "Off",
+            Profile::Dynamic => "Dynamic",
+            Profile::Game => "Game",
+            Profile::Movie => "Movie",
+            Profile::Music => "Music",
+            Profile::Voice => "Voice",
+            Profile::Custom => "Custom",
+        }
+    }
+}
+
+/// Speaker processing preset: one measured Windows state (or Off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpeakerPreset {
     /// No processing: flat control values on the running filter ([`SpeakerChain::flat`]).
     Off,
     /// Dolby "Dynamic", the Windows default. Priority preset.
     Dynamic,
-    /// Dolby "Game" with Performance mode on. Priority preset.
+    /// Dolby "Game" with Performance mode on (no IEQ choice). Priority preset.
     GamePerformance,
-    Movie,
-    Music,
+    /// Dolby "Game" with Performance mode off.
+    Game(Ieq),
+    Movie(Ieq),
+    Music(Ieq),
     Voice,
+    /// "Custom 1" with a flat EQ and the Surround virtualizer and Volume leveler toggles.
+    Custom {
+        virtualizer: bool,
+        leveler: bool,
+    },
 }
 
 impl SpeakerPreset {
-    pub const ALL: [SpeakerPreset; 6] = [
+    /// Every preset, grouped by profile, Windows defaults first within a profile.
+    pub const ALL: [SpeakerPreset; 20] = [
         SpeakerPreset::Off,
         SpeakerPreset::Dynamic,
         SpeakerPreset::GamePerformance,
-        SpeakerPreset::Movie,
-        SpeakerPreset::Music,
+        SpeakerPreset::Game(Ieq::Balanced),
+        SpeakerPreset::Game(Ieq::Detailed),
+        SpeakerPreset::Game(Ieq::Warm),
+        SpeakerPreset::Game(Ieq::Off),
+        SpeakerPreset::Movie(Ieq::Balanced),
+        SpeakerPreset::Movie(Ieq::Detailed),
+        SpeakerPreset::Movie(Ieq::Warm),
+        SpeakerPreset::Movie(Ieq::Off),
+        SpeakerPreset::Music(Ieq::Balanced),
+        SpeakerPreset::Music(Ieq::Detailed),
+        SpeakerPreset::Music(Ieq::Warm),
+        SpeakerPreset::Music(Ieq::Off),
         SpeakerPreset::Voice,
+        SpeakerPreset::Custom {
+            virtualizer: true,
+            leveler: true,
+        },
+        SpeakerPreset::Custom {
+            virtualizer: true,
+            leveler: false,
+        },
+        SpeakerPreset::Custom {
+            virtualizer: false,
+            leveler: true,
+        },
+        SpeakerPreset::Custom {
+            virtualizer: false,
+            leveler: false,
+        },
     ];
 
-    /// Stable id used in config files, the CLI and D-Bus.
-    pub fn id(self) -> &'static str {
+    /// Stable id used in config files, the CLI and D-Bus, e.g. `movie`, `movie-detailed`, `custom-no-leveler`.
+    pub fn id(self) -> String {
         match self {
-            SpeakerPreset::Off => "off",
-            SpeakerPreset::Dynamic => "dynamic",
-            SpeakerPreset::GamePerformance => "game-performance",
-            SpeakerPreset::Movie => "movie",
-            SpeakerPreset::Music => "music",
-            SpeakerPreset::Voice => "voice",
+            SpeakerPreset::Off => "off".into(),
+            SpeakerPreset::Dynamic => "dynamic".into(),
+            SpeakerPreset::GamePerformance => "game-performance".into(),
+            SpeakerPreset::Game(i) => format!("game{}", i.id_suffix()),
+            SpeakerPreset::Movie(i) => format!("movie{}", i.id_suffix()),
+            SpeakerPreset::Music(i) => format!("music{}", i.id_suffix()),
+            SpeakerPreset::Voice => "voice".into(),
+            SpeakerPreset::Custom {
+                virtualizer,
+                leveler,
+            } => {
+                let mut id = String::from("custom");
+                if !virtualizer {
+                    id.push_str("-no-virtualizer");
+                }
+                if !leveler {
+                    id.push_str("-no-leveler");
+                }
+                id
+            }
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.id() == id)
+    }
+
+    pub fn profile(self) -> Profile {
+        match self {
+            SpeakerPreset::Off => Profile::Off,
+            SpeakerPreset::Dynamic => Profile::Dynamic,
+            SpeakerPreset::GamePerformance | SpeakerPreset::Game(_) => Profile::Game,
+            SpeakerPreset::Movie(_) => Profile::Movie,
+            SpeakerPreset::Music(_) => Profile::Music,
+            SpeakerPreset::Voice => Profile::Voice,
+            SpeakerPreset::Custom { .. } => Profile::Custom,
+        }
+    }
+
+    /// IEQ setting, for the profiles that have one.
+    pub fn ieq(self) -> Option<Ieq> {
+        match self {
+            SpeakerPreset::Game(i) | SpeakerPreset::Movie(i) | SpeakerPreset::Music(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Human-readable name, e.g. `Movie · Detailed`, `Game · Performance`, `Custom · virtualizer off`.
+    pub fn name(self) -> String {
+        let p = self.profile().name();
+        match self {
+            SpeakerPreset::GamePerformance => format!("{p} · Performance"),
+            SpeakerPreset::Game(i) | SpeakerPreset::Movie(i) | SpeakerPreset::Music(i) => {
+                format!("{p} · {}", i.name())
+            }
+            SpeakerPreset::Custom {
+                virtualizer,
+                leveler,
+            } => match (virtualizer, leveler) {
+                (true, true) => p.to_string(),
+                (true, false) => format!("{p} · leveler off"),
+                (false, true) => format!("{p} · virtualizer off"),
+                (false, false) => format!("{p} · virtualizer and leveler off"),
+            },
+            _ => p.to_string(),
+        }
+    }
+
+    /// Label of the measured state (`data2/<label>`), `None` for Off.
+    pub fn state_label(self) -> Option<String> {
+        Some(match self {
+            SpeakerPreset::Off => return None,
+            SpeakerPreset::Dynamic => "dynamic".into(),
+            SpeakerPreset::GamePerformance => "game_perf".into(),
+            SpeakerPreset::Game(i) => format!("game_{}", i.label_suffix()),
+            SpeakerPreset::Movie(i) => format!("movie_{}", i.label_suffix()),
+            SpeakerPreset::Music(i) => format!("music_{}", i.label_suffix()),
+            SpeakerPreset::Voice => "voice".into(),
+            SpeakerPreset::Custom {
+                virtualizer,
+                leveler,
+            } => format!(
+                "custom_virt{}_lev{}",
+                u8::from(virtualizer),
+                u8::from(leveler)
+            ),
+        })
     }
 
     /// Chain to apply to the running filter: the measured chain, or [`SpeakerChain::flat`] for Off.
@@ -52,15 +241,7 @@ impl SpeakerPreset {
 
     /// Measured Dolby state this preset rebuilds (`None` for [`SpeakerPreset::Off`]).
     pub fn measured(self) -> Option<&'static MeasuredState> {
-        let label = match self {
-            SpeakerPreset::Off => return None,
-            SpeakerPreset::Dynamic => "dynamic",
-            SpeakerPreset::GamePerformance => "game_perf",
-            SpeakerPreset::Movie => "movie_balanced",
-            SpeakerPreset::Music => "music_balanced",
-            SpeakerPreset::Voice => "voice",
-        };
-        measured::find(label)
+        measured::find(&self.state_label()?)
     }
 
     /// Processing chain rebuilt from the measurement (`None` for [`SpeakerPreset::Off`]).
@@ -157,11 +338,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ids_round_trip() {
+    fn ids_round_trip_and_are_unique() {
+        let mut seen = std::collections::HashSet::new();
         for p in SpeakerPreset::ALL {
-            assert_eq!(SpeakerPreset::from_id(p.id()), Some(p));
+            assert_eq!(SpeakerPreset::from_id(&p.id()), Some(p));
+            assert!(seen.insert(p.id()), "duplicate id {}", p.id());
         }
         assert_eq!(SpeakerPreset::from_id("dolby"), None);
+    }
+
+    #[test]
+    fn earlier_ids_still_work() {
+        assert_eq!(
+            SpeakerPreset::from_id("movie"),
+            Some(SpeakerPreset::Movie(Ieq::Balanced))
+        );
+        assert_eq!(
+            SpeakerPreset::from_id("music"),
+            Some(SpeakerPreset::Music(Ieq::Balanced))
+        );
+        assert_eq!(
+            SpeakerPreset::from_id("game-performance"),
+            Some(SpeakerPreset::GamePerformance)
+        );
+    }
+
+    #[test]
+    fn every_measured_state_has_one_preset() {
+        let labels: Vec<String> = SpeakerPreset::ALL
+            .iter()
+            .filter_map(|p| p.state_label())
+            .collect();
+        for s in crate::measured::STATES
+            .iter()
+            .chain(std::iter::once(&crate::measured::VOICE))
+        {
+            assert_eq!(
+                labels.iter().filter(|l| *l == s.label).count(),
+                1,
+                "{}",
+                s.label
+            );
+        }
+        assert_eq!(labels.len(), crate::measured::STATES.len() + 1);
+    }
+
+    #[test]
+    fn every_preset_belongs_to_its_profile() {
+        for p in SpeakerPreset::ALL {
+            assert_eq!(
+                p.ieq().is_some(),
+                matches!(p.profile(), Profile::Movie | Profile::Music)
+                    || matches!(p, SpeakerPreset::Game(_)),
+                "{}",
+                p.id()
+            );
+            assert!(p.name().starts_with(p.profile().name()));
+        }
+        for profile in Profile::ALL {
+            assert!(
+                SpeakerPreset::ALL.iter().any(|p| p.profile() == profile),
+                "{profile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn leveler_toggle_matches_measurement() {
+        // Custom with the leveler on boosts quiet input far more than with it off (+22.9 vs +3.1 dB at -40 dBFS).
+        let on = SpeakerPreset::Custom {
+            virtualizer: false,
+            leveler: true,
+        }
+        .chain()
+        .unwrap();
+        let off = SpeakerPreset::Custom {
+            virtualizer: false,
+            leveler: false,
+        }
+        .chain()
+        .unwrap();
+        assert!(on.leveler.max_boost_db() > off.leveler.max_boost_db() + 15.0);
     }
 
     #[test]
@@ -180,12 +437,17 @@ mod tests {
 
     #[test]
     fn widener_only_where_measured() {
-        let has = |p: SpeakerPreset| p.chain().unwrap().widener.is_some();
-        assert!(has(SpeakerPreset::Dynamic));
-        assert!(has(SpeakerPreset::GamePerformance));
-        assert!(has(SpeakerPreset::Movie));
-        assert!(!has(SpeakerPreset::Music), "music has no virtualizer");
-        assert!(!has(SpeakerPreset::Voice));
+        // Measured: Dynamic, Movie, Game and Custom with the virtualizer on decorrelate; Music, Voice and Custom with
+        // the virtualizer off do not (dolby-results.md, phase 2 item 4).
+        for p in SpeakerPreset::ALL {
+            let Some(c) = p.chain() else { continue };
+            let expected = match p {
+                SpeakerPreset::Music(_) | SpeakerPreset::Voice => false,
+                SpeakerPreset::Custom { virtualizer, .. } => virtualizer,
+                _ => true,
+            };
+            assert_eq!(c.widener.is_some(), expected, "{}", p.id());
+        }
     }
 
     #[test]

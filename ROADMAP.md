@@ -10,22 +10,24 @@ Last reviewed 2026-12-12.
 
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
-| Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
+| Repo, baseline | Workspace, README (EN/VI), baseline of this machine, D-Bus name and config location | CI | — |
 | NPU bring-up | Plugin rebuilt for XRT 2.25 and loads | `xrt-smi examine` with unlimited memlock | Re-login (`realtime` group not active yet, `ulimit -l` = 8192) |
 | Mic | `Denoiser` trait only | NPU smoke test, then benchmark | NPU bring-up |
-| Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
+| Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
-| Daemon / CLI / tray / GUI | `g14 speaker list` / `render` / `controls` / `measured` (offline); GUI toolkits reviewed from docs | Daemon after the speaker chain is stable; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
+| Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, `g14 speaker get` / `set`, offline `g14` commands; GUI toolkits reviewed from docs | Install and run as a user service; tray; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
 
-Nothing is installed on the system by g14d yet. Every speaker test so far ran in an isolated PipeWire filter-chain feeding a
-private null sink.
+Nothing is installed on the system by g14d yet. Every speaker and daemon test so far ran in an isolated PipeWire
+filter-chain feeding a private null sink (the daemon on a private session bus).
 
 ## Phase 0 — Repository and baseline
 
-- ☑ Cargo workspace (edition 2024, no external crates so far), README in English and Vietnamese, roadmap, MIT licence.
+- ☑ Cargo workspace (edition 2024; the only external crate is zbus, in `g14d` and `g14`), README in English and Vietnamese, roadmap, MIT licence.
 - ☑ Record the baseline of this machine in `docs/baseline.md`: kernel, PipeWire/WirePlumber versions, ALSA controls of the
   ALC285 + CS35L56, the default mic and speaker nodes, NPU, display, asusctl state.
-- ☐ Decide the D-Bus name and config location (`~/.config/g14d/config.toml`).
+- ☑ D-Bus name `dev.thanhnn.G14d` (reverse DNS of the owner's domain thanhnn.dev), object `/dev/thanhnn/G14d`,
+  interfaces `dev.thanhnn.G14d1` and `dev.thanhnn.G14d1.Speaker` (constants in `g14d_core::dbus`). Config
+  `~/.config/g14d/config` and state `~/.local/state/g14d/state`, plain `key = value` (no TOML crate).
 - ☐ CI: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` on every push.
 
 ## Phase 1 — Microphone: benchmark first, NPU first
@@ -112,13 +114,31 @@ and **Game + Performance**.
   `pipewire -c filter-chain.conf`, private null sink removed afterwards, the recorder checked to be on its monitor, nothing
   to the speakers), tones at −20 dBFS against the Windows data:
 
-  | Preset | Mono shape (RMS / max) | Side − mid (RMS / max) | Level steps −60…−1 dBFS at 1 kHz |
+  | Preset | Mono shape (RMS / max, dB) | Side − mid (RMS / max, dB) | Level steps −60…−1 dBFS at 1 kHz (RMS / max, dB) |
   |---|---|---|---|
-  | Dynamic | 0.31 / 0.6 dB | 0.37 / 0.9 dB | 0.13 / 0.27 dB |
-  | Game + Performance | 0.26 / 0.5 dB | 0.52 / 1.1 dB | 0.21 / 0.34 dB |
-  | Movie | 0.73 / 1.6 dB | 0.58 / 0.9 dB | 0.09 / 0.14 dB |
-  | Music | 0.58 / 0.9 dB | 0.02 dB (widener bypassed) | 0.07 / 0.14 dB |
-  | Voice | 0.46 / 0.9 dB | 0.05 dB (widener bypassed) | 0.30 / 0.51 dB |
+  | Dynamic | 0.31 / 0.6 | 0.37 / 0.9 | 0.13 / 0.27 |
+  | Game · Performance | 0.26 / 0.5 | 0.52 / 1.1 | 0.21 / 0.34 |
+  | Game · Balanced | 0.91 / 1.4 | 0.44 / 0.9 | 0.25 / 0.39 |
+  | Game · Detailed | 0.87 / 1.6 | 0.71 / 1.7 | 0.14 / 0.21 |
+  | Game · Warm | 0.67 / 1.3 | 0.69 / 1.7 | 0.16 / 0.26 |
+  | Game · IEQ off | 0.38 / 1.0 | 0.63 / 1.1 | 0.22 / 0.35 |
+  | Movie · Balanced | 0.73 / 1.6 | 0.58 / 0.9 | 0.09 / 0.14 |
+  | Movie · Detailed | 0.66 / 1.2 | 0.53 / 1.0 | 0.43 / 0.56 |
+  | Movie · Warm | 0.43 / 0.8 | 0.59 / 1.2 | 0.33 / 0.51 |
+  | Movie · IEQ off | 0.33 / 0.6 | 0.56 / 1.0 | 0.51 / 0.73 |
+  | Music · Balanced | 0.58 / 0.9 | 0.02 (bypassed) | 0.07 / 0.14 |
+  | Music · Detailed | 0.68 / 1.5 | 0.02 (bypassed) | 0.03 / 0.07 |
+  | Music · Warm | 0.60 / 1.4 | 0.02 (bypassed) | 0.48 / 0.99 |
+  | Music · IEQ off | 0.56 / 0.9 | 0.01 (bypassed) | 0.01 / 0.02 |
+  | Voice | 0.46 / 0.9 | 0.05 (bypassed) | 0.30 / 0.51 |
+  | Custom | 0.72 / 1.2 | 0.60 / 1.2 | **1.08 / 1.44** |
+  | Custom · leveler off | 0.63 / 1.1 | 0.53 / 0.9 | 0.28 / 0.47 |
+  | Custom · virtualizer off | 0.73 / 1.7 | 0.23 / 0.5 | **1.04 / 1.38** |
+  | Custom · virtualizer and leveler off | 0.63 / 1.2 | 0.13 / 0.4 | 0.25 / 0.46 |
+
+  All 19 within ±2 dB on shape and side − mid. Levels are within ±1 dB except Custom with the leveler on: from −12 dBFS
+  up the Linux chain is 1.1–1.4 dB louder than Windows (−60: −1.1, −40: −0.4, −24: +0.8, −12: +1.3, −6: +1.1,
+  −1: +1.4 dB). Listed under technical debt.
 
   Same numbers with the fixed graph (`bq_raw` slots) as with the earlier per-preset graph.
 
@@ -153,10 +173,11 @@ and **Game + Performance**.
 
 ### Features measured on Windows but not offered yet
 
-- ☐ Intelligent EQ variants **Detailed**, **Warm** and **Off** for Game, Movie and Music (`*_detailed`, `*_warm`,
-  `*_off` in `data2`): only *Balanced* is mapped. Fitting them is a rerun of `tools/fit_eq.py` with more states.
-- ☐ Game presets other than Performance (`game_balanced`, …) and the Custom toggles (`custom_virt{0,1}_lev{0,1}`:
-  virtualizer and leveler on/off).
+- ☑ Every measured state is a preset (20 with Off): Dynamic; Game with Performance mode, or with IEQ Detailed /
+  Balanced / Warm / Off; Movie and Music with the four IEQ settings; Voice; Custom with the Surround virtualizer and
+  Volume leveler toggles. `SpeakerPreset` exposes `profile()`, `ieq()` and `name()` so a UI can group them as Windows
+  does. Earlier ids keep working (`movie` = Movie · Balanced). Fits: EQ 0.25–0.44 dB RMS, widener 0.26–0.44 dB RMS.
+  Custom's EQ sliders (Custom 1–3) were not measured (low priority for the owner) and are not offered.
 - ☐ Dialog enhancer as its own speech-aware stage. Today it is folded into the static EQ at the level it was measured
   (−20 dBFS sweep), so it is always on and does not react to speech.
 - ☐ Signal-adaptive behaviour between 1 and 5 kHz: the hard-panned one-channel sweep disagrees with the mono sweep and
@@ -168,20 +189,23 @@ and **Game + Performance**.
 
 ### Technical debt (speakers)
 
-- The switch's 60 ms waits assume the largest quantum (2048). The daemon can read the running quantum and wait
+- The switch's 60 ms waits assume the largest quantum (2048). The daemon (`g14d`, now running them) can read the running quantum and wait
   "ramp + 2 blocks" instead, which would shorten the 115–155 ms gap at the default quantum.
 - Runtime switching writes coefficients for 48 kHz (`g14 speaker controls` / `switch`); the daemon must use the graph's
   actual rate. The initial config carries coefficients for 44.1–192 kHz.
 - The leveler sits after the EQ and widener, so its detector sees EQ'd and widened signal: wide or bass-heavy content
   is levelled slightly harder than the 1 kHz mono measurement. Decide by listening and the full-program replay whether
   to move the detector before the linear part (side-chain) or leave it.
-- `fitted.rs` is generated but nothing checks it is current: add a test or CI step that reruns `tools/fit_eq.py` when
-  the measurement repo is present and diffs the output. The fit also depends on a sibling checkout of
-  `zephyrus-g14-linux-migration`; pin the commit in the generated header.
+- `fitted.rs` records the measurement commit (`fitted::SOURCE_COMMIT`) and `python3 -I tools/fit_eq.py --check`
+  regenerates and compares it; nothing runs the check automatically yet (CI, Phase 0). The fit needs the sibling
+  checkout of `zephyrus-g14-linux-migration`.
 - The fitted curves are evaluated at 48 kHz (`preset::SAMPLE_RATE`). PipeWire builtins take Hz so the filters stay
   right at other rates, but the predicted curves and tests assume 48 kHz.
 - `Target::ga403wm_speakers()` hard-codes the ALSA sink name; the daemon should find the speaker sink by its port
   (`analog-output-speaker`) instead.
+- Custom with the Volume leveler on is 1.1–1.4 dB louder than Windows from −12 dBFS up (the only preset outside ±1 dB
+  on levels). Likely the leveler's high-level gains for this state; check the measured 1 kHz gains against the fitted
+  EQ at 1 kHz before changing the leveler.
 - LADSPA unique IDs 7140601 / 7140602 are self-assigned, not registered.
 - `MeasuredState::dialog_2k_db` and `rho_uncorrelated` are no longer used by the chain (kept as data).
 
@@ -202,11 +226,24 @@ Needs the factory ICC files from the Windows backup (`GA403WM_1002_834C419C*.icm
 
 - ◐ `g14` CLI (offline only): `g14 speaker list`, `render <preset>`, `controls <preset>` (one Props update),
   `switch <preset>` (click-free fade sequence), `measured <preset>` (Windows gains, used by `tools/verify`).
-- ☐ `g14d` user service (systemd `--user`): owns presets, display rules, mic backend selection; D-Bus API for clients.
-  The binary is a stub today.
-- ☐ CLI against the daemon: `g14 speaker set dynamic`, `g14 mic status`, `g14 display rules`.
+- ◐ `g14d` user daemon, speaker part done and checked with `tools/verify/daemon.sh` (private session bus, null sink):
+  - runs the filter-chain as a child `pipewire -c filter-chain.conf` with a private config dir under
+    `$XDG_RUNTIME_DIR/g14d`, `PR_SET_PDEATHSIG` so it never outlives the daemon, restarts it within 2 s if it stops,
+    refuses to start a second copy of the same node;
+  - `dev.thanhnn.G14d1.Speaker`: `ListPresets() → a(sss)`, `SetPreset(s)` (click-free fade, about 140 ms round trip
+    measured), properties `Preset` (emits change), `Running`, `LastError`; unknown ids → `InvalidArgs`;
+  - remembers the preset in the state file, starts with Dynamic when there is none;
+  - config keys `speaker.enabled`, `speaker.sink`, `speaker.node_prefix`, `speaker.description`, `speaker.ladspa_path`;
+  - `packaging/systemd/g14d.service` (`Type=dbus`), not installed. Not run on the real session bus or speakers yet.
+  - To do: display rules and mic backend selection; not making the virtual sink the default yet (WirePlumber
+    decides; the user picks "G14 Speakers"); graph rate and quantum from PipeWire instead of 48 kHz / 60 ms waits;
+    `SetPreset` blocks the bus thread for the ~120 ms of the fade.
+- ◐ CLI against the daemon: `g14 speaker get`, `g14 speaker set <preset>` done; `g14 mic status`, `g14 display rules`
+  to do.
 - ☐ Tray (StatusNotifierItem via `ksni`); check that Noctalia shows it.
-- ☐ Measure idle CPU and RSS of the daemon.
+- ◐ Idle cost, measured over 60 s (release build, nothing playing, private bus): `g14d` 0 CPU ticks (< 0.02 %), RSS
+  4.2 MB; its filter-chain child 0 ticks, RSS 10.2 MB. CPU while audio plays through the chain is still to measure
+  (Phase 2).
 
 ## Phase 5 — GUI
 

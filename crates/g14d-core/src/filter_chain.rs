@@ -547,7 +547,12 @@ mod tests {
 
     #[test]
     fn music_bypasses_the_widener() {
-        let c = controls(&SpeakerPreset::Music.chain().unwrap(), 48_000.0);
+        let c = controls(
+            &SpeakerPreset::Music(crate::preset::Ieq::Balanced)
+                .chain()
+                .unwrap(),
+            48_000.0,
+        );
         let get = |n: &str| c.iter().find(|c| c.name == n).unwrap().value;
         assert_eq!(get("side:Gain 1"), 0.5);
         assert_eq!(get("ms_0:b0"), 1.0, "music: widener slots are identity");
@@ -558,7 +563,12 @@ mod tests {
 
     #[test]
     fn switch_fades_out_applies_muted_then_fades_in() {
-        let steps = switch_steps(&SpeakerPreset::Music.chain().unwrap(), 48_000.0);
+        let steps = switch_steps(
+            &SpeakerPreset::Music(crate::preset::Ieq::Balanced)
+                .chain()
+                .unwrap(),
+            48_000.0,
+        );
         let level = |s: &SwitchStep| {
             s.controls
                 .iter()

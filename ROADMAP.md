@@ -67,22 +67,36 @@ Source data: `zephyrus-g14-linux-migration/dolby-capture/data2`. Priority preset
 
 - ☐ Check the kernel speaker fix (CS35L56 woofers on DAC1): both woofers play, `AMP speaker` control level.
 - ☐ Measure the Linux speaker path with the same loopback method as on Windows (PipeWire monitor), so curves compare directly.
-- ◐ `g14d-core`: measured dynamics of all 19 states, preset → chain mapping, RBJ biquad maths, crossfeed gain from the
-  measured correlation, and a filter-chain generator (`g14 speaker render <preset>`). Every preset renders a config that
-  PipeWire's own parser accepts (`spa-json-dump`). Intelligent EQ is not fitted yet (empty).
+- ◐ `g14d-core`: measured dynamics of all 19 states, preset → chain mapping, RBJ biquad maths, fitted linear part
+  (`fitted.rs`, generated) and a filter-chain generator (`g14 speaker render <preset>`). Every preset renders a config
+  that PipeWire's own parser accepts (`spa-json-dump`).
 - ◐ `g14d-dsp`: LADSPA plugin in plain Rust (no dependencies), labels `g14d_leveler` and `g14d_limiter`.
   - Leveler: stereo-linked 10 ms RMS detector, measured static curve, expander taper to 0 dB at −90 dBFS so silence is
     not lifted, attack/release smoothing in dB. Matches the measured curve within 0.5 dB on steady sines.
   - Limiter: 1.5 ms look-ahead (72 samples at 48 kHz), sliding minimum + moving average, so no sample exceeds the ceiling.
-  - Loaded in a real PipeWire filter-chain (Game + Performance preset, private null sink, no audio to the speakers):
-    −40 dBFS in settles near −20 dBFS out, full-scale noise is held at −0.3 dBFS.
-  - Known issue for the verification loop: the measured 1 kHz gains already include the virtualizer's effect on a
-    centred (L = R) signal, and the crossfeed also lowers centred content (about −3 dB at k = 0.31), so the two are
-    partly counted twice. The in-band crossfeed gain is also underestimated (see `Crossfeed::from_correlation`).
-- ☐ Linear part with PipeWire built-ins: Intelligent EQ (`param_eq` / `bq_*`), dialog enhancer (`bq_peaking`),
-  virtualizer (low-passed out-of-phase crossfeed with `mixer`).
-- ☐ Dynamic part in `g14d-dsp` (LADSPA): volume leveler matching the measured curves (+23…+26 dB at −40 dBFS for Movie/Game,
-  +4.5 dB for Dynamic, attack < 0.1 s, release ≈ 0.45–0.7 s) and a peak limiter capped at 0 dBFS.
+- ◐ Linear part with PipeWire built-ins, fitted by `tools/fit_eq.py` (standard-library Python) from the Windows captures:
+  - Intelligent EQ + dialog enhancer as one per-channel `bq_*` cascade (3–6 bands), fitted to the mono sweep
+    (`ref_both`); fit error 0.25–0.4 dB RMS.
+  - Virtualizer as a **mid/side widener** (side signal filtered by 3–6 `bq_*` bands, recombined with `mixer`), fitted to
+    the side/mid ratio of the uncorrelated pink-noise run (side +10 dB below 800 Hz, −9 dB near 4 kHz, 0 dB above 6 kHz).
+    This replaces the out-of-phase crossfeed: mono content passes untouched, so the old crossfeed/leveler double count
+    is gone, and the leveler gains only lose the EQ's 1 kHz gain.
+  - Not a static filter on Windows: the hard-panned one-channel sweep does not agree with the mono sweep and the
+    noise run between 1 and 5 kHz (up to 20 dB in Dynamic), so Dolby adapts to the signal there. The static fit follows
+    the mono sweep and the noise run, which are closer to real programme material.
+- ◐ Verification in a real PipeWire filter-chain (isolated `pipewire -c filter-chain.conf`, private null sink, the
+  recorder checked to be on its monitor, nothing to the speakers), tones at −20 dBFS against the Windows data:
+
+  | Preset | Mono shape (RMS / max) | Side − mid (RMS / max) | Level steps −60…−1 dBFS at 1 kHz |
+  |---|---|---|---|
+  | Dynamic | 0.31 / 0.6 dB | 0.37 / 0.9 dB | within 0.3 dB |
+  | Game + Performance | 0.26 / 0.5 dB | 0.52 / 1.1 dB | within 0.3 dB |
+  | Movie | 0.73 / 1.6 dB | 0.58 / 0.9 dB | — |
+  | Music | 0.58 dB | 0.02 dB (no widener) | — |
+  | Voice | 0.46 dB | 0.05 dB (no widener) | — |
+
+  Linear columns use flat leveler gains; side − mid is ~1.5 dB lower with the leveler on, because a pure side tone
+  comes out of the widener 10 dB louder (the Windows run had mid and side present together).
 - ☐ Generate one filter-chain preset per profile into `presets/speaker/`.
 - ☐ Verification loop: replay the Windows test program on Linux, compare to the Windows captures, tune until within ±2 dB
   (EQ) and ±1 dB (leveler static curve).

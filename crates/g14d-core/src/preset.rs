@@ -1,6 +1,7 @@
 //! Speaker presets: which measured state each one rebuilds, and the processing chain derived from it.
 
-use crate::biquad::{Band, Kind};
+use crate::biquad::{Band, cascade_db};
+use crate::fitted;
 use crate::leveler::LevelerParams;
 use crate::measured::{self, MeasuredState};
 
@@ -59,78 +60,74 @@ impl SpeakerPreset {
 
     /// Processing chain for this preset (`None` for [`SpeakerPreset::Off`]).
     pub fn chain(self) -> Option<SpeakerChain> {
-        self.measured().map(SpeakerChain::from_measured)
+        self.measured().and_then(SpeakerChain::from_measured)
     }
 }
 
-/// Virtualizer: each side gets the other side low-passed and inverted (out-of-phase crossfeed).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Crossfeed {
-    pub cutoff_hz: f64,
-    /// Linear gain of the inverted crossfeed path (0..1).
-    pub gain: f64,
+/// Virtualizer as a mid/side widener: `S` = (L - R) / 2 is filtered by `bands` and scaled by `gain_db`, then
+/// `L' = M + S'`, `R' = M - S'`. Mono content (S = 0) passes untouched, so the widener never changes the level the
+/// leveler sees on centred material (the double count of the old out-of-phase crossfeed).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Widener {
+    pub gain_db: f64,
+    pub bands: Vec<Band>,
 }
 
-/// Crossfeed only acts below this frequency (dolby-results.md, phase 1 item 3).
-pub const CROSSFEED_CUTOFF_HZ: f64 = 5500.0;
-
-impl Crossfeed {
-    /// Crossfeed gain `k` that turns uncorrelated equal-power input into output correlation `rho` (< 0):
-    /// with `L' = L - kR`, `R' = R - kL`, `rho = -2k / (1 + k²)`.
-    ///
-    /// The measured `rho` is broadband while the crossfeed only acts below the cutoff, so this underestimates the
-    /// in-band gain. It is the starting point for the verification loop, not the final value.
-    pub fn from_correlation(rho: f64) -> Option<Self> {
-        if rho > -0.05 {
-            return None;
-        }
-        let r = rho.abs().min(0.999);
-        let k = (1.0 - (1.0 - r * r).sqrt()) / r;
-        Some(Self {
-            cutoff_hz: CROSSFEED_CUTOFF_HZ,
-            gain: k,
-        })
+impl Widener {
+    /// Side gain relative to mid at `freq_hz`, dB.
+    pub fn side_db(&self, freq_hz: f64, sample_rate: f64) -> f64 {
+        self.gain_db + cascade_db(&self.bands, freq_hz, sample_rate)
     }
 }
+
+/// Sample rate the fitted curves are evaluated at (filter-chain runs at the graph rate, 48 kHz on this machine).
+pub const SAMPLE_RATE: f64 = 48_000.0;
 
 /// Output ceiling of the peak limiter (measured output is capped at 0 dBFS).
 pub const LIMITER_CEILING_DBFS: f32 = -0.3;
 
-/// Full speaker chain: EQ, dialog enhancer, virtualizer, leveler, limiter.
+/// Full speaker chain: EQ, widener, leveler, limiter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpeakerChain {
     pub label: &'static str,
-    /// Linear EQ (Intelligent EQ). Empty until the curves are fitted from the transfer functions in
-    /// `data2/<state>/features.json` (ROADMAP phase 2).
+    /// Per-channel EQ fitted to the mono sweep (Intelligent EQ and dialog enhancement together, as measured at
+    /// −20 dBFS), 0 dB at 1 kHz.
     pub eq: Vec<Band>,
-    pub dialog: Option<Band>,
-    pub crossfeed: Option<Crossfeed>,
+    pub widener: Option<Widener>,
     pub leveler: LevelerParams,
     pub limiter_ceiling_dbfs: f32,
 }
 
 impl SpeakerChain {
-    pub fn from_measured(m: &MeasuredState) -> Self {
-        // In Movie/Game the dialog value is masked by the leveler and IEQ (negative), so only positive values are used.
-        let dialog = (m.dialog_2k_db > 0.5).then(|| Band {
-            kind: Kind::Peaking,
-            freq_hz: 2000.0,
-            q: 1.0,
-            gain_db: f64::from(m.dialog_2k_db),
-        });
-        Self {
-            label: m.label,
-            eq: Vec::new(),
-            dialog,
-            crossfeed: Crossfeed::from_correlation(f64::from(m.rho_uncorrelated)),
-            leveler: LevelerParams::from_measured(m),
-            limiter_ceiling_dbfs: LIMITER_CEILING_DBFS,
+    /// Build the chain for a measured state from its fitted linear part (`tools/fit_eq.py`).
+    ///
+    /// The measured level gains are at 1 kHz on mono and so already contain the EQ's 1 kHz gain; it is taken out of
+    /// the leveler so it is not applied twice.
+    pub fn from_measured(m: &MeasuredState) -> Option<Self> {
+        let f = fitted::find(m.label)?;
+        let eq: Vec<Band> = f.eq.to_vec();
+        // The fit's flat preamp is not rendered: absolute level is the leveler's job, so only the EQ's 1 kHz gain is
+        // compensated there.
+        let eq_1k = cascade_db(&eq, 1000.0, SAMPLE_RATE) as f32;
+        let mut leveler = LevelerParams::from_measured(m);
+        for g in &mut leveler.gain_db {
+            *g -= eq_1k;
         }
+        Some(Self {
+            label: m.label,
+            eq,
+            widener: f.widener.map(|w| Widener {
+                gain_db: w.gain_db,
+                bands: w.bands.to_vec(),
+            }),
+            leveler,
+            limiter_ceiling_dbfs: LIMITER_CEILING_DBFS,
+        })
     }
 
-    /// All linear bands applied to each channel, in order.
-    pub fn linear_bands(&self) -> Vec<Band> {
-        self.eq.iter().copied().chain(self.dialog).collect()
+    /// Predicted level of the linear part at `freq_hz` for mono input (L = R), dB, without the leveler.
+    pub fn mono_db(&self, freq_hz: f64) -> f64 {
+        cascade_db(&self.eq, freq_hz, SAMPLE_RATE)
     }
 }
 
@@ -154,29 +151,49 @@ mod tests {
     }
 
     #[test]
-    fn crossfeed_gain_reproduces_correlation() {
-        for rho in [-0.2, -0.53, -0.57, -0.74] {
-            let k = Crossfeed::from_correlation(rho).unwrap().gain;
-            let back = -2.0 * k / (1.0 + k * k);
-            assert!((back - rho).abs() < 1e-9, "rho {rho} -> k {k} -> {back}");
-            assert!(k > 0.0 && k < 1.0);
+    fn every_preset_has_a_fitted_chain() {
+        for p in SpeakerPreset::ALL {
+            assert_eq!(p.chain().is_some(), p != SpeakerPreset::Off, "{p:?}");
         }
-        assert!(Crossfeed::from_correlation(0.0).is_none());
     }
 
     #[test]
-    fn priority_presets_have_expected_blocks() {
-        let d = SpeakerPreset::Dynamic.chain().unwrap();
-        assert!(d.crossfeed.is_some());
-        assert!(d.dialog.is_some());
+    fn widener_only_where_measured() {
+        let has = |p: SpeakerPreset| p.chain().unwrap().widener.is_some();
+        assert!(has(SpeakerPreset::Dynamic));
+        assert!(has(SpeakerPreset::GamePerformance));
+        assert!(has(SpeakerPreset::Movie));
+        assert!(!has(SpeakerPreset::Music), "music has no virtualizer");
+        assert!(!has(SpeakerPreset::Voice));
+    }
+
+    #[test]
+    fn widener_widens_low_and_mid_frequencies() {
+        // Measured: side ~10 dB over mid below 800 Hz, no change above 6 kHz.
+        let w = SpeakerPreset::Dynamic.chain().unwrap().widener.unwrap();
+        assert!(w.side_db(200.0, SAMPLE_RATE) > 8.0);
+        assert!(w.side_db(10_000.0, SAMPLE_RATE).abs() < 1.5);
+    }
+
+    #[test]
+    fn leveler_and_eq_reproduce_measured_1k_gain() {
+        // Mono 1 kHz: EQ (≈0 dB) + leveler must equal the measured gain at every level.
+        for p in SpeakerPreset::ALL {
+            let Some(c) = p.chain() else { continue };
+            let m = p.measured().unwrap();
+            for (i, measured) in m.gain_db.iter().enumerate() {
+                let total = c.mono_db(1000.0) as f32 + c.leveler.gain_db[i];
+                assert!(
+                    (total - measured).abs() < 0.6,
+                    "{p:?} level {i}: {total} vs {measured}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn priority_presets_keep_their_boost() {
         let g = SpeakerPreset::GamePerformance.chain().unwrap();
-        assert!(g.crossfeed.is_some());
-        assert!(
-            g.dialog.is_none(),
-            "game dialog value is masked, not applied"
-        );
         assert!(g.leveler.max_boost_db() > 20.0);
-        let m = SpeakerPreset::Music.chain().unwrap();
-        assert!(m.crossfeed.is_none(), "music has no virtualizer");
     }
 }

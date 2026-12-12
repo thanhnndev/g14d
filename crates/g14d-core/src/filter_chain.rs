@@ -1,14 +1,14 @@
 //! Render a [`SpeakerChain`] as a PipeWire `libpipewire-module-filter-chain` config (SPA-JSON).
 //!
-//! Graph per channel `c` (L, R):
+//! Graph:
 //!
 //! ```text
-//! in_c ─► eq_c_0 … eq_c_n ─► (pre_c) ─┬─────────────► mix_c:In 1 ─┐
-//!                                     └► xf_c (lowpass) ─► mix_other:In 2 (gain −k)
-//!                                                              mix_L, mix_R ─► leveler (stereo) ─► limiter (stereo)
+//! L ─► eq_l_0 … eq_l_n ─┬─► mid  (½L + ½R) ──────────────────────────────┬─► out_l (M + S') ─┐
+//! R ─► eq_r_0 … eq_r_n ─┴─► side (g·½L − g·½R) ─► ms_0 … ms_k ─► (S') ───┴─► out_r (M − S') ─┴─► leveler ─► limiter
 //! ```
 //!
-//! Linear stages use PipeWire builtins; the leveler and limiter are the LADSPA plugins from `g14d-dsp`.
+//! The mid/side widener exists only for states with a virtualizer. Linear stages use PipeWire builtins (`bq_*`,
+//! `mixer`, `copy`); the leveler and limiter are the LADSPA plugins from `g14d-dsp`.
 
 use crate::biquad::Band;
 use crate::preset::SpeakerChain;
@@ -55,7 +55,7 @@ impl Target {
     }
 }
 
-const CHANNELS: [(&str, &str); 2] = [("l", "r"), ("r", "l")];
+const CHANNELS: [&str; 2] = ["l", "r"];
 
 fn q(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
@@ -78,14 +78,14 @@ fn band_node(out: &mut String, name: &str, b: &Band) {
 
 /// Render the full `context.modules` block for a chain.
 pub fn render(chain: &SpeakerChain, target: &Target) -> String {
-    let bands = chain.linear_bands();
+    let bands = &chain.eq;
     let mut nodes = String::new();
     let mut links: Vec<(String, String)> = Vec::new();
     let mut inputs = Vec::new();
 
-    // Per-channel linear part. `pre[c]` is the port carrying channel c after EQ and dialog.
+    // Per-channel EQ. `pre[c]` is the port carrying channel c after it.
     let mut pre = Vec::new();
-    for (c, _) in CHANNELS {
+    for c in CHANNELS {
         if bands.is_empty() {
             let name = format!("in_{c}");
             let _ = writeln!(
@@ -108,27 +108,36 @@ pub fn render(chain: &SpeakerChain, target: &Target) -> String {
         pre.push(port(&format!("eq_{c}_{}", bands.len() - 1), "Out"));
     }
 
-    // Virtualizer. `post[c]` is the port feeding the leveler.
+    // Mid/side widener. `post[c]` is the port feeding the leveler.
     let mut post = pre.clone();
-    if let Some(xf) = chain.crossfeed {
-        for (i, (c, other)) in CHANNELS.iter().enumerate() {
-            let lp = format!("xf_{c}");
-            let mix = format!("mix_{c}");
+    if let Some(w) = &chain.widener {
+        let g = 0.5 * 10f64.powf(w.gain_db / 20.0);
+        let mixer = |nodes: &mut String, name: &str, g1: f64, g2: f64| {
             let _ = writeln!(
                 nodes,
-                "          {{ type = builtin name = {lp} label = bq_lowpass control = {{ \"Freq\" = {f:.1} \"Q\" = 0.7071 }} }}",
-                f = xf.cutoff_hz
+                "          {{ type = builtin name = {name} label = mixer control = {{ \"Gain 1\" = {g1:.6} \"Gain 2\" = {g2:.6} }} }}"
             );
-            let _ = writeln!(
-                nodes,
-                "          {{ type = builtin name = {mix} label = mixer control = {{ \"Gain 1\" = 1.0 \"Gain 2\" = {g:.4} }} }}",
-                g = -xf.gain
-            );
-            links.push((pre[i].clone(), port(&lp, "In")));
-            links.push((pre[i].clone(), port(&mix, "In 1")));
-            links.push((port(&lp, "Out"), port(&format!("mix_{other}"), "In 2")));
-            post[i] = port(&mix, "Out");
+        };
+        mixer(&mut nodes, "mid", 0.5, 0.5);
+        mixer(&mut nodes, "side", g, -g);
+        for node in ["mid", "side"] {
+            links.push((pre[0].clone(), port(node, "In 1")));
+            links.push((pre[1].clone(), port(node, "In 2")));
         }
+        let mut side_out = port("side", "Out");
+        for (i, b) in w.bands.iter().enumerate() {
+            let name = format!("ms_{i}");
+            band_node(&mut nodes, &name, b);
+            links.push((side_out, port(&name, "In")));
+            side_out = port(&name, "Out");
+        }
+        mixer(&mut nodes, "out_l", 1.0, 1.0);
+        mixer(&mut nodes, "out_r", 1.0, -1.0);
+        for node in ["out_l", "out_r"] {
+            links.push((port("mid", "Out"), port(node, "In 1")));
+            links.push((side_out.clone(), port(node, "In 2")));
+        }
+        post = vec![port("out_l", "Out"), port("out_r", "Out")];
     }
 
     // Leveler and limiter (stereo-linked LADSPA plugins from g14d-dsp).
@@ -280,10 +289,10 @@ mod tests {
     }
 
     #[test]
-    fn virtualizer_only_when_measured() {
+    fn widener_only_when_measured() {
         let t = Target::ga403wm_speakers();
         let dynamic = render(&SpeakerPreset::Dynamic.chain().unwrap(), &t);
-        assert!(dynamic.contains("name = mix_l") && dynamic.contains("\"Gain 2\" = -"));
+        assert!(dynamic.contains("name = side") && dynamic.contains("name = out_r"));
         let music = render(&SpeakerPreset::Music.chain().unwrap(), &t);
         assert!(!music.contains("mixer"));
     }

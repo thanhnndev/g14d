@@ -6,6 +6,7 @@
 pub mod biquad;
 pub mod display;
 pub mod filter_chain;
+pub mod fitted;
 pub mod leveler;
 pub mod measured;
 pub mod preset;

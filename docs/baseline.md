@@ -50,7 +50,37 @@ ALSA cards: `0` NVIDIA HDMI, `1` AMD HDMI (ATI R6xx), **`2` Realtek ALC285** (la
 | Device | AMD XDNA2 `1022:17f0` rev `10`, subsystem `1043:20cf`, PCI `0000:66:00.1` |
 | Kernel driver | in-tree `amdxdna` (`amdxdna_accel_driver 0.10.0`), node `/dev/accel/accel0` (`root:render`, mode 0666) |
 | Firmware | `amdnpu/17f0_10/npu_7.sbin` |
-| Userspace | `xrt` `2.25.0` + `xrt-plugin-amdxdna` `2.21.75` from the CachyOS repos (installed 2026-12-12), since replaced by a local rebuild `1:2.25.0-100` (see `packaging/`). **The repo plugin was broken:** the plugin was built against an older XRT and fails to load (`undefined symbol xrt_core::elf_int::get_partition_size(xrt::elf const&)`; XRT 2.25 only exports `xrt::elf::get_partition_size()`), so `xrt-smi examine` reports 0 devices |
+| Userspace (repo, broken) | `xrt` `2.25.0` + `xrt-plugin-amdxdna` `2.21.75` from the CachyOS repos (installed 2026-12-12). The plugin was built against an older XRT and fails to load (`undefined symbol xrt_core::elf_int::get_partition_size(xrt::elf const&)`; XRT 2.25 only exports `xrt::elf::get_partition_size()`), so `xrt-smi examine` reports 0 devices. Draft report: [packaging-report-xrt-plugin-amdxdna.md](packaging-report-xrt-plugin-amdxdna.md) |
+| Userspace (working) | repo `xrt 1:2.25.0-2.1` + local rebuild `xrt-plugin-amdxdna 1:2.25.0-100` ([packaging/xrt-plugin-amdxdna](../packaging/xrt-plugin-amdxdna/PKGBUILD): `amd/xdna-driver` `c2cb4244ad`, XRT submodule at `3923b2b5`, userspace shim only) |
+| Memlock | `xrt-smi` needs to lock 64 MB; the default limit (8 MB) made it fail with `mmap ... failed (err=-11)`. Fixed by membership of the `realtime` group: `ulimit -l` = `unlimited` after reboot |
+
+### `xrt-smi examine` (2026-12-12, after reboot, `ulimit -l` unlimited)
+
+```
+XRT
+  Version              : 2.25.0
+  Branch               : makepkg
+  Hash                 : 3923b2b5be55dfea72dee3c49d5cf13c02eda25a
+  Hash Date            : Wed, 5 Aug 2026 15:12:41 -0700
+  amdxdna Version      : 7.3.8-1-cachyos
+  virtio-pci Version   : 7.3.8-1-cachyos
+  NPU Firmware Version : 1.1.2.64
+
+Device(s) Present
+|BDF             |Name       |Architecture  |Topology  |
+|----------------|-----------|--------------|----------|
+|[0000:66:00.1]  |NPU Strix  |aie2p         |6x8       |
+```
+
+`xrt-smi examine -r platform`: `NPU Strix`, power mode `default`, 8 columns, estimated power 0.000 W, temperature N/A.
+
+`xrt-smi validate` does not run yet: it needs a test archive that no package ships
+(`Error: Archive not found: amdxdna/bins/xrt_smi_strx.a`; it suggests `smi_install_archive.sh xrt_smi_strx.a 2.25.0` or
+downloading from `github.com/Xilinx/VTD` into `~/.local/share/xrt/2.25.0/amdxdna/bins/`). Also warns that without admin
+rights it cannot set the performance mode and runs in default mode. Not downloaded: waiting for the user's OK.
+
+ONNX on the NPU: not run yet. Nothing on this machine provides the Vitis AI execution provider (Arch `onnxruntime-*`
+1.29 packages have CPU/CUDA/ROCm only; no Ryzen AI files installed). See ROADMAP Phase 1a.
 
 ## Display
 

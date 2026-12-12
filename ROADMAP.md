@@ -11,7 +11,7 @@ Last reviewed 2026-12-12.
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
-| NPU bring-up | Plugin rebuilt for XRT 2.25 and loads | `xrt-smi examine` with unlimited memlock | Re-login (`realtime` group not active yet, `ulimit -l` = 8192) |
+| NPU bring-up | `xrt-smi examine` sees `NPU Strix` (aie2p 6x8, FW 1.1.2.64) with the rebuilt plugin | ONNX on the NPU from Rust, dispatch latency | Downloads not yet approved: Ryzen AI SDK (Vitis AI EP), `xrt-smi validate` archive ([plan](docs/npu-onnx.md)) |
 | Mic | `Denoiser` trait only | NPU smoke test, then benchmark | NPU bring-up |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
@@ -34,18 +34,24 @@ Goal: choose the noise-suppression engine from data, not opinion. Raw (unprocess
 
 ### 1a. Bring up the NPU
 
-- ◐ Install `xrt` and `xrt-plugin-amdxdna` (both in the CachyOS repos); confirm `xrt-smi examine` sees the Strix NPU.
+- ☑ Install `xrt` and `xrt-plugin-amdxdna` (both in the CachyOS repos); confirm `xrt-smi examine` sees the Strix NPU.
   - ☑ Confirmed: `amdxdna` loaded, `/dev/accel/accel0` present, firmware `amdnpu/17f0_10` loaded.
   - ☑ The repo plugin (2.21.75) is ABI-incompatible with repo XRT (2.25): 0 devices found. Fixed by rebuilding the plugin
     from `amd/xdna-driver` matched to the exact XRT commit
     ([packaging/xrt-plugin-amdxdna](packaging/xrt-plugin-amdxdna/PKGBUILD), userspace only, in-tree `amdxdna` kept).
     Installed as `1:2.25.0-100`; the plugin now loads.
-  - ⚠ `xrt-smi` needs to lock 64 MB; memlock limit is 8 MB. User added to the `realtime` group (memlock unlimited),
-    **not active until re-login**. Then: `ulimit -l` → `unlimited`, rerun `xrt-smi examine`, record the result in
-    `docs/baseline.md`.
-  - ☐ Report the plugin/XRT mismatch to Arch / CachyOS packaging.
-- ☐ Run a trivial ONNX model on the NPU from Rust (`ort` crate, Vitis AI / AMD EP, `load-dynamic`).
+  - ☑ `xrt-smi` needs to lock 64 MB; memlock limit was 8 MB. Fixed by the `realtime` group (memlock unlimited, active
+    after reboot). `xrt-smi examine` (2026-12-12): `NPU Strix`, `aie2p`, topology `6x8`, NPU firmware `1.1.2.64`,
+    `amdxdna` in-tree; full output in [docs/baseline.md](docs/baseline.md#npu).
+  - ⚠ `xrt-smi validate` needs `amdxdna/bins/xrt_smi_strx.a`, which no package ships (from `github.com/Xilinx/VTD`).
+    Download not yet approved.
+  - ◐ Report the plugin/XRT mismatch to Arch / CachyOS packaging: drafted in
+    [docs/packaging-report-xrt-plugin-amdxdna.md](docs/packaging-report-xrt-plugin-amdxdna.md), not filed.
+- ⚠ Run a trivial ONNX model on the NPU from Rust (`ort` crate, Vitis AI / AMD EP, `load-dynamic`).
   AMD only supports Ubuntu 24.04 officially, so record exactly which libraries were needed and from where.
+  Blocked on downloads: no ONNX Runtime with the Vitis AI EP exists on this machine (Arch `onnxruntime-*` 1.29 has
+  CPU/CUDA/ROCm only); it ships only in AMD's Ryzen AI SDK (`ryzen_ai-1.9.0.tgz`, built for XRT 2.26 and Python 3.12,
+  while Arch has XRT 2.25 and Python 3.14). Plan and download questions: [docs/npu-onnx.md](docs/npu-onnx.md).
 - ☐ If the native route fails, try the same model in an Ubuntu 24.04 container (distrobox) to separate "NPU can't do it"
   from "Arch packaging can't do it".
 - ☐ Measure per-inference dispatch latency (p50 / p99) for an empty and a tiny model. This sets the floor for any NPU denoiser.

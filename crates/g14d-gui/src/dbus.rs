@@ -509,4 +509,45 @@ mod tests {
         assert_eq!(c.temp[0], 64);
         assert_eq!(c.to_raw(), raw);
     }
+
+    /// Writes to the real asusd: sets keyboard brightness one step up, reads it back, restores it.
+    /// Run with `cargo test -p g14d-gui -- --ignored`.
+    #[test]
+    #[ignore = "changes keyboard brightness on the running laptop"]
+    fn writes_keyboard_brightness_through_asusd() {
+        zbus::block_on(async {
+            let buses = connect().await.unwrap();
+            let asus = load_asus(buses.system.clone()).await.unwrap();
+            let aura = asus.aura.expect("keyboard lighting");
+            let before = aura.brightness;
+            let wanted = (before + 1) % 4;
+            apply(
+                buses.clone(),
+                Write::AuraBrightness(aura.path.clone(), wanted),
+            )
+            .await
+            .unwrap();
+            let after = load_asus(buses.system.clone())
+                .await
+                .unwrap()
+                .aura
+                .unwrap()
+                .brightness;
+            apply(
+                buses.clone(),
+                Write::AuraBrightness(aura.path.clone(), before),
+            )
+            .await
+            .unwrap();
+            let restored = load_asus(buses.system.clone())
+                .await
+                .unwrap()
+                .aura
+                .unwrap()
+                .brightness;
+            println!("brightness {before} -> {after} -> {restored}");
+            assert_eq!(after, wanted);
+            assert_eq!(restored, before);
+        });
+    }
 }

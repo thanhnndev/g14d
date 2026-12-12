@@ -8,7 +8,7 @@ g14d làm những phần OEM mà Windows có **và asusctl không có**:
 
 | Mảng | g14d làm gì | Trạng thái |
 |---|---|---|
-| Loa | Dựng lại đáp ứng loa Dolby Atmos đã đo (EQ, virtualizer, dialog enhancer, leveler, limiter) bằng PipeWire filter-chain | Nghiên cứu |
+| Loa | Dựng lại đáp ứng loa Dolby Atmos đã đo (EQ, virtualizer, dialog enhancer, leveler, limiter) bằng PipeWire filter-chain | Đang làm: kiểm tra offline đạt, chưa chạy ra loa |
 | Mic | Chống ồn thời gian thực; chọn engine bằng benchmark, **ưu tiên thử NPU (XDNA2) trước** | Benchmark |
 | Màn hình | Profile màu theo app: đổi ICC factory của GameVisual và chế độ HDR khi app tương ứng được focus | Nghiên cứu |
 

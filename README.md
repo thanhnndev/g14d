@@ -9,7 +9,7 @@ It covers the OEM extras that kept this laptop on Windows **and that asusctl doe
 
 | Area | What g14d does | Status |
 |---|---|---|
-| Speakers | Rebuilds the measured Dolby Atmos speaker response (EQ, virtualizer, dialog enhancer, leveler, limiter) as a PipeWire filter chain | Research |
+| Speakers | Rebuilds the measured Dolby Atmos speaker response (EQ, virtualizer, dialog enhancer, leveler, limiter) as a PipeWire filter chain | In progress: offline checks pass, not on the speakers yet |
 | Microphone | Real-time noise suppression; the engine is chosen by benchmark, **NPU (XDNA2) evaluated first** | Benchmark |
 | Display | Per-app colour profiles: switch the factory GameVisual ICC and HDR mode when a matching app is focused | Research |
 
@@ -44,7 +44,7 @@ Where a gap exists, the preferred fix is a patch to asusctl, not a parallel impl
 
 ```
 crates/
-  g14d-core/     shared types: presets, per-app display rules, config
+  g14d-core/     speaker model and filter-chain generator, per-app display rules
   g14d/          user-session daemon: PipeWire presets, display profiles, tray
   g14/           command-line client
   g14d-dsp/      LADSPA plugins for PipeWire filter-chain (leveler, limiter)

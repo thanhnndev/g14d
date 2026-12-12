@@ -16,6 +16,7 @@ Last reviewed 2026-12-12.
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14 speaker list` / `render` / `controls` / `measured` (offline); GUI toolkits reviewed from docs | Daemon after the speaker chain is stable; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
+| Face login (IR) | Research only: IR camera found (`/dev/video2`, 640×400 GREY); PAM stacks of greetd / sudo / lock screen read | IR emitter check, design note, model licences | Model + crate downloads (ask first) |
 
 Nothing is installed on the system by g14d yet. Every speaker test so far ran in an isolated PipeWire filter-chain feeding a
 private null sink.
@@ -273,6 +274,65 @@ Findings on this laptop:
 - ☐ Check the Slash / lightbar on GA403WM: does `asusctl slash` actually drive it?
 - ☐ List anything else asusctl cannot do on this model. Prefer upstream patches to asusctl over code in g14d.
 
+## Phase 7 — Face login with the IR camera (research first)
+
+Goal: use the GA403WM's IR camera for a Howdy-style face unlock, written from scratch in Rust (Howdy itself is Python +
+dlib; its design is the reference, not its code). It has to work natively with this machine's login path: greetd +
+noctalia-greeter, the Noctalia lock screen under Umbriel, `sudo`, polkit prompts, and the GNOME keyring. Password
+always remains the fallback. Face unlock is a convenience, not a stronger factor; that is said plainly in the UI and docs.
+
+What this machine has (checked 2026-12-12, read-only):
+
+| Piece | Found |
+|---|---|
+| IR camera | `ASUS FHD webcam: ASUS IR camera`, USB `13d3:52ba` (IMC Networks), `/dev/video2`, `GREY` 640×400 only (RGB camera is `/dev/video0`, MJPG up to 1920×1080) |
+| Greeter | `greetd 0.10.3` running `/usr/bin/noctalia-greeter-session` as user `greeter` (`noctalia-greeter 1.7.2`) |
+| greetd PAM | `/etc/pam.d/greetd`: `system-local-login` + `pam_gnome_keyring.so` (auth optional, session `auto_start`) |
+| Lock screen | `noctalia 5.7.0` ships `/usr/lib/noctalia/noctalia-pam-helper`; its strings suggest it uses the `login` PAM service (to verify) |
+| sudo PAM | `/etc/pam.d/sudo` → `system-auth` (`pam_faillock` + `pam_unix`) |
+| Keyring | `gnome-keyring 51.1`, unlocked at login by `pam_gnome_keyring` from the typed password |
+
+### 7a. Hardware
+
+- ☐ Does the IR emitter light up when `/dev/video2` streams, or does it need a UVC extension-unit control to switch it on
+  (what `linux-enable-ir-emitter` does)? Check with a short capture: frames lit vs dark.
+- ☐ Record frame rate, exposure behaviour, and how the camera reacts to sunlight / darkness / glasses in
+  `docs/baseline.md`.
+- ☐ Privacy: the camera must never stream outside an auth attempt or enrollment; check whether the webcam LED lights for
+  the IR stream.
+
+### 7b. Design (write it down before code)
+
+- ☐ Where the check runs. The PAM module is loaded into `sudo`, greetd, polkit and the lock helper, so it must be tiny
+  and must not trust anything the user can write. Plan: a `pam_g14face.so` (Rust `cdylib`, `pam_sm_authenticate`) that
+  asks a **root-owned system service** over a root-only socket; the service owns `/dev/video2`, the models and the
+  enrolled templates (`/var/lib/g14d/face/`, root 0600). Not the per-user g14d daemon.
+- ☐ Pipeline: IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
+  liveness check (IR reflectance / several frames). Candidate models in ONNX (CPU first; NPU is optional and depends on
+  Phase 1a). Check each model's **licence** — many face-recognition weights are non-commercial only.
+- ☐ Timeouts and no-camera cases: give up after ~2–3 s, return `PAM_AUTHINFO_UNAVAIL` (never `PAM_AUTH_ERR`, so
+  `pam_faillock` does not count it), skip over SSH, when the lid is closed, or when the camera is busy.
+- ☐ PAM conversation: send a `PAM_TEXT_INFO` ("Looking for your face…"). Verify how noctalia-greeter and the Noctalia
+  lock screen show it, and whether they start the PAM conversation before a key is pressed (otherwise face unlock
+  only starts after Enter).
+- ☐ **Keyring.** The login keyring is encrypted with the login password; with face login at the greeter,
+  `pam_gnome_keyring` gets no password and the keyring stays locked. Options to evaluate: (1) password at the greeter,
+  face for lock screen / sudo / polkit (Howdy's usual advice; keyring already unlocked in the session); (2) a keyring
+  secret sealed to the TPM (`systemd-creds` / tpm2) and released only after a face match; (3) empty keyring password —
+  rejected. Pick with the user.
+- ☐ Which services get face auth, as a user setting: lock screen, sudo, polkit, greeter. Each is one
+  `auth sufficient pam_g14face.so` line above the existing `include`; g14d prints the exact lines and the user installs
+  them (sudo is theirs). An uninstall must restore the original files.
+
+### 7c. Prototype and measure
+
+- ☐ Enrollment from the CLI (`g14 face enroll`, several angles, glasses on/off), later in the GUI.
+- ☐ Benchmark before choosing models: false-reject rate over ≥100 genuine attempts (light, dark, glasses, angles),
+  false-accept against other faces and printed / on-screen photos, time from PAM call to result (p50/p99), CPU vs NPU.
+  Numbers committed under `bench/face/`.
+- ☐ Test each path on the machine: sudo in a terminal, polkit prompt, Noctalia lock screen, greetd login; and that a
+  broken camera or service never locks the user out (password still works, no faillock hits).
+
 ## Housekeeping
 
 - ☐ `packaging/xrt-plugin-amdxdna/` holds about 1.7 GB of makepkg build output (sources, `pkg/`, `src/`, the built
@@ -287,3 +347,5 @@ Findings on this laptop:
 - Do Umbriel / Noctalia support StatusNotifierItem tray and wlr-layer-shell for a quick panel?
 - Is the static fit good enough by ear, or does the adaptive 1–5 kHz behaviour matter on real content?
 - Why does Umbriel keep the NVIDIA GPU open (runtime-active at idle), and what does it cost on battery?
+- Face unlock: does the IR emitter need a UVC control to turn on, and can the keyring be unlocked without the typed password
+  (TPM-sealed secret) without weakening it?

@@ -161,6 +161,24 @@ offline. The runtime library itself is chosen with `ORT_DYLIB_PATH`:
 - For shipping (or to reproduce on a clean machine): Arch `extra/onnxruntime-cpu` 1.29 (MIT, 6.97 MiB download, 25.6 MiB
   installed, plus `cpuinfo` 0.1 MiB) is a system install and the user's call; or `ort`'s own `download-binaries`.
 
+## Will they run on the NPU? (from the ops and AMD's docs; not tested)
+
+Not answered by a run yet: that needs the Ryzen AI SDK's Vitis AI EP ([npu-onnx.md](npu-onnx.md)). What can be said now,
+from the op types in each graph (`python3 -I bench/mic/onnx_ops.py`) against AMD's operator table
+(<https://ryzenai.docs.amd.com/en/latest/ops_support.html>, page body says 1.8.0, read 2026-12-12):
+
+| Model | Recurrent ops | Other ops not in AMD's table | Expected |
+|---|---|---|---|
+| GTCRN (`gtcrn_simple.onnx`) | **14 × GRU** — GRU is not in the table at all | PRelu (15) not in the 1.8 table | GRUs on the CPU, Conv/ConvTranspose/MatMul parts on the NPU: the graph is cut into many pieces, each NPU↔CPU hop costs ≥ ~52 µs (measured `xrt-smi` round trip), per 16 ms hop |
+| DTLN (`model_1`, `model_2`) | 2 × LSTM in each stage | — | LSTM is listed for **BF16 only**; everything else in both graphs is listed. The best NPU candidate of the three on paper |
+| DeepFilterNet3 | GRUs (not fetched, from the paper) | — | same problem as GTCRN |
+| RNNoise, WebRTC NS | not ONNX | — | CPU only |
+
+AMD's Linux flow lists CNN INT8/BF16, NLP BF16 and LLMs; none of its examples is an RNN or an audio model, and the docs
+say nothing about carrying recurrent state between calls. With ≤ 2.5 % of one core on the CPU for every model so far,
+the NPU can only win on battery power, and only if a model runs on it whole (or nearly): a graph split around GRUs
+would likely cost more than it saves. DTLN in BF16 is the first thing to try once the EP loads.
+
 ## Download list (each needs a yes)
 
 Items 1, 2 and 4 were approved and fetched on 2026-12-12 (sizes and sha256 as listed in `fetch-models.sh`). The rest

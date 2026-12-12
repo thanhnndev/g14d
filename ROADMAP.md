@@ -12,7 +12,7 @@ Last reviewed 2026-12-12.
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
 | NPU bring-up | `xrt-smi examine` sees `NPU Strix` (aie2p 6x8, FW 1.1.2.64); `xrt-smi validate` passes (no-op round trip ~52 µs warm) | ONNX on the NPU from Rust, dispatch latency p50/p99 | Ryzen AI SDK (Vitis AI EP) not downloaded yet ([plan](docs/npu-onnx.md)) |
-| Mic | `Denoiser` trait only | NPU smoke test, then benchmark | NPU bring-up |
+| Mic | `Denoiser` trait; `bench/mic` harness; RNNoise + WebRTC NS delay and CPU measured ([plan](docs/mic-benchmark.md)) | Quality numbers: user's recordings, then GTCRN / DTLN / DFN3 / DNSMOS | Model + dataset downloads (ask first); NPU column parked until ONNX runs on the NPU |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14 speaker list` / `render` / `controls` / `measured` (offline); GUI toolkits reviewed from docs | Daemon after the speaker chain is stable; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
@@ -32,6 +32,9 @@ private null sink.
 ## Phase 1 — Microphone: benchmark first, NPU first
 
 Goal: choose the noise-suppression engine from data, not opinion. Raw (unprocessed) mic is not a candidate.
+
+2026-12-12: the NPU route is parked until an ONNX model runs on the NPU (1a). CPU candidates are benchmarked first; NPU
+variants become an extra column. Design, first numbers and download questions: [docs/mic-benchmark.md](docs/mic-benchmark.md).
 
 ### 1a. Bring up the NPU
 
@@ -60,34 +63,39 @@ Goal: choose the noise-suppression engine from data, not opinion. Raw (unprocess
 
 ### 1b. Candidates
 
-| Candidate | Runs on | Note |
-|---|---|---|
-| GTCRN | NPU, CPU | 48K params, ONNX, streaming variant, 16 kHz (needs resampling) |
-| DeepFilterNet3 | NPU (if ops map), CPU | 48 kHz, Rust implementation, heavier |
-| DTLN | NPU, CPU | LSTM; likely partial CPU fallback on NPU |
-| RNNoise (nnnoiseless) | CPU | pure Rust, very light |
-| WebRTC NS + AGC + AEC | CPU | built into PipeWire `module-echo-cancel`; the only one with echo cancellation |
+| Candidate | Runs on | Note | CPU bench |
+|---|---|---|---|
+| GTCRN | NPU, CPU | 48K params, ONNX, streaming variant, 16 kHz (needs resampling), MIT | ⚠ model download (0.9 MB) |
+| DeepFilterNet3 | NPU (if ops map), CPU | 48 kHz, Rust implementation, heavier, MIT/Apache-2.0 | ⚠ download (LADSPA 52.7 MB or ONNX 8 MB) |
+| DTLN | NPU, CPU | LSTM; likely partial CPU fallback on NPU, MIT | ⚠ model download (4 MB) |
+| RNNoise | CPU | system `librnnoise` 0.2 (installed); `nnnoiseless` is the pure-Rust option | ◐ measured: 20.0 ms delay, 0.44 % of a core |
+| WebRTC NS + AGC + AEC | CPU | built into PipeWire `module-echo-cancel`; the only one with echo cancellation | ◐ NS measured: 7.0 ms delay, 0.08 % of a core |
 
 NPU variants are quantized (BF16 / INT8) and checked for ops silently falling back to CPU.
 
 ### 1c. Benchmark (`bench/mic`)
 
-- ☐ Test set:
+- ◐ Harness `bench/mic` (Rust, no network crates; engines implement `Denoiser`): `latency`, `noise`, `timing` (with a
+  PipeWire-quantum adapter simulation), `eval`, `run`. Raw numbers in `bench/mic/results/`.
+- ◐ Test set (designed; recording protocol in [docs/mic-benchmark.md](docs/mic-benchmark.md); no speech on the machine yet):
   - Synthetic: clean speech mixed digitally with noise (laptop fan at Performance profile, keyboard typing, café, HVAC)
     at several SNRs, so a clean reference exists.
   - Real: recordings from the internal mic in the same scenarios, plus speaking while the speakers play (echo).
   - Record the mixer gains used (Capture and Internal Mic Boost are both at +30 dB at baseline; check for clipping and
     noise floor first).
-- ☐ Metrics:
-  - Quality with reference: PESQ, STOI, SI-SDR.
-  - Quality without reference: DNSMOS on the real recordings; blind ABX listening.
-  - Latency: algorithmic latency + measured end-to-end through PipeWire, at the default quantum (1024) and a low one.
-  - Cost: CPU % of one core, p99 time per frame, missed deadlines, battery power draw.
+- ◐ Metrics:
+  - Quality with reference: PESQ (☐, needs download), STOI (◐ implemented, cross-check vs pystoi pending), SI-SDR (☑).
+  - Quality without reference: DNSMOS on the real recordings (⚠ model download); blind ABX listening (☐).
+  - Latency: algorithmic latency (☑ measured by cross-correlation) + measured end-to-end through PipeWire, at the default
+    quantum (1024) and a low one (☐). Found: 480-sample engines need +448 samples (9.3 ms) of adapter delay at every
+    power-of-two quantum; a quantum that is a multiple of 480 removes it (to confirm live).
+  - Cost: CPU % of one core, p99 time per frame, missed deadlines (◐ offline, RNNoise + WebRTC), battery power draw (☐).
 - ☐ Publish `bench/mic/RESULTS.md` with the table and the decision.
 
 ### 1d. Integration
 
-- ◐ `g14d_denoise::Denoiser` trait (real-time safe: no blocking, no allocation). No backend yet.
+- ◐ `g14d_denoise::Denoiser` trait (real-time safe: no blocking, no allocation). Bench-only backends (RNNoise,
+  WebRTC NS) live in `bench/mic`; nothing in the shipping crate until a choice has numbers.
 - ☐ Implement the chosen backend(s); NPU work runs on a worker with a one-frame deadline and a CPU fallback.
 - ☐ Expose it as a PipeWire virtual source ("G14 Mic"); WirePlumber makes it the default input.
 

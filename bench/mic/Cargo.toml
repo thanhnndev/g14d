@@ -1,0 +1,19 @@
+[package]
+name = "g14d-bench-mic"
+description = "Offline benchmark of microphone noise-suppression engines (Phase 1c). Not shipped."
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+# Own workspace: building this needs system librnnoise and webrtc-audio-processing-1 headers,
+# which the shipping crates must not require.
+[workspace]
+
+[dependencies]
+g14d-denoise = { path = "../../crates/g14d-denoise" }
+
+[profile.release]
+opt-level = 3
+debug = false

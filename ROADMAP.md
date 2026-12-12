@@ -290,7 +290,7 @@ What this machine has (checked 2026-12-12, read-only):
 | greetd PAM | `/etc/pam.d/greetd`: `system-local-login` + `pam_gnome_keyring.so` (auth optional, session `auto_start`) |
 | Lock screen | `noctalia 5.7.0` ships `/usr/lib/noctalia/noctalia-pam-helper`; its strings suggest it uses the `login` PAM service (to verify) |
 | sudo PAM | `/etc/pam.d/sudo` → `system-auth` (`pam_faillock` + `pam_unix`) |
-| Keyring | `gnome-keyring 51.1`, unlocked at login by `pam_gnome_keyring` from the typed password |
+| Keyring | `gnome-keyring 51.1`. The only keyring is `Default_keyring` (encrypted, created 2026-12-12 after login); there is **no `login` keyring**, and `pam_gnome_keyring` only auto-unlocks the one named `login`, so today it is probably not unlocked at login even with a password (to verify). `/etc/pam.d/passwd` has `pam_gnome_keyring`, so `passwd` keeps a `login` keyring in sync |
 
 ### 7a. Hardware
 
@@ -319,7 +319,9 @@ What this machine has (checked 2026-12-12, read-only):
   `pam_gnome_keyring` gets no password and the keyring stays locked. Options to evaluate: (1) password at the greeter,
   face for lock screen / sudo / polkit (Howdy's usual advice; keyring already unlocked in the session); (2) a keyring
   secret sealed to the TPM (`systemd-creds` / tpm2) and released only after a face match; (3) empty keyring password —
-  rejected. Pick with the user.
+  rejected. Pick with the user. Note: a keyring sharing the login password is what makes option 1 work, but it does
+  not help face login at the greeter: no password is typed, so there is nothing to unlock it with; the first app that
+  needs a secret then asks for the password anyway.
 - ☐ Which services get face auth, as a user setting: lock screen, sudo, polkit, greeter. Each is one
   `auth sufficient pam_g14face.so` line above the existing `include`; g14d prints the exact lines and the user installs
   them (sudo is theirs). An uninstall must restore the original files.

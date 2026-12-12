@@ -17,7 +17,9 @@ Last reviewed 2026-12-12.
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, `g14 speaker get` / `set`, offline `g14` commands; GUI toolkits reviewed from docs | Install and run as a user service; tray; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
 
-Nothing is installed on the system by g14d yet. Every speaker and daemon test so far ran in an isolated PipeWire
+Installed for the owner at user level only (2026-12-12, for listening): `~/.local/bin/g14d`, `~/.local/bin/g14`,
+`~/.local/lib/ladspa/libg14d_dsp.so`, `~/.config/g14d/config`, `~/.config/systemd/user/g14d.service` (enabled), with
+"G14 Speakers" as the default sink. Nothing system-wide. All measurements so far ran in an isolated PipeWire
 filter-chain feeding a private null sink (the daemon on a private session bus).
 
 ## Phase 0 — Repository and baseline
@@ -153,8 +155,15 @@ and **Game + Performance**.
 - ☐ Measure the Linux speaker path with the same loopback method as on Windows (PipeWire monitor), so curves compare directly.
 - ☐ Replay the full Windows test program (`program2.json`) through the Linux chain and compare every feature, not only
   tones: sweeps per level, speech vs noise, correlation, settle times. Targets ±2 dB (EQ) and ±1 dB (leveler).
-- ☐ Install path: build and install `libg14d_dsp.so` where PipeWire finds it (`LADSPA_PATH` or an absolute plugin path),
-  write the config to `~/.config/pipewire/filter-chain.conf.d/` or load it from the daemon, make the virtual sink the default.
+- ◐ Install path: the daemon loads the chain itself (no file in `~/.config/pipewire`), `LADSPA_PATH` from
+  `speaker.ladspa_path`. User-level install done by hand for listening; a package (`/usr/bin`, `/usr/lib/ladspa`,
+  `/usr/lib/systemd/user`) is still to do. Default sink set once with `pactl set-default-sink g14d.speaker.input`
+  (WirePlumber remembers it; if g14d stops, WirePlumber falls back to the hardware sink).
+- ☑ Volume after the chain, as on Windows (endpoint volume after the APO): the virtual sink's volume drives two gains
+  after the limiter (`capture.volumes`), the stream's software volume stays at 1.0, and preset switches keep it.
+  Checked with a −40 dBFS tone: 100 % → 50 % is −18.0 dB (cubic), Dynamic adds +4.5 dB at 50 % as measured on
+  Windows. The hardware sink stays at 100 %. Whether Dolby's leveler on Windows saw the volume (volume-aware
+  levelling) is not known; check by listening at low volume.
 - ☐ Generate one filter-chain preset per profile into `presets/speaker/` (directory is still empty).
 - ☑ Preset switching on the running filter, no reload. The graph is the same for every preset (10 `bq_raw` EQ slots
   per channel, 6 on the widener's side signal, widener always present, unused slots identity; Off is a flat set of
@@ -234,9 +243,9 @@ Needs the factory ICC files from the Windows backup (`GA403WM_1002_834C419C*.icm
     measured), properties `Preset` (emits change), `Running`, `LastError`; unknown ids → `InvalidArgs`;
   - remembers the preset in the state file, starts with Dynamic when there is none;
   - config keys `speaker.enabled`, `speaker.sink`, `speaker.node_prefix`, `speaker.description`, `speaker.ladspa_path`;
-  - `packaging/systemd/g14d.service` (`Type=dbus`), not installed. Not run on the real session bus or speakers yet.
-  - To do: display rules and mic backend selection; not making the virtual sink the default yet (WirePlumber
-    decides; the user picks "G14 Speakers"); graph rate and quantum from PipeWire instead of 48 kHz / 60 ms waits;
+  - `packaging/systemd/g14d.service` (`Type=dbus`), installed as a user unit on the owner's machine and running.
+  - To do: display rules and mic backend selection; set the default sink from the daemon (today it is a one-off
+    `pactl`); graph rate and quantum from PipeWire instead of 48 kHz / 60 ms waits;
     `SetPreset` blocks the bus thread for the ~120 ms of the fade.
 - ◐ CLI against the daemon: `g14 speaker get`, `g14 speaker set <preset>` done; `g14 mic status`, `g14 display rules`
   to do.

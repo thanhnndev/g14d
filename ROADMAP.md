@@ -294,20 +294,26 @@ What this machine has (checked 2026-12-12, read-only):
 
 ### 7a. Hardware
 
-- ☐ Does the IR emitter light up when `/dev/video2` streams, or does it need a UVC extension-unit control to switch it on
-  (what `linux-enable-ir-emitter` does)? Check with a short capture: frames lit vs dark.
-- ☐ Record frame rate, exposure behaviour, and how the camera reacts to sunlight / darkness / glasses in
-  `docs/baseline.md`.
-- ☐ Privacy: the camera must never stream outside an auth attempt or enrollment; check whether the webcam LED lights for
-  the IR stream.
+- ☑ Does the IR emitter light up when `/dev/video2` streams, or does it need a UVC extension-unit control to switch it on
+  (what `linux-enable-ir-emitter` does)? **It works out of the box** (2026-12-12): plain streaming gives alternating
+  lit (mean grey ~73) / dark (mean 0) frames, Windows Hello style; no XU write needed. See
+  [baseline.md → Cameras](docs/baseline.md#cameras) and [docs/face-unlock.md](docs/face-unlock.md).
+- ◐ Record frame rate, exposure behaviour, and how the camera reacts to sunlight / darkness / glasses in
+  `docs/baseline.md`. Done: 15 fps fixed (7.5 lit/s), no exposure control, auto exposure settles in ~0.8 s, open → first
+  frames ~260 ms. Still to do with the user: sunlight, full dark, glasses.
+- ◐ Privacy: the camera must never stream outside an auth attempt or enrollment (design: socket-activated service that
+  opens the camera per attempt only); check whether the webcam LED lights for the IR stream (needs the user to look).
 
 ### 7b. Design (write it down before code)
 
-- ☐ Where the check runs. The PAM module is loaded into `sudo`, greetd, polkit and the lock helper, so it must be tiny
+- ◐ Where the check runs (written up in [docs/face-unlock.md](docs/face-unlock.md#4-design-phase-7b); found that
+  `noctalia-pam-helper` runs as the user and polkit's helper is a sandboxed root service, so two sockets). The PAM module is loaded into `sudo`, greetd, polkit and the lock helper, so it must be tiny
   and must not trust anything the user can write. Plan: a `pam_g14face.so` (Rust `cdylib`, `pam_sm_authenticate`) that
   asks a **root-owned system service** over a root-only socket; the service owns `/dev/video2`, the models and the
   enrolled templates (`/var/lib/g14d/face/`, root 0600). Not the per-user g14d daemon.
-- ☐ Pipeline: IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
+- ◐ Pipeline (model survey with licences done, [face-unlock.md §2](docs/face-unlock.md#2-models); shortlist YuNet
+  (MIT) + SFace (Apache-2.0), both official ONNX + INT8; InsightFace / AdaFace / EdgeFace weights are non-commercial;
+  benchmark downloads await a yes): IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
   liveness check (IR reflectance / several frames). Candidate models in ONNX (CPU first; NPU is optional and depends on
   Phase 1a). Check each model's **licence** — many face-recognition weights are non-commercial only.
 - ☐ Timeouts and no-camera cases: give up after ~2–3 s, return `PAM_AUTHINFO_UNAVAIL` (never `PAM_AUTH_ERR`, so
@@ -330,6 +336,10 @@ What this machine has (checked 2026-12-12, read-only):
     at rest.
   - PAM order: in `/etc/pam.d/greetd` a `sufficient` face module would end the auth stack before
     `pam_gnome_keyring.so` runs; it needs `[success=N default=ignore]` to jump over `pam_unix` to the keyring line.
+    Proposed: change `auth include system-local-login` to `auth substack system-local-login` (a substack counts as one
+    module for jumps) and put `[success=1 default=ignore] pam_g14face.so` above it; exact file in
+    [face-unlock.md](docs/face-unlock.md#pam-stacks-the-user-installs-these-g14d-prints-them-and-keeps-the-originals-for-uninstall).
+    To test on the machine.
   - How to set the keyring password to the sealed value once (Seahorse / Secret Service `ChangeLock` prompt), and
     create the `login` keyring that does not exist yet.
 - ☐ Which services get face auth, as a user setting: lock screen, sudo, polkit, greeter. Each is one
@@ -341,7 +351,9 @@ What this machine has (checked 2026-12-12, read-only):
 - ☐ Enrollment from the CLI (`g14 face enroll`, several angles, glasses on/off), later in the GUI.
 - ☐ Benchmark before choosing models: false-reject rate over ≥100 genuine attempts (light, dark, glasses, angles),
   false-accept against other faces and printed / on-screen photos, time from PAM call to result (p50/p99), CPU vs NPU.
-  Numbers committed under `bench/face/`.
+  Numbers committed under `bench/face/`. Needs the downloads in [face-unlock.md §5](docs/face-unlock.md#5-downloads-needed-for-the-benchmark-none-done-each-needs-a-yes)
+  (YuNet ~0.3 MB, SFace ~49 MB, `onnxruntime-cpu` 7 MiB; optional NC `buffalo_s` 159 MB for comparison): not fetched,
+  waiting for the user's yes.
 - ☐ Test each path on the machine: sudo in a terminal, polkit prompt, Noctalia lock screen, greetd login; and that a
   broken camera or service never locks the user out (password still works, no faillock hits).
 

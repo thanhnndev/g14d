@@ -1,7 +1,9 @@
 //! Static gain curve and timing of the volume leveler + peak limiter, fitted to the measured states.
 //!
 //! The curve maps an input level (dBFS, RMS-ish detector) to a gain in dB by piecewise-linear interpolation between the
-//! measured points, held flat outside the measured range. The DSP that applies it lives in `g14d-dsp`.
+//! measured points. Above the measured range the last gain is held. Below it the boost tapers to 0 dB at
+//! [`EXPANDER_FLOOR_DBFS`]: the measurements show less boost at −60 than at −40 dBFS (an expander), so silence and
+//! the noise floor must not be pulled up. The DSP that applies it lives in `g14d-dsp`.
 
 use crate::measured::{LEVELS_DBFS, MeasuredState};
 
@@ -20,6 +22,8 @@ pub const ATTACK_OUTLIER_S: f32 = 0.5;
 pub const DEFAULT_ATTACK_S: f32 = 0.05;
 /// Shortest release accepted; shorter values would make the gain follow the waveform.
 pub const MIN_RELEASE_S: f32 = 0.05;
+/// Input level at which the leveler gain has tapered to 0 dB (expander region below the lowest measured level).
+pub const EXPANDER_FLOOR_DBFS: f32 = -90.0;
 
 impl LevelerParams {
     /// Build leveler parameters from a measured state, replacing unmeasurable or outlier timings.
@@ -39,8 +43,11 @@ impl LevelerParams {
     /// Gain in dB for an input level, interpolated between the measured points.
     pub fn gain_at(&self, input_dbfs: f32) -> f32 {
         let (l, g) = (&LEVELS_DBFS, &self.gain_db);
+        if input_dbfs <= EXPANDER_FLOOR_DBFS {
+            return 0.0;
+        }
         if input_dbfs <= l[0] {
-            return g[0];
+            return g[0] * (input_dbfs - EXPANDER_FLOOR_DBFS) / (l[0] - EXPANDER_FLOOR_DBFS);
         }
         for i in 1..l.len() {
             if input_dbfs <= l[i] {
@@ -81,9 +88,11 @@ mod tests {
     }
 
     #[test]
-    fn interpolates_and_holds_ends() {
+    fn interpolates_tapers_and_holds() {
         let p = LevelerParams::from_measured(find("movie_balanced").unwrap());
-        assert!(approx(p.gain_at(-80.0), 24.0));
+        assert!(approx(p.gain_at(-60.0), 24.0));
+        assert!(approx(p.gain_at(-80.0), 24.0 / 3.0), "expander taper");
+        assert!(approx(p.gain_at(-120.0), 0.0));
         assert!(approx(p.gain_at(-40.0), 25.9));
         assert!(approx(p.gain_at(-32.0), (25.9 + 18.8) / 2.0));
         assert!(approx(p.gain_at(0.0), -2.9));

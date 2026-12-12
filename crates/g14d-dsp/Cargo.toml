@@ -8,6 +8,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [lib]
+name = "g14d_dsp"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+g14d-core = { path = "../g14d-core" }

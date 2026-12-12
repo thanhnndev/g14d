@@ -24,3 +24,6 @@ version = "0.0.1"
 [[package]]
 name = "g14d-dsp"
 version = "0.0.1"
+dependencies = [
+ "g14d-core",
+]

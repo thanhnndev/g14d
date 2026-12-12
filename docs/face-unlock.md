@@ -1,0 +1,299 @@
+# Face unlock with the IR camera (Phase 7 research)
+
+Status 2026-12-12: research only, no code, nothing downloaded. Hardware checked on the machine; models, Howdy and prior
+art from their published docs and source (links below). **No model is chosen yet**: the shortlist in section 3 has to
+be benchmarked on this camera first (false accept / false reject, latency p50/p99), and that needs the downloads in
+section 5.
+
+Decided with the user (see [ROADMAP Phase 7](../ROADMAP.md)): face only, everywhere (greeter, lock screen, sudo,
+polkit); one user, one enrolled face; the password stays only as the emergency fallback. Face unlock is a convenience,
+not a stronger factor than the password: Howdy's README says the same of itself ("in no way as secure as a password"),
+and an IR photo has fooled Windows Hello when its enhanced anti-spoofing was off
+([Tom's Hardware](https://www.tomshardware.com/news/windows-hello-face-authentication-spoofed,36164.html),
+[CyberArk](https://www.cyberark.com/resources/threat-research/bypassing-windows-hello-without-masks-or-plastic-surgery)).
+
+## 1. Hardware findings (7a)
+
+Full numbers in [baseline.md → Cameras](baseline.md#cameras). Short version:
+
+- IR camera `/dev/video2`: `GREY` 640×400, **15 fps fixed**, no exposure / gain / emitter control exposed to V4L2.
+- **The emitter works out of the box.** Plain streaming gives alternating frames: lit (mean grey ~73 once settled)
+  and dark (mean 0.0, max ≤ 4 indoors). This is the Windows Hello "alternating illuminated / non-illuminated frames"
+  mode ([Microsoft bring-up guide](https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/windows-hello-camera-driver-bring-up-guide):
+  15 fps lit + 15 fps ambient, or background-subtracted). `linux-enable-ir-emitter` is not needed; it exists for
+  cameras whose emitter is off by default and brute-forces extension-unit controls until the image gets brighter
+  ([EmixamPP/linux-enable-ir-emitter](https://github.com/EmixamPP/linux-enable-ir-emitter)). Nothing is written to any
+  extension unit by g14d.
+- The IR function carries the Microsoft camera extension unit (MSXU, GUID `{0F3F95DC-2632-4C4E-92C9-A04782F43BC8}`)
+  with selector 6 = face authentication and selector 9 = metadata
+  ([UVC 1.5 extensions](https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/uvc-extensions-1-5)).
+  Read-only GET_CUR of selector 6 returns `01 03 01 …`; read as `bNumEntries = 1`, streaming interface `3` (the IR
+  streaming interface), flags `0x01` = D0 "general purpose". That reading is ours (Microsoft publishes the layout only
+  as an image): the camera alternates frames even in that mode. No per-frame illumination flag arrives on
+  `/dev/video3`, so lit vs dark is decided by brightness.
+- Auto exposure settles in ~0.8 s (6 lit frames); earlier lit frames are usable but darker. Open → first 2 frames:
+  ~260 ms warm, 365 ms cold. Effective **7.5 lit frames/s**.
+- Open, need the user at the machine: does the webcam LED light for the IR stream; sunlight / full dark / glasses.
+
+Consequences for the design:
+
+1. Every recognition frame comes with a matching dark frame 67 ms later. `lit − dark` removes sunlight and is a cheap
+   first liveness cue (a phone or monitor shows nothing under 850/940 nm; a printed photo reflects the emitter but
+   flat). It is **not** a proven anti-spoof: the Rust project visage reports that its passive liveness check let a
+   photo on a phone through ([sovren-software/visage](https://github.com/sovren-software/visage)). Spoof tests are
+   part of the benchmark.
+2. Latency floor before any model: ~0.26 s to the first frames, ~0.13 s between lit frames.
+3. 640×400 single-channel: detectors / embedders trained on RGB take the grey plane replicated into 3 channels.
+
+## 2. Models
+
+None of the models below lists IR / NIR images in its training data. Same-camera enrol-and-verify (IR vs IR) is easier
+than the published NIR-vs-visible benchmarks, and RGB-trained networks do transfer to NIR reasonably
+([Lezama et al. 2016](https://arxiv.org/abs/1611.06638v1); LightCNN ~96.8 % rank-1 on CASIA NIR-VIS 2.0 with no NIR
+adaptation, [LAMP-HQ paper](https://arxiv.org/pdf/1912.07809)), but thresholds must be measured on this camera, not
+taken from papers. Howdy itself runs an RGB-trained dlib model on IR frames; users report having to loosen the
+threshold ([howdy#608](https://github.com/boltgolt/howdy/issues/608)).
+
+"NC" = weights for non-commercial research only. g14d is MIT and public: g14d must not ship NC weights, and should
+not make them the default download either. Sizes are the published file sizes (Hugging Face API, 2026-12-12) where
+known.
+
+### Detection
+
+| Model | Code licence | Weights licence | ONNX | Size / params | Accuracy (WIDER FACE easy/med/hard) | CPU latency (published) | Landmarks | Notes |
+|---|---|---|---|---|---|---|---|---|
+| **YuNet** (OpenCV Zoo) | BSD-3 ([train repo](https://github.com/ShiqiYu/libfacedetection.train)) | **MIT** ([zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), LICENSE file) | official: `face_detection_yunet_2026may.onnx` (dynamic H×W, 229 738 B), `_2023mar.onnx` (fixed, 232 589 B), `_2023mar_int8.onnx` (100 416 B) | 75 856 params | 0.884 / 0.866 / 0.750 (zoo table) | ~1.6 ms at 320×320 on i7-12700K ([paper](https://link.springer.com/10.1007/s11633-023-1423-y)) | 5 points | official INT8 loses ~nothing; plain CNN, NPU-friendly |
+| SCRFD 500M / 2.5G / 10G (InsightFace) | MIT | **NC** ([README](https://github.com/deepinsight/insightface/blob/master/README.md)) | via `scrfd2onnx.py` or inside the `buffalo_*` packs | 0.57 / 0.67 / 3.86 M params | 90.6/88.1/68.5 … 95.2/93.9/83.1 | 3.6–4.9 ms at VGA (hardware not stated) ([scrfd](https://github.com/deepinsight/insightface/tree/master/detection/scrfd)) | 5 (KPS) | best accuracy, NC |
+| RetinaFace mnet0.25 ([biubug6](https://github.com/biubug6/Pytorch_Retinaface)) | MIT | not stated | `.pth` + export script | — | hard 0.74–0.81 | not stated | 5 | weights licence unclear |
+| Ultra-Light 1MB ([Linzaer](https://github.com/Linzaer/Ultra-Light-Fast-Generic-Face-Detector-1MB)) | MIT | not stated | export scripts | ~1 MB | 0.855/0.822/0.579 (640) | RPi4 INT8 9.5 ms | **none** | needs a separate aligner |
+| BlazeFace short ([MediaPipe](https://developers.google.com/edge/mediapipe/solutions/vision/face_detector)) | Apache-2.0 | Apache-2.0 | **tflite only** (229.7 KB) | — | not given | 2.9 ms Pixel 6 | 6 | 128×128 selfie range; needs tflite→ONNX |
+| dlib HOG / mmod (Howdy) | BSL-1.0 | CC0 ([dlib-models](https://github.com/davisking/dlib-models)) | **no** (dlib `.dat`) | — | — | mmod is "meant for a GPU" (Howdy config) | via shape predictor | not usable from `ort` |
+
+### Embedding (recognition)
+
+| Model | Code licence | Weights licence | ONNX | Size | Accuracy | Notes |
+|---|---|---|---|---|---|---|
+| **SFace** (OpenCV Zoo, MobileFaceNet backbone) | Apache-2.0 | **Apache-2.0** ([zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface), LICENSE file) | official: `face_recognition_sface_2021dec.onnx` (38 696 353 B), `_int8.onnx` (9 896 933 B) | 112×112 in, 128-d out | 0.9940 fp32 / 0.9932 INT8 (zoo) | the only clearly permissive embedder with official ONNX + INT8 |
+| ArcFace w600k_mbf (`buffalo_s`) | MIT | **NC** | in pack (159 MB pack, ~13 MB model) ([model zoo](https://github.com/deepinsight/insightface/tree/master/model_zoo)) | MobileFaceNet | LFW 99.70, IJB-C 95.02 | NC |
+| ArcFace w600k_r50 (`buffalo_l`) | MIT | **NC**; since 2025-11 needs separate licensing per README | pack 326 MB | IResNet-50 | LFW 99.83, IJB-C 97.25 | NC, strongest |
+| EdgeFace ([IDIAP](https://github.com/otroshi/edgeface)) | BSD-3 | **NC** (CC BY-NC-SA per [HF card](https://huggingface.co/Idiap/EdgeFace-XXS)) | `.pt` only | 1.2–18 M params | LFW 99.57–99.83 | NC |
+| AdaFace ([mk-minchul](https://github.com/mk-minchul/AdaFace)) | MIT | **NC** | `.ckpt` only | R18–R100 | IJB-C 96.98 (R50) | NC |
+| MobileFaceNet ([foamliu](https://github.com/foamliu/MobileFaceNet)), GhostFaceNets ([HamadYA](https://github.com/HamadYA/GhostFaceNets)) | Apache-2.0 / MIT | not stated; trained on MS1M / InsightFace data (NC) | no / Keras | ~4 MB | LFW 99.48 / 99.73 | provenance unclear |
+| FaceNet VGGFace2 ([timesler](https://github.com/timesler/facenet-pytorch)) | MIT | not stated (VGGFace2 terms) | `.pt` (107 MB) | 512-d | LFW 99.65 | unclear |
+| dlib ResNet v1 (Howdy) | BSL-1.0 | CC0 | **no** | 150×150 in, 128-d | LFW 99.38 | Howdy's model; would need porting |
+
+Alignment: YuNet / SCRFD-KPS / RetinaFace output the 5 landmarks needed for a similarity transform to 112×112, so no
+separate landmark model (dlib's 5-point predictor is CC0 but dlib-only).
+
+### Liveness / anti-spoofing
+
+| Option | Licence | IR? | Notes |
+|---|---|---|---|
+| lit − dark frame difference + reflectance statistics (own code) | ours | yes, native | screens are dark in NIR (Microsoft: photos/LCDs "don't show up in IR"); a print reflects. Must be measured with a real print and phone |
+| multi-frame cues (small head motion, blink, eye glints of the emitter) | ours | yes | costs frames → latency |
+| Silent-Face-Anti-Spoofing / MiniFASNet ([minivision](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing)) | Apache-2.0 (weights licence not separately stated) | **no**, RGB 80×80 | ~0.4 M params; RGB-trained, unlikely to transfer to IR |
+| CDCN ([ZitongYu](https://github.com/ZitongYu/CDCN)) | research only | no | NC |
+| CASIA-SURF (RGB/depth/IR dataset) | signed agreement | yes | for training our own; out of scope now |
+
+### Expected CPU latency on this machine
+
+Not measured yet. Published numbers (YuNet ~1.6 ms at 320×320 on a desktop i7; SFace is a MobileFaceNet-sized network) suggest detection + embedding of one frame well under 20 ms on the Ryzen AI 9 HX 370, i.e. small next to the
+133 ms between lit frames. visage (SCRFD + ArcFace) reports a **median verify time of 2 273 ms** end to end, which says
+the budget is dominated by camera start, exposure settling and how many frames are required, not by the models. To be
+measured (section 3).
+
+### NPU
+
+Not now. Both shortlisted models are small plain CNNs with official INT8 ONNX, which is the kind of model the Vitis AI
+EP compiles, but ONNX on the NPU is blocked ([npu-onnx.md](npu-onnx.md)). With ~20 ms of compute per attempt the NPU
+would save little; CPU first.
+
+### Howdy (design reference, not code)
+
+From the source ([config.ini](https://raw.githubusercontent.com/boltgolt/howdy/master/howdy/src/config.ini),
+[compare.py](https://raw.githubusercontent.com/boltgolt/howdy/master/howdy/src/compare.py),
+[pam/main.cc](https://raw.githubusercontent.com/boltgolt/howdy/master/howdy/src/pam/main.cc), v3.0.2 / 2.6.1):
+
+- dlib HOG detector (CNN optional), 5-point landmarks, dlib ResNet 128-d encoding; frames downscaled to 320 px high.
+- Match if min Euclidean distance over enrolled encodings `< certainty / 10`; default `certainty = 3.5` → 0.35.
+- Dark-frame skip: CLAHE + 8-bin histogram; skip frames whose darkest bin holds more than `dark_threshold` % (60).
+  Loops until match or `timeout = 4` s. No liveness check beyond needing the emitter.
+- Enrolment: first frame with exactly one face → append the encoding to a JSON file per user.
+- PAM: spawns a **new Python process per attempt** (2.x via pam_python; 3.x C++ module with `posix_spawnp`), races
+  the face check against a password prompt in a thread, returns `PAM_AUTHINFO_UNAVAIL` on SSH / lid closed / no
+  model, `PAM_AUTH_ERR` on timeout or no match.
+
+g14d differs on purpose: a long-lived (socket-activated) root service instead of a process per attempt; ONNX models
+with permissive licences instead of dlib; liveness from lit/dark frame pairs; `PAM_AUTHINFO_UNAVAIL` rather than
+`PAM_AUTH_ERR` when no face was seen, so faillock never counts camera trouble; a TPM-sealed keyring secret.
+
+### Rust prior art
+
+| Project | Licence | What | Takeaway |
+|---|---|---|---|
+| [visage](https://github.com/sovren-software/visage) | MIT | daemon over D-Bus + thin PAM cdylib; SCRFD + ArcFace via ONNX Runtime; own UVC XU emitter control; GREY/YUYV/Y16 | same architecture as planned here; uses NC InsightFace weights; median 2.27 s; its passive liveness let a phone photo through |
+| [howrs](https://github.com/Eason0729/howrs) | Apache-2.0 | YuNet + SFace via ONNX Runtime, `pam_howrs.so`, threshold 0.6 | same permissive model pair as our shortlist; no IR handling, no liveness |
+| [rustface](https://crates.io/crates/rustface) | BSD-2 | SeetaFace detector port | stale (2021), no landmarks for alignment |
+
+Crates for the implementation (versions from crates.io, 2026-12-12; nothing fetched):
+
+| Crate | Use | Version | Licence | Note |
+|---|---|---|---|---|
+| `ort` | ONNX Runtime | 2.0.0-rc.15 (rc.9 already in `~/.cargo`) | MIT OR Apache-2.0 | use `load-dynamic` against Arch `onnxruntime-cpu` 1.29 instead of the default `download-binaries` |
+| `pam-bindings` | PAM module | 0.4.0 (2026-10) | MIT | maintained |
+| `nonstick` | PAM module | 0.1.2 | MIT | alternative |
+| `pamsm` | PAM module | 0.5.5 | **GPL-3.0** | avoid (MIT project) |
+| `v4l` | V4L2 capture | 0.14.0 (2023) | MIT | unmaintained since 2023; capture is ~200 lines of ioctl if needed |
+
+## 3. Shortlist for the benchmark
+
+| Slot | First choice | Why | Compared against (benchmark only, not shipped) |
+|---|---|---|---|
+| Detector | YuNet `2026may` fp32 + `2023mar_int8` | MIT, tiny, 5 landmarks, official INT8 | SCRFD-500M-KPS (NC) from `buffalo_s`, if the user agrees |
+| Embedder | SFace fp32 + INT8 | Apache-2.0, official INT8, MobileFaceNet-sized | ArcFace w600k_mbf (NC) from `buffalo_s`, if the user agrees |
+| Liveness | lit − dark statistics (own) | native to this camera, no licence issue | — |
+
+What the benchmark (`bench/face/`, Phase 7c) records, per model pair, fp32 vs INT8:
+
+- False reject: ≥ 100 genuine attempts — room light, dark room, daylight by a window, glasses on/off, head ±15°.
+- False accept: other people who agree to try (embeddings only, no images kept); spoofs: printed IR-lit photo of the user, photo on phone / laptop screen.
+- Time from PAM call to result p50 / p99, split into service start, model load, camera start, per-frame compute.
+- A distance threshold chosen from those numbers (Microsoft's target for Hello is FAR < 1/100 000 at TPR > 95 %,
+  [Microsoft](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/windows-hello-face-authentication);
+  we cannot measure FAR that low with one user, which is one more reason the docs call this a convenience).
+
+No face images go into the repo; enrolment keeps only embeddings, root-only.
+
+## 4. Design (Phase 7b)
+
+### Processes and trust
+
+```
+sudo / polkit-agent-helper / greetd / noctalia-pam-helper
+  └─ pam_g14face.so  (Rust cdylib, tiny, no ML, no camera)
+        │  connect /run/g14d-face/{root,user}.sock   (SO_PEERCRED checked by the service, see below)
+        ▼
+g14d-faced.service   (root, systemd system service, socket-activated)
+  owns /dev/video2, the ONNX models (/usr/share/g14d/face/ or /var/lib/g14d/face/models, root 0644, sha256 pinned)
+  enrolled templates  /var/lib/g14d/face/<uid>.tpl   (root 0600)
+  sealed keyring pass /var/lib/g14d/face/<uid>.keyring.cred  (systemd-creds, host+tpm2)
+```
+
+- The PAM module runs inside whatever process calls PAM (setuid `sudo`, `polkit-agent-helper-1`, greetd as root,
+  `noctalia-pam-helper`). It must not load ONNX Runtime, open the camera, or read anything a user can write. It sends
+  one request `{service, user, uid, tty/rhost}` and waits for `{match | no_match | unavailable, authtok?}` with a hard
+  timeout. Rust `cdylib` exporting `pam_sm_authenticate` / `pam_sm_setcred`; no panics across the FFI boundary
+  (`catch_unwind` → `PAM_AUTHINFO_UNAVAIL`).
+- Who calls PAM on this machine (checked 2026-12-12): `sudo` is setuid root; greetd runs as root; polkit 128 runs
+  `polkit-agent-helper-1` as a **socket-activated root service** (`polkit-agent-helper.socket`, active) with a strict
+  sandbox (`PrivateDevices`, `ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX`, `MemoryDenyWriteExecute`), which
+  rules out opening the camera or loading models inside PAM anyway; **`noctalia-pam-helper` is not setuid and runs as
+  the user** (`noctalia` process owner is the user), so its `pam_unix` uses `unix_chkpwd`. Two sockets therefore:
+  - `/run/g14d-face/root.sock` (root 0600): may return the keyring secret, only for the greetd service.
+  - `/run/g14d-face/user.sock` (0666): answers match / no match **only for the caller's own uid** (`SO_PEERCRED`),
+    never returns a secret. Used by the lock screen. A user process gains nothing from it it does not already have.
+  To verify: that the polkit helper's sandbox still lets it `connect()` to a socket under `/run` (read-only mount,
+  but connect is not a write).
+- The service is socket-activated and exits after idle, so nothing is resident and the camera is only open during an
+  attempt (privacy, and no resident cost). Model load time then counts in the latency budget and must be
+  measured; if it is too slow, keep the service alive for N minutes after the last request.
+- Return codes: match → `PAM_SUCCESS`; no face / no match within the timeout → `PAM_AUTH_ERR` only if a face was seen
+  and rejected, otherwise `PAM_AUTHINFO_UNAVAIL`; camera missing / busy / lid closed / SSH (`PAM_RHOST` set or
+  `SSH_CONNECTION`) / service down → `PAM_AUTHINFO_UNAVAIL`. In every case the next line (password) still runs.
+  Decision to verify: whether a rejected face should count toward `pam_faillock` at all (proposal: never; the face
+  module sits before `pam_faillock preauth` in every stack, so it does not touch the tally).
+- Timeout ~2.5 s from the PAM call (≈ 0.26 s camera start + ~17 lit frames at 7.5/s). A PAM_TEXT_INFO
+  ("Looking for your face…") is sent first.
+
+### PAM stacks (the user installs these; g14d prints them and keeps the originals for uninstall)
+
+`/etc/pam.d/greetd` — face must jump **over the password stack but not over `pam_gnome_keyring`**. With `include`,
+Linux-PAM splices the included modules into the stack, so a `success=N` jump would have to count every module of
+`system-local-login` → `system-login` → `system-auth` (fragile). With `substack` the whole included stack counts as
+one module for jumps:
+
+```
+#%PAM-1.0
+auth       required     pam_securetty.so
+auth       requisite    pam_nologin.so
+auth       [success=1 default=ignore]  pam_g14face.so
+auth       substack     system-local-login
+auth       optional     pam_gnome_keyring.so
+account    include      system-local-login
+session    include      system-local-login
+session    optional     pam_gnome_keyring.so auto_start
+```
+
+On a match `pam_g14face` sets `PAM_AUTHTOK` to the unsealed keyring password and returns success; the substack
+(faillock, `pam_unix`) is skipped, so the keyring password is never tried as the Unix password (which would count a
+faillock failure); `pam_gnome_keyring` then reads `PAM_AUTHTOK` and unlocks the `login` keyring. On no match the
+substack runs as today (password prompt). `pam_gnome_keyring` in auth never prompts; it only reads `PAM_AUTHTOK`,
+unlocks the `login` keyring, or stashes the token for `open_session` if the daemon is not running yet
+([gkr-pam-module.c](https://raw.githubusercontent.com/GNOME/gnome-keyring/main/pam/gkr-pam-module.c)). The closest
+prior art is systemd's `pam_systemd_loadkey`, which puts a key into `PAM_AUTHTOK` before `pam_gnome_keyring` for
+autologin ([man page](https://www.freedesktop.org/software/systemd/man/latest/pam_systemd_loadkey.html)).
+Skipping the substack also skips its `pam_env` auth line; `session` still has `pam_env`. To test on the machine before relying on it.
+
+`sudo`, polkit (`/usr/lib/pam.d/polkit-1` copied to `/etc/pam.d/polkit-1`), and the lock screen (`login` service, if
+that is confirmed) need no keyring secret, so one line above the include is enough and **no authtok is set**:
+
+```
+auth       sufficient   pam_g14face.so
+```
+
+Note the `login` service is also the text-console login; face on a tty is acceptable on this machine but the user
+should know it applies there too.
+
+### Keyring: TPM-sealed random password
+
+1. Once (enrol time, as root via g14d's printed commands): generate 32 random bytes, base64 →
+   `systemd-creds encrypt --with-key=host+tpm2 --name=g14d-keyring-<uid> - /var/lib/g14d/face/<uid>.keyring.cred`.
+   `host+tpm2` (the default when a TPM2 is present and `/var` is persistent,
+   [CREDENTIALS.md](https://github.com/systemd/systemd/blob/main/docs/CREDENTIALS.md)) needs both the TPM chip and
+   `/var/lib/systemd/credential.secret`: a copy of the disk alone cannot decrypt it. No PCR binding is useful here:
+   Secure Boot is off, so PCR 7 reads the same for any boot medium, and a USB boot on this laptop can unseal it
+   (stated in the docs, a user decision to change). `systemd-creds` binds no PCRs unless `--tpm2-pcrs=` is given
+   ([man page](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html)).
+2. There is no `login` keyring today. `pam_gnome_keyring` creates the `login` keyring from `PAM_AUTHTOK` when it does
+   not exist ([GNOME wiki](https://wiki.gnome.org/Projects/GnomeKeyring/Pam)), so the first face login should create it with the sealed value by itself; the items
+   in `Default_keyring` are then moved over (or `login` made the default) once, in Seahorse. If that does not happen,
+   the user sets the password once through the Secret Service prompt. To verify on the machine.
+3. At a greeter match the service runs the equivalent of `systemd-creds decrypt` and passes the value to the PAM
+   module over the root-only socket; the module sets `PAM_AUTHTOK` and zeroes its copy. Decrypting per request (not
+   `LoadCredentialEncrypted=` at service start) keeps the plaintext out of memory between logins.
+4. Password change: since the keyring password is no longer the login password, `pam_gnome_keyring` in
+   `/etc/pam.d/passwd` would try to re-key the `login` keyring with the new login password and fail (old password ≠
+   keyring password). Expected effect: keyring keeps the sealed password; to verify.
+
+## 5. Downloads needed for the benchmark (none done; each needs a yes)
+
+| # | What | From | Size | Licence | Needed for |
+|---|---|---|---|---|---|
+| 1 | `face_detection_yunet_2026may.onnx` and `face_detection_yunet_2023mar_int8.onnx` | GitHub `opencv/opencv_zoo` `models/face_detection_yunet` (Git LFS; `2026may` is only there), `2023mar*` also on <https://huggingface.co/opencv/face_detection_yunet> | 229 738 B + 100 416 B | MIT | detector |
+| 2 | `face_recognition_sface_2021dec.onnx` and `face_recognition_sface_2021dec_int8.onnx` | <https://huggingface.co/opencv/face_recognition_sface> or `opencv/opencv_zoo` `models/face_recognition_sface` | 38 696 353 B + 9 896 933 B | Apache-2.0 | embedder |
+| 3 | Arch package `extra/onnxruntime-cpu` 1.29.0-4 (`libonnxruntime.so`) | Arch / CachyOS repos (`sudo pacman -S onnxruntime-cpu`, the user runs it) | 6.97 MiB download, 25.6 MiB installed | MIT | CPU inference via `ort` `load-dynamic` |
+| 4 | Crates not already in `~/.cargo`: at least `ort`/`ort-sys` (rc.9 is cached; a newer rc only if rc.9 fails against ORT 1.29), `pam-bindings` 0.4.0, possibly `v4l` 0.14.0 | crates.io | small (exact list from `cargo fetch` once `Cargo.toml` exists; run offline first) | MIT / Apache-2.0 | prototype |
+| 5 (optional) | InsightFace `buffalo_s.zip` (SCRFD-500M + ArcFace w600k_mbf) | <https://github.com/deepinsight/insightface/releases> (`model-zoo`) | ~159 MB | **NC, research only** | comparison only, kept outside the repo, never shipped |
+
+sha256 (Git LFS object ids from Hugging Face / GitHub, 2026-12-12):
+
+```
+ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0  face_detection_yunet_2026may.onnx   (GitHub LFS pointer)
+8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4  face_detection_yunet_2023mar.onnx
+321aa5a6afabf7ecc46a3d06bfab2b579dc96eb5c3be7edd365fa04502ad9294  face_detection_yunet_2023mar_int8.onnx
+0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79  face_recognition_sface_2021dec.onnx
+2b0e941e6f16cc048c20aee0c8e31f569118f65d702914540f7bfdc14048d78a  face_recognition_sface_2021dec_int8.onnx
+```
+
+Models go under a git-ignored path (e.g. `bench/face/models/`), checked against these hashes.
+
+## 6. Open questions
+
+- Does the webcam LED light while only the IR stream runs? (user looks while `v4l2-ctl -d /dev/video2 --stream-mmap --stream-count=150` runs, 10 s)
+- Does `noctalia-pam-helper` really use the `login` service, and does it start the PAM conversation before a key is
+  pressed? Same for noctalia-greeter.
+- Does polkit's sandboxed helper reach a socket under `/run`?
+- Does the first face login really create the `login` keyring from `PAM_AUTHTOK`?
+- With systemd 262, credentials are pinned to the TPM2 SRK and cannot be read by older systemd
+  ([systemd-creds](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html)): a downgrade would
+  need the password fallback. Acceptable?

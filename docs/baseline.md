@@ -98,6 +98,60 @@ to be measured (ROADMAP Phase 1a).
 ONNX on the NPU: not run yet. Nothing on this machine provides the Vitis AI execution provider (Arch `onnxruntime-*`
 1.29 packages have CPU/CUDA/ROCm only; no Ryzen AI files installed). See ROADMAP Phase 1a.
 
+## Cameras
+
+One USB module, `ASUS FHD webcam` `13d3:52ba` (IMC Networks, `bcdDevice 24.53`, serial `200901010001`) on
+`usb-0000:65:00.4-1`, with two UVC functions. Checked 2026-12-12 as a normal user (`video` group) with `v4l2-ctl` and
+`lsusb -v`; no extra tools installed.
+
+| Node | What | Formats | Controls (V4L2) |
+|---|---|---|---|
+| `/dev/video0` (+ `/dev/video1` metadata) | RGB camera, UVC 1.10 | MJPG up to 1920×1080, YUYV | brightness, contrast, gain, gamma, white balance, `auto_exposure` (manual / aperture priority), `exposure_time_absolute` 50–10000, privacy (read-only) |
+| `/dev/video2` (+ `/dev/video3` metadata) | **IR camera**, UVC **1.50** | `GREY` 640×400, **15 fps only** (one frame interval, 1/15 s) | only `region_of_interest_*` and `privacy` (read-only, 0). **No exposure, gain or emitter control** is exposed |
+
+### IR emitter (Phase 7a)
+
+**The emitter works with no extra setup: no UVC extension-unit write is needed** (nothing like
+`linux-enable-ir-emitter`). Streaming `/dev/video2` with plain `v4l2-ctl --stream-mmap` gives frames that alternate
+between lit and dark, the pattern Windows Hello cameras use (emitter on for one frame, off for the next):
+
+| Frames (60 captured, 4 s) | Mean grey level | Max |
+|---|---|---|
+| Even frames (emitter on) | 37–54 for the first 4 lit frames, rising to 72–74 by the 6th lit frame (~0.8 s), then steady at ~73 | 188–228 |
+| Odd frames (emitter off) | **0.0** (indoor, evening, room light only) | 1–4 |
+
+So in a normal room the camera sees essentially no ambient IR, and everything in the lit frame comes from its own
+emitter. The lit − dark difference is free: it is both ambient subtraction (for sunlight) and a first liveness signal.
+Effective rate for recognition is therefore **7.5 lit frames/s** (one every ~133 ms).
+
+Exposure: there is no exposure control on the IR function; the camera runs its own auto exposure, which needs
+**~0.8 s (≈6 lit frames)** after stream start to settle. Earlier lit frames are darker but not black, so a recogniser can
+start on frame 0 and keep going.
+
+Start-up: `v4l2-ctl` open → 2 frames delivered: 365 ms cold, then 259–263 ms (4 runs). The open + first lit frame is
+about a quarter of a second before any model runs.
+
+UVC descriptors of the IR function (`lsusb -v -d 13d3:52ba`, interface 2):
+
+| Unit | GUID | Controls (bmControls → selectors) | GET_CUR (read-only query via `UVCIOC_CTRL_QUERY`) |
+|---|---|---|---|
+| XU 11 | `{45b5da73-23c1-4a3d-a368-610f078c4397}` | none | — |
+| XU 10 | `{1229a78c-47b4-4094-b0ce-db07386fb938}` (same GUID as the RGB function's XU 4, vendor) | selectors 10, 11 (8 bytes each) | sel 10: `000800bbbbbbbbbb`; sel 11: GET_CUR refused (EACCES) |
+| XU 14 | `{0f3f95dc-2632-4c4e-92c9-a04782f43bc8}` = **Microsoft camera extension unit (MSXU)** | selectors 6, 9 | sel 6 (9 bytes): `010301000000000000` = default; sel 9 (4 bytes): `01000000` (default `00000000`) |
+
+Nothing was written to any extension unit. `/dev/video3` carries only the standard 12-byte UVC payload headers
+(no Microsoft per-frame metadata such as an illumination flag), so lit and dark frames have to be told apart by
+brightness (or by frame parity after start).
+
+Still to check (needs the user at the machine):
+
+- whether the webcam LED lights while only the IR stream runs (privacy requirement: the user should know when
+  the IR camera is on);
+- behaviour in direct sunlight (dark frames will no longer be 0; the lit − dark difference should still hold), in
+  full darkness, and with glasses (reflections of the emitter);
+- the lit-frame image itself was not looked at (no face images are kept); a 4 s capture was analysed for brightness
+  only and deleted.
+
 ## Display
 
 | Item | Value |

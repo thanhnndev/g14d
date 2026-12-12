@@ -1,0 +1,66 @@
+# Baseline of the test machine
+
+State of the GA403WM before g14d changes anything. Recorded 2026-12-12. Re-record after a kernel, firmware or PipeWire upgrade,
+since every benchmark in `bench/` is only comparable against the baseline it was run on.
+
+## System
+
+| Item | Value |
+|---|---|
+| Kernel | `7.3.8-1-cachyos` (`linux-cachyos`, `linux-cachyos-nvidia-open`) |
+| linux-firmware | `20261019` |
+| Mesa | `26.3.2` |
+| PipeWire / WirePlumber | `1.6.12` / `0.5.21` |
+| alsa-ucm-conf | `1.2.16.1` |
+| asusctl / asusd | `6.5.0`, D-Bus `xyz.ljones.Asusd` |
+| Compositor / shell | Umbriel `1.0.0` / Noctalia `5.7.0` |
+
+## Audio
+
+ALSA cards: `0` NVIDIA HDMI, `1` AMD HDMI (ATI R6xx), **`2` Realtek ALC285** (laptop speakers, internal mic, headset jack).
+
+- Codec: Realtek ALC285, subsystem `0x10431024`.
+- Amps: Cirrus Logic CS35L56 on I²C (`CSC3556:00`, devices `cs35l56-hda.0`, `.1`, `.2`).
+  - Firmware loaded from `linux-firmware`: `cirrus/cs35l56-b0-dsp1-misc-10431024-spkid1.wmfw` + per-amp `...-amp1.bin` /
+    `...-amp2.bin`, **v3.11.16**. This is the same revision as the Windows driver backup (`CS35L56_Rev3.11.16.wmfw`), so the
+    speaker protection/tuning inside the amps should match Windows.
+  - Tuning IDs: PID `0x531116`, TID `0x3c0b08`; SID `0x281002` (amp 1), `0x281102` (amp 2).
+- PipeWire nodes:
+  - Sink `alsa_output.pci-0000_65_00.6.analog-stereo`, port `analog-output-speaker`, s32le 2 ch 48 kHz.
+  - Source `alsa_input.pci-0000_65_00.6.analog-stereo`, port `analog-input-internal-mic`, s32le 2 ch 48 kHz.
+- Mixer (card 2) at baseline:
+
+| Control | Value |
+|---|---|
+| Master | 56 (64 %, −23.25 dB) |
+| AMP1 Speaker / AMP2 Speaker | 400 (0.00 dB) |
+| Capture | 63/63 (+30.00 dB) |
+| Internal Mic Boost | 3/3 (+30.00 dB) |
+| Mic Boost (jack) | 0 |
+
+  Capture and Internal Mic Boost are both at maximum. The mic benchmark must record its gain settings, since clipping or a raised
+  noise floor at this gain would bias every denoiser result.
+- PipeWire clock: rate 48000 only, quantum **1024** (21.3 ms), min 32, max 2048. Default quantum alone adds about 21 ms per
+  direction, so latency numbers in the mic benchmark are reported both at the default quantum and at a forced low quantum.
+
+## NPU
+
+| Item | Value |
+|---|---|
+| Device | AMD XDNA2 `1022:17f0` rev `10`, subsystem `1043:20cf`, PCI `0000:66:00.1` |
+| Kernel driver | in-tree `amdxdna` (`amdxdna_accel_driver 0.10.0`), node `/dev/accel/accel0` (`root:render`, mode 0666) |
+| Firmware | `amdnpu/17f0_10/npu_7.sbin` |
+| Userspace | none at baseline. `xrt` `2.25.0` and `xrt-plugin-amdxdna` `2.21.75` are available in the CachyOS repos |
+
+## Display
+
+| Item | Value |
+|---|---|
+| Panel | Samsung OLED `SDC419C`, 2880×1800 at 120 Hz, HDR capable |
+| Factory ICCs | from the Windows backup, kept outside the repo: `GA403WM_1002_834C419C.icm` (AMD iGPU), `GA403WM_10DE_834C419C.icm` (NVIDIA), the `_CMDEF` variants, `ASUS_sRGB`, `ASUS_DCIP3`, `ASUS_DisplayP3`, `Asus_Monochrome` |
+| Umbriel IPC | `umbriel msg subscribe windows,outputs` streams JSON events; runtime ICC/HDR switching not checked yet |
+
+## ASUS (owned by asusctl)
+
+Profile Performance on AC, Quiet on battery; charge limit 60 %; fan curves defined but disabled; GPU MUX mode 1; dGPU enabled;
+`nv_tgp` 85 W; PPT PL1/PL2/PL3 80 W; panel overdrive on; keyboard backlight off; Slash LED disabled.

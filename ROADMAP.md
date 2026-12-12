@@ -7,7 +7,7 @@ Legend: ☐ not started · ◐ in progress · ☑ done
 ## Phase 0 — Repository and baseline
 
 - ☑ Cargo workspace, README, roadmap.
-- ☐ Record the baseline of this machine in `docs/baseline.md`: kernel, PipeWire/WirePlumber versions, ALSA controls of the
+- ☑ Record the baseline of this machine in `docs/baseline.md`: kernel, PipeWire/WirePlumber versions, ALSA controls of the
   ALC285 + CS35L56, the default mic and speaker nodes, asusctl version.
 - ☐ Decide the D-Bus name and config location (`~/.config/g14d/config.toml`).
 

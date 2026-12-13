@@ -105,6 +105,7 @@ fn attr(b: &[u8]) -> (String, A) {
     (name, a.unwrap_or(A::Is(ints)))
 }
 
+#[derive(Clone)]
 pub struct Graph {
     nodes: Vec<Node>,
     init: HashMap<String, V>,
@@ -686,5 +687,46 @@ impl Graph {
             out.push((n.op.clone(), n.outputs[0].clone(), m, p));
         }
         out
+    }
+}
+
+impl Graph {
+    /// The constant (initializer or Constant node) feeding input `idx` of the node that produces `output`
+    /// (`/model/` prefix and `_output_0` suffix may be left out).
+    pub fn param(&self, output: &str, idx: usize) -> &V {
+        let full = if output.starts_with('/') { output.to_string() } else { format!("/model/{output}_output_0") };
+        let n = self.nodes.iter().find(|n| n.outputs.first() == Some(&full)).unwrap_or_else(|| panic!("no node {full}"));
+        let name = &n.inputs[idx];
+        self.init
+            .get(name)
+            .or_else(|| {
+                self.nodes.iter().find(|m| m.op == "Constant" && m.outputs[0] == *name).and_then(|m| match m.attrs.get("value") {
+                    Some(A::T(t)) => Some(t),
+                    _ => None,
+                })
+            })
+            .unwrap_or_else(|| panic!("{full}: input {idx} ({name}) is not a constant"))
+    }
+}
+
+/// Round to bfloat16 (nearest even) and back.
+pub fn bf16_round(x: f32) -> f32 {
+    let b = x.to_bits();
+    let r = b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000;
+    f32::from_bits(r)
+}
+
+impl Graph {
+    /// A copy with every float initializer of rank >= 2 (the weight matrices / kernels) rounded to bf16.
+    pub fn weights_bf16(&self) -> Graph {
+        let mut g = self.clone();
+        for v in g.init.values_mut() {
+            if let V::F(d, x) = v {
+                if d.len() >= 2 {
+                    x.iter_mut().for_each(|a| *a = bf16_round(*a));
+                }
+            }
+        }
+        g
     }
 }

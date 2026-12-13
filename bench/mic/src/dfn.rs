@@ -127,6 +127,8 @@ pub fn vorbis(n: usize) -> Vec<f32> {
 pub enum Backend {
     Ort(Session),
     Rs(crate::onnx_run::Graph),
+    /// The layer-by-layer Rust model (`dpdf.rs`), the NPU port's structure.
+    St(Box<crate::dpdf::Model>, Box<crate::dpdf::State>, Box<crate::dpdf::State>),
 }
 
 pub struct Dpdfnet {
@@ -146,6 +148,15 @@ impl Dpdfnet {
         Self::with(model, false)
     }
     /// `rs`: run the graph with the plain-Rust interpreter instead of ONNX Runtime.
+    pub fn structured(model: &str, bf16: bool) -> Dpdfnet {
+        let mut d = Self::with(model, true);
+        if let Backend::Rs(g) = &d.s {
+            let m = crate::dpdf::Model::load(&if bf16 { g.weights_bf16() } else { g.clone() });
+            let st = m.state(&d.init[..481], &d.init[481..577]);
+            d.s = Backend::St(Box::new(m), Box::new(st.clone()), Box::new(st));
+        }
+        d
+    }
     pub fn with(model: &str, rs: bool) -> Dpdfnet {
         let s = session(model);
         let md = s.metadata().unwrap();
@@ -222,6 +233,10 @@ impl Denoiser for Dpdfnet {
                 self.spec.copy_from_slice(o["spec_e"].f());
                 self.state.copy_from_slice(o["state_out"].f());
             }
+            Backend::St(m, st, _) => {
+                let o = m.hop(st, &self.spec);
+                self.spec.copy_from_slice(&o);
+            }
         }
         self.stft.irfft(&self.spec, &mut self.frame);
         for i in 0..N {
@@ -232,6 +247,9 @@ impl Denoiser for Dpdfnet {
         self.ola[HOP..].fill(0.0);
     }
     fn reset(&mut self) {
+        if let Backend::St(_, st, init) = &mut self.s {
+            **st = (**init).clone();
+        }
         self.state.copy_from_slice(&self.init);
         self.buf.fill(0.0);
         self.ola.fill(0.0);

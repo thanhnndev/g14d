@@ -12,6 +12,12 @@ See [mic-benchmark.md](mic-benchmark.md). Through ONNX Runtime it costs 35 % of 
   tensor by name, which is what each NPU stage is checked against.
 - `g14d-bench-mic onnx-macs <model> [name filter]`: MACs and weights per node, shapes of intermediates.
 
+- `bench/npu/src/dpdf.rs`: the model written out layer by layer (features, encoders, dual-path RNN blocks, embedding
+  GRUs, decoders, mask + deep filter), weights read from the graph. Engine `dpdfnet2-st`: **equal to ONNX Runtime at
+  135.6 dB** (max |diff| 1.2e-7), 2.5× faster than the interpreter. This is the structure the NPU kernels follow.
+- **bf16 weights are free**: `dpdfnet2-bf16w` (all weight matrices rounded to bf16, f32 math) differs from ORT by
+  58.8 dB and scores exactly the same on the café quick check (SI-SDR 17.02, STOI 0.932, OVRL 3.07, P.808 3.52).
+
 ## The model per 10 ms frame (from the graph)
 
 22.8 M MAC per frame, 2.57 M weights.

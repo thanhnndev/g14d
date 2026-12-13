@@ -15,6 +15,9 @@ mod onnx_engines;
 #[path = "../../npu/src/onnx_pb.rs"]
 #[allow(dead_code)]
 mod onnx_pb;
+#[path = "../../npu/src/dpdf.rs"]
+#[allow(dead_code)]
+mod dpdf;
 #[path = "../../npu/src/onnx_run.rs"]
 #[allow(dead_code)]
 mod onnx_run;

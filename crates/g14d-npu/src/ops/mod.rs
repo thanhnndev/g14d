@@ -2,12 +2,12 @@
 //! models what the kernel computes, plus the Rust side that places ops on cores and emits the MLIR through
 //! [`crate::mlir`]. Mic (DPDFNet2, bf16) and face (int8 convs) both build on it. Interface: see
 //! `docs/npu-architecture.md` and the review notes; this module grows op by op, each tested on the NPU.
+pub mod cache;
+pub mod chain;
 pub mod conv;
 pub mod dprnn;
 pub mod gru;
 pub mod gru_seq;
-pub mod cache;
-pub mod chain;
 pub mod linear;
 pub mod worker;
 
@@ -25,14 +25,29 @@ pub const KERNEL_SOURCES: &[(&str, &str)] = &[
     ("ew_bf16.cc", include_str!("../../kernels/ew_bf16.cc")),
     ("f32_exact.h", include_str!("../../kernels/f32_exact.h")),
     ("gru_bf16.cc", include_str!("../../kernels/gru_bf16.cc")),
-    ("gru_gates_bf16.cc", include_str!("../../kernels/gru_gates_bf16.cc")),
-    ("gru_seq_bf16.cc", include_str!("../../kernels/gru_seq_bf16.cc")),
+    (
+        "gru_gates_bf16.cc",
+        include_str!("../../kernels/gru_gates_bf16.cc"),
+    ),
+    (
+        "gru_seq_bf16.cc",
+        include_str!("../../kernels/gru_seq_bf16.cc"),
+    ),
     ("head3_bf16.cc", include_str!("../../kernels/head3_bf16.cc")),
     ("io.cc", include_str!("../../kernels/io.cc")),
-    ("linear_bf16.cc", include_str!("../../kernels/linear_bf16.cc")),
-    ("ln_res_bf16.cc", include_str!("../../kernels/ln_res_bf16.cc")),
+    (
+        "linear_bf16.cc",
+        include_str!("../../kernels/linear_bf16.cc"),
+    ),
+    (
+        "ln_res_bf16.cc",
+        include_str!("../../kernels/ln_res_bf16.cc"),
+    ),
     ("ops_common.h", include_str!("../../kernels/ops_common.h")),
-    ("pos_linear_bf16.cc", include_str!("../../kernels/pos_linear_bf16.cc")),
+    (
+        "pos_linear_bf16.cc",
+        include_str!("../../kernels/pos_linear_bf16.cc"),
+    ),
     ("skip_bf16.cc", include_str!("../../kernels/skip_bf16.cc")),
     ("state.cc", include_str!("../../kernels/state.cc")),
 ];

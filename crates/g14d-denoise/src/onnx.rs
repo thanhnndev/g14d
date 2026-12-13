@@ -92,9 +92,16 @@ fn tensor(b: &[u8]) -> Result<(String, V)> {
             (1, Val::Int(d)) => dims.push(d as usize),
             (1, Val::Bytes(p)) => dims.extend(packed(p)?.into_iter().map(|d| d as usize)),
             (2, Val::Int(d)) => dtype = d,
-            (4, Val::Bytes(p)) => fl = p.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            (4, Val::Bytes(p)) => {
+                fl = p
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect()
+            }
             (5, Val::Int(i)) | (7, Val::Int(i)) => il.push(i as i64),
-            (5, Val::Bytes(p)) | (7, Val::Bytes(p)) => il.extend(packed(p)?.into_iter().map(|i| i as i64)),
+            (5, Val::Bytes(p)) | (7, Val::Bytes(p)) => {
+                il.extend(packed(p)?.into_iter().map(|i| i as i64))
+            }
             (8, Val::Bytes(p)) => name = text(p),
             (9, Val::Bytes(p)) => raw = Some(p),
             _ => {}
@@ -102,10 +109,34 @@ fn tensor(b: &[u8]) -> Result<(String, V)> {
     }
     let le4 = |c: &[u8]| [c[0], c[1], c[2], c[3]];
     let v = match dtype {
-        1 => V::F(dims, raw.map_or(fl, |p| p.chunks_exact(4).map(|c| f32::from_le_bytes(le4(c))).collect())),
-        7 => V::I(dims, raw.map_or(il.clone(), |p| p.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect())),
-        6 => V::I(dims, raw.map_or(il, |p| p.chunks_exact(4).map(|c| i32::from_le_bytes(le4(c)) as i64).collect())),
-        9 => V::I(dims, raw.map_or(il, |p| p.iter().map(|c| *c as i64).collect())),
+        1 => V::F(
+            dims,
+            raw.map_or(fl, |p| {
+                p.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(le4(c)))
+                    .collect()
+            }),
+        ),
+        7 => V::I(
+            dims,
+            raw.map_or(il.clone(), |p| {
+                p.chunks_exact(8)
+                    .map(|c| i64::from_le_bytes(c.try_into().unwrap_or([0; 8])))
+                    .collect()
+            }),
+        ),
+        6 => V::I(
+            dims,
+            raw.map_or(il, |p| {
+                p.chunks_exact(4)
+                    .map(|c| i32::from_le_bytes(le4(c)) as i64)
+                    .collect()
+            }),
+        ),
+        9 => V::I(
+            dims,
+            raw.map_or(il, |p| p.iter().map(|c| *c as i64).collect()),
+        ),
         d => V::I(vec![0], vec![d as i64]), // a type nothing here reads
     };
     Ok((name, v))
@@ -128,7 +159,11 @@ pub struct Graph {
 
 impl Graph {
     pub fn load(model: &[u8]) -> Result<Graph> {
-        let mut g = Graph { nodes: vec![], init: HashMap::new(), meta: HashMap::new() };
+        let mut g = Graph {
+            nodes: vec![],
+            init: HashMap::new(),
+            meta: HashMap::new(),
+        };
         for (f, v) in fields(model)? {
             let Val::Bytes(p) = v else { continue };
             match f {
@@ -137,7 +172,12 @@ impl Graph {
                         let Val::Bytes(p) = gv else { continue };
                         match gf {
                             1 => {
-                                let mut n = Node { op: String::new(), inputs: vec![], outputs: vec![], value: None };
+                                let mut n = Node {
+                                    op: String::new(),
+                                    inputs: vec![],
+                                    outputs: vec![],
+                                    value: None,
+                                };
                                 for (nf, nv) in fields(p)? {
                                     let Val::Bytes(q) = nv else { continue };
                                     match nf {
@@ -200,12 +240,28 @@ impl Graph {
     /// The constant (initializer or Constant node) feeding input `idx` of the node that produces `output`
     /// (`/model/` prefix and `_output_0` suffix may be left out).
     pub fn param(&self, output: &str, idx: usize) -> Result<&V> {
-        let full = if output.starts_with('/') { output.to_string() } else { format!("/model/{output}_output_0") };
-        let n = self.nodes.iter().find(|n| n.outputs.first() == Some(&full)).ok_or_else(|| format!("onnx: no node {full}"))?;
-        let name = n.inputs.get(idx).ok_or_else(|| format!("onnx: {full} has no input {idx}"))?;
+        let full = if output.starts_with('/') {
+            output.to_string()
+        } else {
+            format!("/model/{output}_output_0")
+        };
+        let n = self
+            .nodes
+            .iter()
+            .find(|n| n.outputs.first() == Some(&full))
+            .ok_or_else(|| format!("onnx: no node {full}"))?;
+        let name = n
+            .inputs
+            .get(idx)
+            .ok_or_else(|| format!("onnx: {full} has no input {idx}"))?;
         self.init
             .get(name)
-            .or_else(|| self.nodes.iter().find(|m| m.op == "Constant" && m.outputs.first() == Some(name)).and_then(|m| m.value.as_ref()))
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .find(|m| m.op == "Constant" && m.outputs.first() == Some(name))
+                    .and_then(|m| m.value.as_ref())
+            })
             .ok_or_else(|| format!("onnx: {full}: input {idx} ({name}) is not a constant"))
     }
 

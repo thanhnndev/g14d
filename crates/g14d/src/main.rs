@@ -181,7 +181,12 @@ fn load_mic() -> Result<mic::Mic, String> {
         .map_err(|e| format!("{}: {e}", config_path.display()))?;
     let state_path = config::state_dir().join("state");
     let state = config::read(&state_path).unwrap_or_default();
-    Ok(mic::Mic::new(settings, &state, config::runtime_dir(), state_path))
+    Ok(mic::Mic::new(
+        settings,
+        &state,
+        config::runtime_dir(),
+        state_path,
+    ))
 }
 
 fn main() {

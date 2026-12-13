@@ -29,16 +29,33 @@ impl Linear {
         let mut bp = vec![0.0; g * gp];
         for k in 0..g {
             for i in 0..gi {
-                wp[(k * gi + i) * gp..(k * gi + i) * gp + go].copy_from_slice(&w[(k * gi + i) * go..(k * gi + i + 1) * go]);
+                wp[(k * gi + i) * gp..(k * gi + i) * gp + go]
+                    .copy_from_slice(&w[(k * gi + i) * go..(k * gi + i + 1) * go]);
             }
             bp[k * gp..k * gp + go].copy_from_slice(&b[k * go..(k + 1) * go]);
         }
-        Linear { g, gi, go: gp, relu, w: wp, b: bp }
+        Linear {
+            g,
+            gi,
+            go: gp,
+            relu,
+            w: wp,
+            b: bp,
+        }
     }
     /// Arguments of `g14d_lin_begin` after the arena: ctx, x (bf16), y (f32 accumulator), yb (bf16 output or -1).
     pub fn begin_args(&self, ctx: usize, x: usize, y: usize, yb: Option<usize>) -> Vec<i64> {
         assert!(self.go.is_multiple_of(16));
-        vec![ctx as i64, x as i64, y as i64, yb.map_or(-1, |v| v as i64), self.g as i64, self.gi as i64, self.go as i64, self.relu as i64]
+        vec![
+            ctx as i64,
+            x as i64,
+            y as i64,
+            yb.map_or(-1, |v| v as i64),
+            self.g as i64,
+            self.gi as i64,
+            self.go as i64,
+            self.relu as i64,
+        ]
     }
     pub fn stream(&self, ch: usize) -> Vec<u16> {
         let mut s = Vec::with_capacity(2 * self.b.len() + self.w.len());

@@ -22,17 +22,28 @@ pub static BF16_ACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 pub static BF16_STORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[inline]
 fn qs(x: f32) -> f32 {
-    if BF16_STORE.load(std::sync::atomic::Ordering::Relaxed) { bf16_round(x) } else { x }
+    if BF16_STORE.load(std::sync::atomic::Ordering::Relaxed) {
+        bf16_round(x)
+    } else {
+        x
+    }
 }
 /// `x` with [`q`] applied (borrowed when activations are not rounded).
 fn qv(x: &[f32]) -> Cow<'_, [f32]> {
-    if BF16_ACT.load(std::sync::atomic::Ordering::Relaxed) { Cow::Owned(x.iter().map(|v| bf16_round(*v)).collect()) } else { Cow::Borrowed(x) }
+    if BF16_ACT.load(std::sync::atomic::Ordering::Relaxed) {
+        Cow::Owned(x.iter().map(|v| bf16_round(*v)).collect())
+    } else {
+        Cow::Borrowed(x)
+    }
 }
 /// Debug switches read once (`G14D_DEBUG_ENC` / `_RNN` / `_DEC`: also run the CPU stage next to a hook and print
 /// the gap).
 fn debug(which: usize) -> bool {
     static F: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
-    F.get_or_init(|| ["G14D_DEBUG_ENC", "G14D_DEBUG_RNN", "G14D_DEBUG_DEC"].map(|k| std::env::var_os(k).is_some()))[which]
+    F.get_or_init(|| {
+        ["G14D_DEBUG_ENC", "G14D_DEBUG_RNN", "G14D_DEBUG_DEC"]
+            .map(|k| std::env::var_os(k).is_some())
+    })[which]
 }
 
 fn sig(x: f32) -> f32 {
@@ -91,7 +102,11 @@ impl BiGru {
         let x = qv(&x[..seq * C]);
         let (mut gx, mut gh) = ([0f32; 3 * C], [0f32; 3 * C]);
         for dir in 0..2 {
-            let (w, r, b) = (&self.w[dir * 3 * hs * C..(dir + 1) * 3 * hs * C], &self.r[dir * 3 * hs * hs..(dir + 1) * 3 * hs * hs], &self.b[dir * 6 * hs..]);
+            let (w, r, b) = (
+                &self.w[dir * 3 * hs * C..(dir + 1) * 3 * hs * C],
+                &self.r[dir * 3 * hs * hs..(dir + 1) * 3 * hs * hs],
+                &self.b[dir * 6 * hs..],
+            );
             let mut h = [0.0f32; C];
             for step in 0..seq {
                 let t = if dir == 0 { step } else { seq - 1 - step };
@@ -135,16 +150,28 @@ pub struct Dprnn {
 }
 impl Dprnn {
     fn load(g: &Graph, base: &str) -> Result<Dprnn> {
-        let p = |n: &str, i: usize| -> Result<Vec<f32>> { Ok(g.param(&format!("{base}/{n}"), i)?.f().to_vec()) };
+        let p = |n: &str, i: usize| -> Result<Vec<f32>> {
+            Ok(g.param(&format!("{base}/{n}"), i)?.f().to_vec())
+        };
         Ok(Dprnn {
-            intra: BiGru { w: p("intra_gru/GRU", 1)?, r: p("intra_gru/GRU", 2)?, b: p("intra_gru/GRU", 3)? },
+            intra: BiGru {
+                w: p("intra_gru/GRU", 1)?,
+                r: p("intra_gru/GRU", 2)?,
+                b: p("intra_gru/GRU", 3)?,
+            },
             fc_intra_w: p("fc_intra/MatMul", 1)?,
             fc_intra_b: p("fc_intra/Add", 0)?,
-            ln_intra: (p("ln_intra/LayerNormalization", 1)?, p("ln_intra/LayerNormalization", 2)?),
+            ln_intra: (
+                p("ln_intra/LayerNormalization", 1)?,
+                p("ln_intra/LayerNormalization", 2)?,
+            ),
             inter: GruCell::load(g, &format!("{base}/inter_gru"))?,
             fc_inter_w: p("fc_inter/Gemm", 1)?,
             fc_inter_b: p("fc_inter/Gemm", 2)?,
-            ln_inter: (p("ln_inter/LayerNormalization", 1)?, p("ln_inter/LayerNormalization", 2)?),
+            ln_inter: (
+                p("ln_inter/LayerNormalization", 1)?,
+                p("ln_inter/LayerNormalization", 2)?,
+            ),
         })
     }
     /// `y`: scratch of at least `w` × 128.
@@ -156,7 +183,11 @@ impl Dprnn {
             let mut o = [0f32; C];
             o.copy_from_slice(&self.fc_intra_b);
             for i in 0..128 {
-                axpy(&mut o, y[p * 128 + i], &self.fc_intra_w[i * 64..(i + 1) * 64]);
+                axpy(
+                    &mut o,
+                    y[p * 128 + i],
+                    &self.fc_intra_w[i * 64..(i + 1) * 64],
+                );
             }
             layer_norm(&mut o, &self.ln_intra.0, &self.ln_intra.1);
             for j in 0..64 {
@@ -243,7 +274,13 @@ impl Grouped {
         if d.len() != 3 || w.f().len() != d[0] * d[1] * d[2] {
             return Err(format!("{base}: grouped weights {d:?}"));
         }
-        Ok(Grouped { w: w.f().to_vec(), b: gr.param(&format!("{base}/Add"), 1)?.f().to_vec(), g: d[0], gi: d[1], go: d[2] })
+        Ok(Grouped {
+            w: w.f().to_vec(),
+            b: gr.param(&format!("{base}/Add"), 1)?.f().to_vec(),
+            g: d[0],
+            gi: d[1],
+            go: d[2],
+        })
     }
     /// `y`: `g` × `go` values.
     pub fn run(&self, x: &[f32], relu: bool, y: &mut [f32]) {
@@ -252,7 +289,11 @@ impl Grouped {
         for g in 0..self.g {
             for i in 0..self.gi {
                 let wr = &self.w[(g * self.gi + i) * self.go..(g * self.gi + i + 1) * self.go];
-                axpy(&mut y[g * self.go..(g + 1) * self.go], x[g * self.gi + i], wr);
+                axpy(
+                    &mut y[g * self.go..(g + 1) * self.go],
+                    x[g * self.gi + i],
+                    wr,
+                );
             }
         }
         if relu {
@@ -271,7 +312,13 @@ impl Up {
     fn load(g: &Graph, base: &str, k: usize) -> Result<Up> {
         let last = base.rsplit('/').next().unwrap_or(base);
         Ok(Up {
-            dws: (0..k).map(|j| Ok(g.param(&format!("{base}/{last}.0/convs.{j}/Conv"), 1)?.f().to_vec())).collect::<Result<_>>()?,
+            dws: (0..k)
+                .map(|j| {
+                    Ok(g.param(&format!("{base}/{last}.0/convs.{j}/Conv"), 1)?
+                        .f()
+                        .to_vec())
+                })
+                .collect::<Result<_>>()?,
             pw: g.param(&format!("{base}/{last}.1/Conv"), 1)?.f().to_vec(),
             b: g.param(&format!("{base}/{last}.1/Conv"), 2)?.f().to_vec(),
         })
@@ -306,7 +353,10 @@ pub struct Skip {
 }
 impl Skip {
     fn load(g: &Graph, base: &str) -> Result<Skip> {
-        Ok(Skip { s: g.param(&format!("{base}/Conv"), 1)?.f().to_vec(), b: g.param(&format!("{base}/Conv"), 2)?.f().to_vec() })
+        Ok(Skip {
+            s: g.param(&format!("{base}/Conv"), 1)?.f().to_vec(),
+            b: g.param(&format!("{base}/Conv"), 2)?.f().to_vec(),
+        })
     }
     pub fn add(&self, e: &[f32], y: &mut [f32]) {
         for (i, v) in y.iter_mut().enumerate() {
@@ -340,7 +390,13 @@ pub trait Rnns {
 /// The embedding + decoder heads, the ERB decoder and convp at once: (xe, xd, [e0..e3], c0 history) → (coefs [960],
 /// mask [NB], qp [96][10]).
 pub trait MidDec {
-    fn run(&mut self, xe: &[f32], xd: &[f32], e: &[Vec<f32>; 4], c0_hist: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>);
+    fn run(
+        &mut self,
+        xe: &[f32],
+        xd: &[f32],
+        e: &[Vec<f32>; 4],
+        c0_hist: &[f32],
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>);
 }
 /// Stages run elsewhere (the NPU) instead of on the CPU.
 #[derive(Default)]
@@ -371,8 +427,8 @@ pub struct Model {
     pub ed_gru: [GruCell; 2],
     pub ed_out: Grouped,
     pub ed_fc: Grouped,
-    pub skips: [Skip; 4], // conv3p, conv2p, conv1p, conv0p
-    pub ups: [Up; 3],     // convt3 (k2), convt2 (k2), convt1 (k3)
+    pub skips: [Skip; 4],          // conv3p, conv2p, conv1p, conv0p
+    pub ups: [Up; 3],              // convt3 (k2), convt2 (k2), convt1 (k3)
     pub out_conv: (Vec<f32>, f32), // [64][3] ([1][64][1][3]), bias
     pub dd_in: Grouped,
     pub dd_gru: [GruCell; 2],
@@ -386,13 +442,13 @@ pub struct Model {
 pub struct State {
     erb_norm: Vec<f32>,
     spec_norm: Vec<f32>,
-    erb_buf: Vec<f32>,  // [3][481], oldest first
-    df_buf: Vec<f32>,   // [3][2][96]
-    h_erb: Vec<f32>,    // [2][40][64]
-    h_df: Vec<f32>,     // [2][48][64]
-    h_emb: Vec<f32>,    // [256]
-    h_ed: Vec<f32>,     // [2][256]
-    h_dd: Vec<f32>,     // [2][256]
+    erb_buf: Vec<f32>,   // [3][481], oldest first
+    df_buf: Vec<f32>,    // [3][2][96]
+    h_erb: Vec<f32>,     // [2][40][64]
+    h_df: Vec<f32>,      // [2][48][64]
+    h_emb: Vec<f32>,     // [256]
+    h_ed: Vec<f32>,      // [2][256]
+    h_dd: Vec<f32>,      // [2][256]
     convp_buf: Vec<f32>, // [5][96][64], oldest first
     mask_spec: Vec<f32>, // [3][481][2]
     coefs_buf: Vec<f32>, // [3][96][5][2]
@@ -403,19 +459,19 @@ pub struct State {
 /// Per-hop working buffers, sized once in [`Model::state`], so a hop on the CPU does not allocate.
 #[derive(Clone)]
 struct Scratch {
-    s: Vec<f32>,        // [481][2] scaled spectrum
-    e: [Vec<f32>; 4],   // e0 [480][64], e1 [160][64], e2 [80][64], e3 [40][64]
-    c0: Vec<f32>,       // [96][64]
-    xe: Vec<f32>,       // [40][64]
-    xd: Vec<f32>,       // [48][64]
-    y: Vec<f32>,        // [48][128] intra BiGRU output
-    a: Vec<f32>,        // [480][64] general (dw output, decoder ping-pong)
-    b: Vec<f32>,        // [480][64]
-    t: Vec<f32>,        // [480][64]
+    s: Vec<f32>,      // [481][2] scaled spectrum
+    e: [Vec<f32>; 4], // e0 [480][64], e1 [160][64], e2 [80][64], e3 [40][64]
+    c0: Vec<f32>,     // [96][64]
+    xe: Vec<f32>,     // [40][64]
+    xd: Vec<f32>,     // [48][64]
+    y: Vec<f32>,      // [48][128] intra BiGRU output
+    a: Vec<f32>,      // [480][64] general (dw output, decoder ping-pong)
+    b: Vec<f32>,      // [480][64]
+    t: Vec<f32>,      // [480][64]
     mid: MidScratch,
-    mask: Vec<f32>,     // [481]
-    qp: Vec<f32>,       // [96][10]
-    masked: Vec<f32>,   // [481][2]
+    mask: Vec<f32>,   // [481]
+    qp: Vec<f32>,     // [96][10]
+    masked: Vec<f32>, // [481][2]
 }
 
 /// Buffers of the embedding GRU and the decoder heads.
@@ -436,14 +492,23 @@ impl Model {
     pub fn load(g: &Graph) -> Result<Model> {
         let f = |n: &str, i: usize| -> Result<Vec<f32>> { Ok(g.param(n, i)?.f().to_vec()) };
         let m = Model {
-            wnorm: *g.initializer("wnorm").and_then(|v| v.f().first()).ok_or("no wnorm")?,
-            erb_conv0: (f("enc/erb_conv0/erb_conv0.1/Conv", 1)?, f("enc/erb_conv0/erb_conv0.1/Conv", 2)?),
+            wnorm: *g
+                .initializer("wnorm")
+                .and_then(|v| v.f().first())
+                .ok_or("no wnorm")?,
+            erb_conv0: (
+                f("enc/erb_conv0/erb_conv0.1/Conv", 1)?,
+                f("enc/erb_conv0/erb_conv0.1/Conv", 2)?,
+            ),
             erb_conv: [
                 DwPw::load(g, "enc/erb_conv1/erb_conv1", "0", "1", 3)?,
                 DwPw::load(g, "enc/erb_conv2/erb_conv2", "0", "1", 2)?,
                 DwPw::load(g, "enc/erb_conv3/erb_conv3", "0", "1", 2)?,
             ],
-            dprnn_erb: [Dprnn::load(g, "enc/dprnn_erb/blocks.0")?, Dprnn::load(g, "enc/dprnn_erb/blocks.1")?],
+            dprnn_erb: [
+                Dprnn::load(g, "enc/dprnn_erb/blocks.0")?,
+                Dprnn::load(g, "enc/dprnn_erb/blocks.1")?,
+            ],
             df_conv0: (
                 f("enc/df_conv0/df_conv0.1/convs.0/Conv", 1)?,
                 f("enc/df_conv0/df_conv0.1/convs.1/Conv", 1)?,
@@ -451,14 +516,20 @@ impl Model {
                 f("enc/df_conv0/df_conv0.2/Conv", 2)?,
             ),
             df_conv1: DwPw::load(g, "enc/df_conv1/df_conv1", "0", "1", 2)?,
-            dprnn_df: [Dprnn::load(g, "enc/dprnn_df/blocks.0")?, Dprnn::load(g, "enc/dprnn_df/blocks.1")?],
+            dprnn_df: [
+                Dprnn::load(g, "enc/dprnn_df/blocks.0")?,
+                Dprnn::load(g, "enc/dprnn_df/blocks.1")?,
+            ],
             df_fc_emb: Grouped::load(g, "enc/df_fc_emb/df_fc_emb.0")?,
             erb_fc_emb: Grouped::load(g, "enc/erb_fc_emb/erb_fc_emb.0")?,
             emb_in: Grouped::load(g, "enc/emb_gru/linear_in/linear_in.0")?,
             emb_gru: GruCell::load(g, "enc/emb_gru/gru.0")?,
             emb_out: Grouped::load(g, "enc/emb_gru/linear_out/linear_out.0")?,
             ed_in: Grouped::load(g, "erb_dec/emb_gru/linear_in/linear_in.0")?,
-            ed_gru: [GruCell::load(g, "erb_dec/emb_gru/gru.0")?, GruCell::load(g, "erb_dec/emb_gru/gru.1")?],
+            ed_gru: [
+                GruCell::load(g, "erb_dec/emb_gru/gru.0")?,
+                GruCell::load(g, "erb_dec/emb_gru/gru.1")?,
+            ],
             ed_out: Grouped::load(g, "erb_dec/emb_gru/linear_out/linear_out.0")?,
             ed_fc: Grouped::load(g, "erb_dec/erb_fc_emb/erb_fc_emb.0")?,
             skips: [
@@ -467,10 +538,22 @@ impl Model {
                 Skip::load(g, "erb_dec/conv1p/conv1p.0")?,
                 Skip::load(g, "erb_dec/conv0p/conv0p.0")?,
             ],
-            ups: [Up::load(g, "erb_dec/convt3", 2)?, Up::load(g, "erb_dec/convt2", 2)?, Up::load(g, "erb_dec/convt1", 3)?],
-            out_conv: (f("erb_dec/conv0_out/conv0_out.0/Conv", 1)?, *f("erb_dec/conv0_out/conv0_out.0/Conv", 2)?.first().ok_or("conv0_out bias")?),
+            ups: [
+                Up::load(g, "erb_dec/convt3", 2)?,
+                Up::load(g, "erb_dec/convt2", 2)?,
+                Up::load(g, "erb_dec/convt1", 3)?,
+            ],
+            out_conv: (
+                f("erb_dec/conv0_out/conv0_out.0/Conv", 1)?,
+                *f("erb_dec/conv0_out/conv0_out.0/Conv", 2)?
+                    .first()
+                    .ok_or("conv0_out bias")?,
+            ),
             dd_in: Grouped::load(g, "df_dec/df_gru/linear_in/linear_in.0")?,
-            dd_gru: [GruCell::load(g, "df_dec/df_gru/gru.0")?, GruCell::load(g, "df_dec/df_gru/gru.1")?],
+            dd_gru: [
+                GruCell::load(g, "df_dec/df_gru/gru.0")?,
+                GruCell::load(g, "df_dec/df_gru/gru.1")?,
+            ],
             dd_skip: Grouped::load(g, "df_dec/df_skip")?,
             dd_out: Grouped::load(g, "df_dec/df_out/df_out.0")?,
             convp: (
@@ -486,10 +569,19 @@ impl Model {
 
     /// Every weight has the size the compute code indexes with, so a model that loads never panics later.
     fn check(&self) -> Result<()> {
-        let want = |what: &str, v: &[f32], n: usize| if v.len() == n { Ok(()) } else { Err(format!("DPDFNet: {what} has {} values, want {n}", v.len())) };
+        let want = |what: &str, v: &[f32], n: usize| {
+            if v.len() == n {
+                Ok(())
+            } else {
+                Err(format!("DPDFNet: {what} has {} values, want {n}", v.len()))
+            }
+        };
         let gru = |what: &str, g: &GruCell, n_in: usize, h: usize| -> Result<()> {
             if (g.n_in, g.h) != (n_in, h) {
-                return Err(format!("DPDFNet: {what} is {}x{}, want {n_in}x{h}", g.n_in, g.h));
+                return Err(format!(
+                    "DPDFNet: {what} is {}x{}, want {n_in}x{h}",
+                    g.n_in, g.h
+                ));
             }
             want(what, &g.wi, 3 * h * n_in)?;
             want(what, &g.wh, 3 * h * h)?;
@@ -498,7 +590,10 @@ impl Model {
         };
         let grouped = |what: &str, g: &Grouped, n_in: usize, n_out: usize| -> Result<()> {
             if g.g * g.gi != n_in || g.g * g.go != n_out {
-                return Err(format!("DPDFNet: {what} maps {}x{} -> {}x{}", g.g, g.gi, g.g, g.go));
+                return Err(format!(
+                    "DPDFNet: {what} maps {}x{} -> {}x{}",
+                    g.g, g.gi, g.g, g.go
+                ));
             }
             want(what, &g.b, n_out)
         };
@@ -529,8 +624,18 @@ impl Model {
         want("df_conv0 im", &self.df_conv0.1, 32 * 9)?;
         want("df_conv0 pw", &self.df_conv0.2, C * C)?;
         want("df_conv0 bias", &self.df_conv0.3, C)?;
-        grouped("erb_fc_emb", &self.erb_fc_emb, W_ERB * C, self.erb_fc_emb.g * self.erb_fc_emb.go)?;
-        grouped("df_fc_emb", &self.df_fc_emb, W_DF * C, self.df_fc_emb.g * self.df_fc_emb.go)?;
+        grouped(
+            "erb_fc_emb",
+            &self.erb_fc_emb,
+            W_ERB * C,
+            self.erb_fc_emb.g * self.erb_fc_emb.go,
+        )?;
+        grouped(
+            "df_fc_emb",
+            &self.df_fc_emb,
+            W_DF * C,
+            self.df_fc_emb.g * self.df_fc_emb.go,
+        )?;
         let cat = self.erb_fc_emb.g * self.erb_fc_emb.go + self.df_fc_emb.g * self.df_fc_emb.go;
         grouped("emb_in", &self.emb_in, cat, H)?;
         gru("emb GRU", &self.emb_gru, H, H)?;
@@ -541,7 +646,12 @@ impl Model {
             gru("decoder GRU", g, H, H)?;
         }
         grouped("ed_out", &self.ed_out, H, self.ed_out.g * self.ed_out.go)?;
-        grouped("ed_fc", &self.ed_fc, self.ed_out.g * self.ed_out.go, W_ERB * C)?;
+        grouped(
+            "ed_fc",
+            &self.ed_fc,
+            self.ed_out.g * self.ed_out.go,
+            W_ERB * C,
+        )?;
         grouped("dd_in", &self.dd_in, emb, H)?;
         grouped("dd_skip", &self.dd_skip, emb, H)?;
         grouped("dd_out", &self.dd_out, H, NDF * 10)?;
@@ -584,7 +694,12 @@ impl Model {
             df_spec: vec![0.0; 5 * NB * 2],
             sc: Scratch {
                 s: vec![0.0; 2 * NB],
-                e: [vec![0.0; 480 * C], vec![0.0; 160 * C], vec![0.0; 80 * C], vec![0.0; 40 * C]],
+                e: [
+                    vec![0.0; 480 * C],
+                    vec![0.0; 160 * C],
+                    vec![0.0; 80 * C],
+                    vec![0.0; 40 * C],
+                ],
                 c0: vec![0.0; NDF * C],
                 xe: vec![0.0; W_ERB * C],
                 xd: vec![0.0; W_DF * C],
@@ -622,7 +737,15 @@ impl Model {
 
     /// Embedding GRU and the two decoder heads on the CPU: fills `m.d` ([40][64], erb decoder input after erb_fc_emb)
     /// and `m.coefs` (the df coefficients before the temporal conv, [96][10], after tanh).
-    pub fn mid_cpu(&self, h_emb: &mut [f32], h_ed: &mut [f32], h_dd: &mut [f32], m: &mut MidScratch, xe: &[f32], xd: &[f32]) {
+    pub fn mid_cpu(
+        &self,
+        h_emb: &mut [f32],
+        h_ed: &mut [f32],
+        h_dd: &mut [f32],
+        m: &mut MidScratch,
+        xe: &[f32],
+        xd: &[f32],
+    ) {
         let a = self.erb_fc_emb.g * self.erb_fc_emb.go;
         let (ca, cb) = m.cat.split_at_mut(a);
         self.erb_fc_emb.run(xe, true, ca);
@@ -690,7 +813,8 @@ impl Model {
                         for k in 0..3 {
                             let i = (p + k) as isize - 1;
                             if i >= 0 && (i as usize) < NDF {
-                                a += w[(c * 3 + t) * 3 + k] * buf[(t * 2 + half) * NDF + i as usize];
+                                a +=
+                                    w[(c * 3 + t) * 3 + k] * buf[(t * 2 + half) * NDF + i as usize];
                             }
                         }
                     }
@@ -703,7 +827,15 @@ impl Model {
     }
 
     /// ERB decoder: d [40][64] from the embedding head and the skips → mask [NB]. `a`, `b`, `t`: scratch of [480][64].
-    pub fn dec_cpu(&self, d: &[f32], e: &[Vec<f32>; 4], a: &mut [f32], b: &mut [f32], t: &mut [f32], mask: &mut [f32]) {
+    pub fn dec_cpu(
+        &self,
+        d: &[f32],
+        e: &[Vec<f32>; 4],
+        a: &mut [f32],
+        b: &mut [f32],
+        t: &mut [f32],
+        mask: &mut [f32],
+    ) {
         a[..40 * C].copy_from_slice(&d[..40 * C]);
         self.skips[0].add(&e[3], &mut a[..40 * C]);
         self.ups[0].run(a, 40, t, b);
@@ -787,18 +919,24 @@ impl Model {
                     let mut c = self.state(&st.erb_norm, &st.spec_norm).sc;
                     self.erb_enc_cpu(&st.erb_buf, &mut c.e, &mut c.t);
                     self.df_enc_cpu(&st.df_buf, &mut c.c0, &mut c.xd, &mut c.t);
-                    let gaps: Vec<String> = r
-                        .0
-                        .iter()
-                        .chain([&r.1, &r.2])
-                        .zip(c.e.iter().chain([&c.c0, &c.xd]))
-                        .map(|(n, c)| {
-                            let e = n.iter().zip(c).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-                            let m = c.iter().fold(0f32, |m, v| m.max(v.abs()));
-                            format!("{e:.2e}/{m:.2}")
-                        })
-                        .collect();
-                    eprintln!("enc: max |npu - cpu| / max |cpu| (e0 e1 e2 e3 c0 xd): {}", gaps.join(" "));
+                    let gaps: Vec<String> =
+                        r.0.iter()
+                            .chain([&r.1, &r.2])
+                            .zip(c.e.iter().chain([&c.c0, &c.xd]))
+                            .map(|(n, c)| {
+                                let e = n
+                                    .iter()
+                                    .zip(c)
+                                    .map(|(a, b)| (a - b).abs())
+                                    .fold(0f32, f32::max);
+                                let m = c.iter().fold(0f32, |m, v| m.max(v.abs()));
+                                format!("{e:.2e}/{m:.2}")
+                            })
+                            .collect();
+                    eprintln!(
+                        "enc: max |npu - cpu| / max |cpu| (e0 e1 e2 e3 c0 xd): {}",
+                        gaps.join(" ")
+                    );
                 }
                 for (a, b) in sc.e.iter_mut().zip(&r.0) {
                     a.copy_from_slice(b);
@@ -822,16 +960,34 @@ impl Model {
                     // G14D_DEBUG_RNN: also run the CPU blocks (on their own state) and print the gap per hop
                     if let Some(mut xc) = x0 {
                         for (b, blk) in self.dprnn_erb.iter().enumerate() {
-                            blk.run(&mut xc, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C], &mut sc.y);
+                            blk.run(
+                                &mut xc,
+                                W_ERB,
+                                &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C],
+                                &mut sc.y,
+                            );
                         }
-                        let e = xc.iter().zip(&sc.xe).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        let e = xc
+                            .iter()
+                            .zip(&sc.xe)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0f32, f32::max);
                         let m = xc.iter().fold(0f32, |m, v| m.max(v.abs()));
-                        eprintln!("erb rnn: max |npu - cpu| {e:.3e} (max |cpu| {m:.3}); cpu[0..4] {:?} npu[0..4] {:?}", &xc[..4], &sc.xe[..4]);
+                        eprintln!(
+                            "erb rnn: max |npu - cpu| {e:.3e} (max |cpu| {m:.3}); cpu[0..4] {:?} npu[0..4] {:?}",
+                            &xc[..4],
+                            &sc.xe[..4]
+                        );
                     }
                 }
                 None => {
                     for (b, blk) in self.dprnn_erb.iter().enumerate() {
-                        blk.run(&mut sc.xe, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C], &mut sc.y);
+                        blk.run(
+                            &mut sc.xe,
+                            W_ERB,
+                            &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C],
+                            &mut sc.y,
+                        );
                     }
                 }
             }
@@ -840,7 +996,12 @@ impl Model {
                 Some(r) => r.run(&mut sc.xd),
                 None => {
                     for (b, blk) in self.dprnn_df.iter().enumerate() {
-                        blk.run(&mut sc.xd, W_DF, &mut st.h_df[b * W_DF * C..(b + 1) * W_DF * C], &mut sc.y);
+                        blk.run(
+                            &mut sc.xd,
+                            W_DF,
+                            &mut st.h_df[b * W_DF * C..(b + 1) * W_DF * C],
+                            &mut sc.y,
+                        );
                     }
                 }
             }
@@ -861,22 +1022,53 @@ impl Model {
                     sc.mid.d.copy_from_slice(&d);
                     sc.mid.coefs.copy_from_slice(&coefs);
                 }
-                None => self.mid_cpu(&mut st.h_emb, &mut st.h_ed, &mut st.h_dd, &mut sc.mid, &sc.xe, &sc.xd),
+                None => self.mid_cpu(
+                    &mut st.h_emb,
+                    &mut st.h_ed,
+                    &mut st.h_dd,
+                    &mut sc.mid,
+                    &sc.xe,
+                    &sc.xd,
+                ),
             }
             match hooks.dec {
                 Some(dec) => {
                     let r = dec.run(&sc.mid.d, &sc.e, &st.convp_buf);
                     if debug(2) {
-                        self.dec_cpu(&sc.mid.d, &sc.e, &mut sc.a, &mut sc.b, &mut sc.t, &mut sc.mask);
+                        self.dec_cpu(
+                            &sc.mid.d,
+                            &sc.e,
+                            &mut sc.a,
+                            &mut sc.b,
+                            &mut sc.t,
+                            &mut sc.mask,
+                        );
                         self.convp_cpu(&st.convp_buf, &mut sc.t, &mut sc.qp);
-                        let gap = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-                        eprintln!("dec: max |npu - cpu| mask {:.2e}, convp {:.2e} (max {:.2})", gap(&r.0, &sc.mask), gap(&r.1, &sc.qp), sc.qp.iter().fold(0f32, |m, v| m.max(v.abs())));
+                        let gap = |a: &[f32], b: &[f32]| {
+                            a.iter()
+                                .zip(b)
+                                .map(|(x, y)| (x - y).abs())
+                                .fold(0f32, f32::max)
+                        };
+                        eprintln!(
+                            "dec: max |npu - cpu| mask {:.2e}, convp {:.2e} (max {:.2})",
+                            gap(&r.0, &sc.mask),
+                            gap(&r.1, &sc.qp),
+                            sc.qp.iter().fold(0f32, |m, v| m.max(v.abs()))
+                        );
                     }
                     sc.mask.copy_from_slice(&r.0);
                     sc.qp.copy_from_slice(&r.1);
                 }
                 None => {
-                    self.dec_cpu(&sc.mid.d, &sc.e, &mut sc.a, &mut sc.b, &mut sc.t, &mut sc.mask);
+                    self.dec_cpu(
+                        &sc.mid.d,
+                        &sc.e,
+                        &mut sc.a,
+                        &mut sc.b,
+                        &mut sc.t,
+                        &mut sc.mask,
+                    );
                     self.convp_cpu(&st.convp_buf, &mut sc.t, &mut sc.qp);
                 }
             }
@@ -901,8 +1093,14 @@ impl Model {
         for f in 0..NDF {
             let (mut re, mut im) = (0.0, 0.0);
             for t in 0..5 {
-                let (sr, si) = (st.df_spec[(t * NB + f) * 2], st.df_spec[(t * NB + f) * 2 + 1]);
-                let (cr, ci) = (st.coefs_buf[f * 10 + t * 2], st.coefs_buf[f * 10 + t * 2 + 1]);
+                let (sr, si) = (
+                    st.df_spec[(t * NB + f) * 2],
+                    st.df_spec[(t * NB + f) * 2 + 1],
+                );
+                let (cr, ci) = (
+                    st.coefs_buf[f * 10 + t * 2],
+                    st.coefs_buf[f * 10 + t * 2 + 1],
+                );
                 re += sr * cr - si * ci;
                 im += sr * ci + si * cr;
             }

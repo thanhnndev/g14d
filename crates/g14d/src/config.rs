@@ -245,7 +245,10 @@ mod tests {
     fn mic_defaults_and_overrides() {
         let d = MicSettings::from_map(&BTreeMap::new()).unwrap();
         assert!(d.run);
-        assert_eq!((d.node_name.as_str(), d.description.as_str()), ("g14d.mic", "G14 Mic"));
+        assert_eq!(
+            (d.node_name.as_str(), d.description.as_str()),
+            ("g14d.mic", "G14 Mic")
+        );
         assert!(d.plugin.ends_with(MIC_PLUGIN));
         let m = parse("mic.enabled = false\nmic.plugin = /x/p.so").unwrap();
         let s = MicSettings::from_map(&m).unwrap();

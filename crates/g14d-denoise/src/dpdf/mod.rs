@@ -6,10 +6,10 @@
 //! [`Dpdfnet`] is not real-time safe (it allocates, and an NPU hop waits for the device): run it on a worker thread,
 //! as [`crate::rt::Threaded`] does.
 pub mod model;
-pub mod simd;
-pub mod stft;
 #[cfg(feature = "npu")]
 pub mod npu;
+pub mod simd;
+pub mod stft;
 
 use crate::onnx::{Graph, Result};
 use model::{Model, State};
@@ -39,13 +39,18 @@ pub struct Builds<'a> {
 /// Cap each design at the columns it needs (default on; `G14D_NPU_NO_COLUMN_CAP` turns it off, for comparison).
 #[cfg(feature = "npu")]
 pub static COLUMN_CAP: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
-    std::sync::LazyLock::new(|| std::sync::atomic::AtomicBool::new(std::env::var_os("G14D_NPU_NO_COLUMN_CAP").is_none()));
+    std::sync::LazyLock::new(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var_os("G14D_NPU_NO_COLUMN_CAP").is_none())
+    });
 
 #[cfg(feature = "npu")]
 impl Builds<'_> {
     /// Build (or find) `d`, packed into the fewest columns that hold its cores ([`COLUMN_CAP`]), so the rest of the
     /// array stays free for face unlock.
-    pub fn get(&self, d: &g14d_npu::ops::worker::Design) -> std::result::Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    pub fn get(
+        &self,
+        d: &g14d_npu::ops::worker::Design,
+    ) -> std::result::Result<(std::path::PathBuf, std::path::PathBuf), String> {
         let mut d = d.clone();
         if COLUMN_CAP.load(std::sync::atomic::Ordering::Relaxed) {
             d.cap_columns(d.min_columns())?;
@@ -65,10 +70,18 @@ pub struct NpuParts {
 #[cfg(feature = "npu")]
 impl NpuParts {
     pub fn open(m: &Model, b: &Builds) -> Result<NpuParts> {
-        Ok(NpuParts { enc: npu::NpuEnc::open(m, b)?, rnns: npu::NpuRnns::open(m, b)?, mid_dec: npu::NpuMidDec::open(m, b)? })
+        Ok(NpuParts {
+            enc: npu::NpuEnc::open(m, b)?,
+            rnns: npu::NpuRnns::open(m, b)?,
+            mid_dec: npu::NpuMidDec::open(m, b)?,
+        })
     }
     fn fail(&self) -> Option<&str> {
-        self.enc.fail.as_deref().or(self.rnns.fail.as_deref()).or(self.mid_dec.fail.as_deref())
+        self.enc
+            .fail
+            .as_deref()
+            .or(self.rnns.fail.as_deref())
+            .or(self.mid_dec.fail.as_deref())
     }
     fn reset(&mut self) {
         self.rnns.reset();
@@ -79,7 +92,11 @@ impl NpuParts {
 /// The norm-state initialisation the released model carries in its metadata: (ERB [481], spectrum [96]).
 pub fn norm_init(g: &Graph) -> Result<(Vec<f32>, Vec<f32>)> {
     let floats = |k: &str| -> Result<Vec<f32>> {
-        g.metadata(k).ok_or_else(|| format!("DPDFNet: no metadata {k}"))?.split(',').map(|v| v.trim().parse::<f32>().map_err(|e| format!("{k}: {e}"))).collect()
+        g.metadata(k)
+            .ok_or_else(|| format!("DPDFNet: no metadata {k}"))?
+            .split(',')
+            .map(|v| v.trim().parse::<f32>().map_err(|e| format!("{k}: {e}")))
+            .collect()
     };
     let (e, s) = (floats("erb_norm_init")?, floats("spec_norm_init")?);
     if e.len() < NB || s.len() < model::NDF {
@@ -180,12 +197,18 @@ impl Dpdfnet {
         self.stft.rfft(&self.frame, &mut self.spec);
         #[cfg(feature = "npu")]
         let hooks = match self.npu.as_deref_mut() {
-            Some(p) => model::Hooks { enc: Some(&mut p.enc), rnns: Some(&mut p.rnns), mid_dec: Some(&mut p.mid_dec), ..Default::default() },
+            Some(p) => model::Hooks {
+                enc: Some(&mut p.enc),
+                rnns: Some(&mut p.rnns),
+                mid_dec: Some(&mut p.mid_dec),
+                ..Default::default()
+            },
             None => model::Hooks::default(),
         };
         #[cfg(not(feature = "npu"))]
         let hooks = model::Hooks::default();
-        self.model.hop_mid(&mut self.st, &self.spec, hooks, &mut self.enh);
+        self.model
+            .hop_mid(&mut self.st, &self.spec, hooks, &mut self.enh);
         #[cfg(feature = "npu")]
         if let Some(e) = self.npu.as_deref().and_then(|p| p.fail()) {
             return Err(e.to_string());

@@ -13,9 +13,18 @@
 /// Kernel sources of these ops, embedded: an installed binary writes them out to build, never reading the source
 /// tree. Kept apart from [`super::KERNEL_SOURCES`], so they do not change the bf16 designs' build keys.
 pub const KERNEL_SOURCES: &[(&str, &str)] = &[
-    ("pw_i8_prelu.cc", include_str!("../../kernels/pw_i8_prelu.cc")),
-    ("dw3x3_i8_prelu.cc", include_str!("../../kernels/dw3x3_i8_prelu.cc")),
-    ("maxpool2_i8.cc", include_str!("../../kernels/maxpool2_i8.cc")),
+    (
+        "pw_i8_prelu.cc",
+        include_str!("../../kernels/pw_i8_prelu.cc"),
+    ),
+    (
+        "dw3x3_i8_prelu.cc",
+        include_str!("../../kernels/dw3x3_i8_prelu.cc"),
+    ),
+    (
+        "maxpool2_i8.cc",
+        include_str!("../../kernels/maxpool2_i8.cc"),
+    ),
     ("upadd_i8.cc", include_str!("../../kernels/upadd_i8.cc")),
 ];
 
@@ -24,14 +33,25 @@ pub const KERNEL_SOURCES: &[(&str, &str)] = &[
 pub const RECONFIG_FLAGS: &[&str] = &["--expand-load-pdis", "--reconfig-teardown"];
 
 /// Compile `objects` (in parallel) and `mlir` into `dir/design.elf` (entry `main:run`).
-pub fn build(mlir: &str, objects: &[super::cache::Object], flags: &[&str], dir: &std::path::Path, tc: &crate::toolchain::Toolchain) -> Result<std::path::PathBuf, String> {
+pub fn build(
+    mlir: &str,
+    objects: &[super::cache::Object],
+    flags: &[&str],
+    dir: &std::path::Path,
+    tc: &crate::toolchain::Toolchain,
+) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("design.mlir"), mlir).map_err(|e| e.to_string())?;
     let src = dir.join("src");
     write_kernel_sources(&src).map_err(|e| format!("{}: {e}", src.display()))?;
     let src = &src;
     std::thread::scope(|s| {
-        let jobs: Vec<_> = objects.iter().map(|o| s.spawn(move || tc.compile_kernel(&src.join(&o.src), &dir.join(&o.obj), &o.defs))).collect();
+        let jobs: Vec<_> = objects
+            .iter()
+            .map(|o| {
+                s.spawn(move || tc.compile_kernel(&src.join(&o.src), &dir.join(&o.obj), &o.defs))
+            })
+            .collect();
         jobs.into_iter().try_for_each(|j| j.join().unwrap())
     })?;
     tc.build_full_elf_with(dir, "design.mlir", "design.elf", flags)
@@ -39,10 +59,22 @@ pub fn build(mlir: &str, objects: &[super::cache::Object], flags: &[&str], dir: 
 
 /// [`build`] through the shared cache ([`super::cache`]): `<root>/<key>/design.elf`, built only when missing (`tc`:
 /// `None` at run time, load only).
-pub fn cached_build(mlir: &str, objects: &[super::cache::Object], flags: &[&str], root: &std::path::Path, tc: Option<&crate::toolchain::Toolchain>) -> Result<std::path::PathBuf, String> {
+pub fn cached_build(
+    mlir: &str,
+    objects: &[super::cache::Object],
+    flags: &[&str],
+    root: &std::path::Path,
+    tc: Option<&crate::toolchain::Toolchain>,
+) -> Result<std::path::PathBuf, String> {
     let key = super::cache::key(mlir, objects, KERNEL_SOURCES, flags);
     let b = tc.map(|tc| move |d: &std::path::Path| build(mlir, objects, flags, d, tc).map(|_| ()));
-    let dir = super::cache::get(root, &key, &["design.elf", "design.mlir"], b.as_ref().map(|f| f as &dyn Fn(&std::path::Path) -> Result<(), String>))?;
+    let dir = super::cache::get(
+        root,
+        &key,
+        &["design.elf", "design.mlir"],
+        b.as_ref()
+            .map(|f| f as &dyn Fn(&std::path::Path) -> Result<(), String>),
+    )?;
     Ok(dir.join("design.elf"))
 }
 
@@ -57,7 +89,11 @@ pub fn write_kernel_sources(dir: &std::path::Path) -> std::io::Result<()> {
 
 /// Round-half-up arithmetic shift right by `sh` (a left shift when `sh` < 0).
 pub fn rshift_round(v: i64, sh: i32) -> i64 {
-    if sh > 0 { (v + (1i64 << (sh - 1))) >> sh } else { v << (-sh) }
+    if sh > 0 {
+        (v + (1i64 << (sh - 1))) >> sh
+    } else {
+        v << (-sh)
+    }
 }
 
 /// Requantise one accumulator with the PReLU multipliers.
@@ -99,7 +135,15 @@ pub fn pw(x: &[i8], cin: usize, n: usize, w: &[i8], r: &Requant) -> Vec<i8> {
 }
 
 /// Depthwise 3×3, pad 1 (`dw3x3_i8_prelu.cc`): x [c][h][w], w [c][9] → y [c][ho][wo], ho = (h−1)/stride + 1.
-pub fn dw3x3(x: &[i8], c: usize, h: usize, w: usize, stride: usize, wt: &[i8], r: &Requant) -> Vec<i8> {
+pub fn dw3x3(
+    x: &[i8],
+    c: usize,
+    h: usize,
+    w: usize,
+    stride: usize,
+    wt: &[i8],
+    r: &Requant,
+) -> Vec<i8> {
     let (ho, wo) = ((h - 1) / stride + 1, (w - 1) / stride + 1);
     let mut y = vec![0i8; c * ho * wo];
     for o in 0..c {
@@ -108,7 +152,10 @@ pub fn dw3x3(x: &[i8], c: usize, h: usize, w: usize, stride: usize, wt: &[i8], r
             for ox in 0..wo {
                 let mut acc = r.b[o];
                 for t in 0..9 {
-                    let (iy, ix) = ((oy * stride + t / 3) as isize - 1, (ox * stride + t % 3) as isize - 1);
+                    let (iy, ix) = (
+                        (oy * stride + t / 3) as isize - 1,
+                        (ox * stride + t % 3) as isize - 1,
+                    );
                     if iy >= 0 && ix >= 0 && iy < h as isize && ix < w as isize {
                         acc += wt[o * 9 + t] as i32 * xc[iy as usize * w + ix as usize] as i32;
                     }
@@ -138,7 +185,16 @@ pub fn maxpool2(x: &[i8], c: usize, h: usize, w: usize) -> Vec<i8> {
 /// Nearest upsample ×2 of `low` [c][h/2][w/2] plus `high` [c][h][w] (`upadd_i8.cc`):
 /// `y = sat8((up2(low)·ma + high·mb + 2^(S−1)) >> S)` per channel.
 #[allow(clippy::too_many_arguments)]
-pub fn upadd(low: &[i8], high: &[i8], c: usize, h: usize, w: usize, ma: &[i16], mb: &[i16], shift: i32) -> Vec<i8> {
+pub fn upadd(
+    low: &[i8],
+    high: &[i8],
+    c: usize,
+    h: usize,
+    w: usize,
+    ma: &[i16],
+    mb: &[i16],
+    shift: i32,
+) -> Vec<i8> {
     let (hl, wl) = (h / 2, w / 2);
     let mut y = vec![0i8; c * h * w];
     for ch in 0..c {
@@ -146,7 +202,9 @@ pub fn upadd(low: &[i8], high: &[i8], c: usize, h: usize, w: usize, ma: &[i16], 
             for x in 0..w {
                 let a = low[(ch * hl + yy / 2) * wl + x / 2] as i64;
                 let b = high[(ch * h + yy) * w + x] as i64;
-                y[(ch * h + yy) * w + x] = rshift_round(a * ma[ch] as i64 + b * mb[ch] as i64, shift).clamp(-128, 127) as i8;
+                y[(ch * h + yy) * w + x] =
+                    rshift_round(a * ma[ch] as i64 + b * mb[ch] as i64, shift).clamp(-128, 127)
+                        as i8;
             }
         }
     }
@@ -170,13 +228,24 @@ mod tests {
         let (c, h, w) = (2, 6, 5);
         let x: Vec<i8> = (0..c * h * w).map(|i| ((i * 37) % 23) as i8 - 11).collect();
         let wt: Vec<i8> = (0..c * 9).map(|i| ((i * 5) % 7) as i8 - 3).collect();
-        let r = Requant { b: vec![3, -2], mp: vec![1, 1], mn: vec![1, 1], shift: 0 };
-        let (s1, s2) = (dw3x3(&x, c, h, w, 1, &wt, &r), dw3x3(&x, c, h, w, 2, &wt, &r));
+        let r = Requant {
+            b: vec![3, -2],
+            mp: vec![1, 1],
+            mn: vec![1, 1],
+            shift: 0,
+        };
+        let (s1, s2) = (
+            dw3x3(&x, c, h, w, 1, &wt, &r),
+            dw3x3(&x, c, h, w, 2, &wt, &r),
+        );
         let (ho, wo) = (3, 3);
         for ch in 0..c {
             for oy in 0..ho {
                 for ox in 0..wo {
-                    assert_eq!(s2[(ch * ho + oy) * wo + ox], s1[(ch * h + 2 * oy) * w + 2 * ox]);
+                    assert_eq!(
+                        s2[(ch * ho + oy) * wo + ox],
+                        s1[(ch * h + 2 * oy) * w + 2 * ox]
+                    );
                 }
             }
         }

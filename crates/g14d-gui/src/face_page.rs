@@ -11,7 +11,9 @@ use iced::widget::{
     Canvas, Column, Row, button, column, container, image, progress_bar, row, slider, space, stack,
     text, text_input, toggler,
 };
-use iced::{Border, Element, Fill, FillPortion, Font, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::{
+    Border, Element, Fill, FillPortion, Font, Length, Point, Rectangle, Renderer, Size, Theme,
+};
 
 use super::{App, Message, Page};
 use crate::ui;
@@ -205,7 +207,10 @@ impl App {
                 _ => None,
             },
         };
-        let mut side = Column::new().spacing(10).width(Fill).push(ui::label("Similarity"));
+        let mut side = Column::new()
+            .spacing(10)
+            .width(Fill)
+            .push(ui::label("Similarity"));
         match &reading {
             Some((score, matched, name, _)) => {
                 side = side.push(
@@ -219,7 +224,12 @@ impl App {
                 side = side.push(if *matched {
                     row![
                         text("Match").size(16).font(ui::BOLD).color(ui::OK),
-                        text(if name.is_empty() { String::new() } else { format!("· {name}") }).size(16),
+                        text(if name.is_empty() {
+                            String::new()
+                        } else {
+                            format!("· {name}")
+                        })
+                        .size(16),
                     ]
                     .spacing(6)
                 } else {
@@ -227,18 +237,23 @@ impl App {
                 });
             }
             None => {
-                side = side
-                    .push(ui::big("—", 56).color(ui::FAINT))
-                    .push(ui::note("Test once, or check the camera, to see how well your face matches."));
+                side = side.push(ui::big("—", 56).color(ui::FAINT)).push(ui::note(
+                    "Test once, or check the camera, to see how well your face matches.",
+                ));
             }
         }
-        side = side.push(ui::stripes(reading.as_ref().map_or(0.0, |r| r.0) as f32, Some(needs as f32))).push(row![
-            ui::note("0"),
-            space::horizontal(),
-            text(format!("needs {needs:.2}")).size(12),
-            space::horizontal(),
-            ui::note("1"),
-        ]);
+        side = side
+            .push(ui::stripes(
+                reading.as_ref().map_or(0.0, |r| r.0) as f32,
+                Some(needs as f32),
+            ))
+            .push(row![
+                ui::note("0"),
+                space::horizontal(),
+                text(format!("needs {needs:.2}")).size(12),
+                space::horizontal(),
+                ui::note("1"),
+            ]);
         if let Some(e) = live
             && !e.hint.is_empty()
             && !e.hint.starts_with("Matches ")
@@ -246,7 +261,9 @@ impl App {
             side = side.push(text(e.hint.as_str()).size(13).color(ui::WARN));
         }
         match &self.face_test {
-            Some(Err(e)) if live.is_none() => side = side.push(text(e.as_str()).size(13).color(ui::BAD)),
+            Some(Err(e)) if live.is_none() => {
+                side = side.push(text(e.as_str()).size(13).color(ui::BAD))
+            }
             _ => {}
         }
         let fact = |k: &'a str, v: String| column![ui::label(k), ui::big(v, 20)].spacing(6);
@@ -273,7 +290,9 @@ impl App {
         } else {
             ui::secondary(
                 "Test once",
-                Message::FaceCall(FaceCall::Test(s.settings.as_ref().map_or(2500, |x| x.timeout_ms))),
+                Message::FaceCall(FaceCall::Test(
+                    s.settings.as_ref().map_or(2500, |x| x.timeout_ms),
+                )),
             )
         };
         side = side.push(row![check, test].spacing(10).align_y(iced::Center));
@@ -282,7 +301,9 @@ impl App {
 
     /// Where face unlock is used: one tile each; a tile opens how to turn it on or off.
     fn targets<'a>(&'a self, s: &'a FaceState) -> Element<'a, Message> {
-        let mut body = Column::new().spacing(8).push(ui::label("Use face unlock for"));
+        let mut body = Column::new()
+            .spacing(8)
+            .push(ui::label("Use face unlock for"));
         for t in Target::ALL {
             let on = self.pam.get(&t).copied().unwrap_or(false);
             let lock_off = t == Target::LockScreen
@@ -292,7 +313,11 @@ impl App {
                 Target::Polkit => ("Admin prompts", "Password windows (polkit)", Icon::Shield),
                 Target::LockScreen => (
                     "Lock screen",
-                    if lock_off { "Only after typing (unlock on sight is off)" } else { "Unlocks when you touch a key" },
+                    if lock_off {
+                        "Only after typing (unlock on sight is off)"
+                    } else {
+                        "Unlocks when you touch a key"
+                    },
                     Icon::Lock,
                 ),
                 Target::Greeter => ("Login after boot", "Also opens the keyring", Icon::Power),
@@ -302,7 +327,13 @@ impl App {
                 column![text(title).size(15).font(ui::BOLD), ui::note(what)].spacing(2),
                 space::horizontal(),
                 ui::badge(on, if on { "ON" } else { "OFF" }),
-                text(if self.pam_open == Some(t) { "⌄" } else { "›" }).size(16).color(ui::FAINT),
+                text(if self.pam_open == Some(t) {
+                    "⌄"
+                } else {
+                    "›"
+                })
+                .size(16)
+                .color(ui::FAINT),
             ]
             .spacing(12)
             .align_y(iced::Center);
@@ -318,7 +349,9 @@ impl App {
                 false,
             ));
         }
-        body = body.push(ui::note("Open a row to see how to turn it on or off. g14d never edits /etc/pam.d itself."));
+        body = body.push(ui::note(
+            "Open a row to see how to turn it on or off. g14d never edits /etc/pam.d itself.",
+        ));
         ui::card(body)
     }
 
@@ -364,7 +397,9 @@ impl App {
                 "Login also needs a one-time keyring setup, so a face login can open your saved passwords.",
             ));
         }
-        block = block.push(ui::note("Run these as root. The page reads the files back to show what is on."));
+        block = block.push(ui::note(
+            "Run these as root. The page reads the files back to show what is on.",
+        ));
         ui::card(block)
     }
 
@@ -387,17 +422,28 @@ impl App {
                 .spacing(8)
                 .into(),
                 _ => {
-                    let remove: Element<'_, Message> = if self.face_remove.as_deref() == Some(m.id.as_str()) {
-                        ui::link("Remove for good", Message::FaceCall(FaceCall::Remove(m.id.clone())))
-                    } else {
-                        ui::link("Remove", Message::RemoveAsk(m.id.clone()))
-                    };
+                    let remove: Element<'_, Message> =
+                        if self.face_remove.as_deref() == Some(m.id.as_str()) {
+                            ui::link(
+                                "Remove for good",
+                                Message::FaceCall(FaceCall::Remove(m.id.clone())),
+                            )
+                        } else {
+                            ui::link("Remove", Message::RemoveAsk(m.id.clone()))
+                        };
                     column![
                         icon_box(Icon::Person, false),
                         text(m.name.as_str()).size(15).font(ui::BOLD),
                         ui::note(format!("Added {}", short_date(m.created))),
-                        ui::note(last.map_or("No match yet".into(), |a| format!("Last match {:.2}", a.score))),
-                        row![ui::link("Rename", Message::RenameStart(m.id.clone(), m.name.clone())), remove].spacing(14),
+                        ui::note(last.map_or("No match yet".into(), |a| format!(
+                            "Last match {:.2}",
+                            a.score
+                        ))),
+                        row![
+                            ui::link("Rename", Message::RenameStart(m.id.clone(), m.name.clone())),
+                            remove
+                        ]
+                        .spacing(14),
                     ]
                     .spacing(5)
                     .into()
@@ -421,16 +467,25 @@ impl App {
                 .padding(10)
                 .on_press(Message::EnrollOpen)
                 .style(|_, status| button::Style {
-                    background: matches!(status, button::Status::Hovered).then_some(ui::RAISED.into()),
+                    background: matches!(status, button::Status::Hovered)
+                        .then_some(ui::RAISED.into()),
                     text_color: ui::TEXT,
-                    border: Border { color: ui::LINE, width: 1.5, radius: 0.0.into() },
+                    border: Border {
+                        color: ui::LINE,
+                        width: 1.5,
+                        radius: 0.0.into(),
+                    },
                     ..button::Style::default()
                 }),
             );
         }
         ui::card(
             column![
-                row![ui::label("Faces"), space::horizontal(), ui::label(format!("{} of {MAX_FACES}", s.models.len()))],
+                row![
+                    ui::label("Faces"),
+                    space::horizontal(),
+                    ui::label(format!("{} of {MAX_FACES}", s.models.len()))
+                ],
                 cards.align_y(iced::Top),
             ]
             .spacing(14),
@@ -443,10 +498,15 @@ impl App {
             return ui::card(ui::note("The service did not report its settings."));
         };
         let set = |k: &'a str, d: String, ctl: Element<'a, Message>| -> Element<'a, Message> {
-            row![column![text(k).size(14), ui::note(d)].spacing(2).width(Fill), ctl]
-                .spacing(10)
-                .align_y(iced::Center)
-                .into()
+            row![
+                column![text(k).size(14), ui::note(d)]
+                    .spacing(2)
+                    .width(Fill),
+                ctl
+            ]
+            .spacing(10)
+            .align_y(iced::Center)
+            .into()
         };
         let strict = {
             let v = v.clone();
@@ -454,23 +514,45 @@ impl App {
                 .into_iter()
                 .min_by(|a, b| (a - v.threshold).abs().total_cmp(&(b - v.threshold).abs()));
             container(ui::segmented(
-                [(0.40, "Relaxed".to_string()), (0.50, "Balanced".into()), (0.60, "Strict".into())],
+                [
+                    (0.40, "Relaxed".to_string()),
+                    (0.50, "Balanced".into()),
+                    (0.60, "Strict".into()),
+                ],
                 near.filter(|n| (n - v.threshold).abs() < 0.005),
-                move |t| Message::FaceSettings(Settings { threshold: t, ..v.clone() }),
+                move |t| {
+                    Message::FaceSettings(Settings {
+                        threshold: t,
+                        ..v.clone()
+                    })
+                },
             ))
             .width(220)
         };
         let look = {
             let v = v.clone();
             container(ui::segmented(
-                [(1500u32, "1.5 s".to_string()), (2500, "2.5 s".into()), (4000, "4 s".into())],
+                [
+                    (1500u32, "1.5 s".to_string()),
+                    (2500, "2.5 s".into()),
+                    (4000, "4 s".into()),
+                ],
                 Some(v.timeout_ms),
-                move |ms| Message::FaceSettings(Settings { timeout_ms: ms, ..v.clone() }),
+                move |ms| {
+                    Message::FaceSettings(Settings {
+                        timeout_ms: ms,
+                        ..v.clone()
+                    })
+                },
             ))
             .width(170)
         };
         let mut body = column![
-            set("Strictness", format!("Needs {:.2}", v.threshold), strict.into()),
+            set(
+                "Strictness",
+                format!("Needs {:.2}", v.threshold),
+                strict.into()
+            ),
             set("Look for", "Then ask for the password".into(), look.into()),
         ]
         .spacing(14);
@@ -480,14 +562,22 @@ impl App {
                 "Unlock on sight",
                 "Locked screen: a key press looks for you".into(),
                 toggler(on)
-                    .on_toggle(move |on| Message::FaceSettings(Settings { lock_screen: Some(on), ..v2.clone() }))
+                    .on_toggle(move |on| {
+                        Message::FaceSettings(Settings {
+                            lock_screen: Some(on),
+                            ..v2.clone()
+                        })
+                    })
                     .into(),
             ));
         }
         body = body.push(row![
             ui::note("Changes ask for an administrator password."),
             space::horizontal(),
-            ui::link(if self.face_advanced { "Less" } else { "More" }, Message::FaceAdvanced),
+            ui::link(
+                if self.face_advanced { "Less" } else { "More" },
+                Message::FaceAdvanced
+            ),
         ]);
         ui::card(body)
     }
@@ -516,14 +606,56 @@ fn status_chips(s: &FaceState) -> Element<'_, Message> {
     };
     let mut r = Row::new()
         .spacing(8)
-        .push(container(chip(s.npu, if s.npu { format!("NPU · {backend}") } else { "CPU (no NPU)".into() })).width(Length::Shrink))
-        .push(container(chip(s.camera, if s.camera { "IR camera".into() } else { "No IR camera".into() })).width(Length::Shrink))
-        .push(container(chip(s.models_ok, if s.models_ok { "Models".into() } else { "Models missing".into() })).width(Length::Shrink));
+        .push(
+            container(chip(
+                s.npu,
+                if s.npu {
+                    format!("NPU · {backend}")
+                } else {
+                    "CPU (no NPU)".into()
+                },
+            ))
+            .width(Length::Shrink),
+        )
+        .push(
+            container(chip(
+                s.camera,
+                if s.camera {
+                    "IR camera".into()
+                } else {
+                    "No IR camera".into()
+                },
+            ))
+            .width(Length::Shrink),
+        )
+        .push(
+            container(chip(
+                s.models_ok,
+                if s.models_ok {
+                    "Models".into()
+                } else {
+                    "Models missing".into()
+                },
+            ))
+            .width(Length::Shrink),
+        );
     if let Some(k) = s.keyring {
-        r = r.push(container(chip(k, if k { "Keyring on face".into() } else { "Keyring on password".into() })).width(Length::Shrink));
+        r = r.push(
+            container(chip(
+                k,
+                if k {
+                    "Keyring on face".into()
+                } else {
+                    "Keyring on password".into()
+                },
+            ))
+            .width(Length::Shrink),
+        );
     }
     if !s.version.is_empty() {
-        r = r.push(space::horizontal()).push(ui::note(format!("g14d-faced {}", s.version)));
+        r = r
+            .push(space::horizontal())
+            .push(ui::note(format!("g14d-faced {}", s.version)));
     }
     r.align_y(iced::Center).into()
 }
@@ -535,24 +667,38 @@ fn recent(s: &FaceState) -> Element<'_, Message> {
         .map_or(0, |d| d.as_secs());
     let mut body = Column::new().spacing(0).push(ui::label("Recent"));
     if s.recent.is_empty() {
-        body = body.push(container(ui::note("No attempts since the service started.")).padding([12, 0]));
+        body = body
+            .push(container(ui::note("No attempts since the service started.")).padding([12, 0]));
     }
     for a in s.recent.iter().take(5) {
         let result: Element<'_, Message> = if a.matched {
-            text(format!("{:.2} s", f64::from(a.elapsed_ms) / 1000.0)).size(13).font(ui::BOLD).color(ui::OK).into()
+            text(format!("{:.2} s", f64::from(a.elapsed_ms) / 1000.0))
+                .size(13)
+                .font(ui::BOLD)
+                .color(ui::OK)
+                .into()
         } else if a.score > 0.0 {
             ui::note("password").into()
         } else {
-            ui::note(if a.detail.is_empty() { "no face" } else { a.detail.as_str() }).into()
+            ui::note(if a.detail.is_empty() {
+                "no face"
+            } else {
+                a.detail.as_str()
+            })
+            .into()
         };
         body = body.push(ui::rule()).push(
             row![
                 text(a.what()).size(13).width(Fill),
                 ui::note(ago(now, a.at)).width(64),
-                text(if a.score > 0.0 { format!("{:.2}", a.score) } else { "—".into() })
-                    .size(13)
-                    .color(if a.matched { ui::TEXT } else { ui::WARN })
-                    .width(40),
+                text(if a.score > 0.0 {
+                    format!("{:.2}", a.score)
+                } else {
+                    "—".into()
+                })
+                .size(13)
+                .color(if a.matched { ui::TEXT } else { ui::WARN })
+                .width(40),
                 container(result).width(76).align_x(iced::Right),
             ]
             .spacing(8)
@@ -578,8 +724,9 @@ fn ago(now: u64, at: u64) -> String {
 fn short_date(unix: u64) -> String {
     let d = date(unix);
     let (m, day) = (&d[5..7], d[8..10].trim_start_matches('0'));
-    let name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-        [m.parse::<usize>().unwrap_or(1).clamp(1, 12) - 1];
+    let name = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][m.parse::<usize>().unwrap_or(1).clamp(1, 12) - 1];
     format!("{day} {name}")
 }
 
@@ -607,7 +754,14 @@ struct IconArt(Icon);
 
 impl<M> canvas::Program<M> for IconArt {
     type State = ();
-    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: Cursor,
+    ) -> Vec<Geometry> {
         let mut pen = Pen::new(renderer, bounds.size());
         let k = bounds.width / 24.0;
         let p = |x: f32, y: f32| Point::new(x * k, y * k);
@@ -778,15 +932,12 @@ impl App {
     }
 }
 
-
 fn model_name<'a>(s: &'a FaceState, id: &'a str) -> &'a str {
     s.models
         .iter()
         .find(|m| m.id == id)
         .map_or(id, |m| m.name.as_str())
 }
-
-
 
 /// A 0–1 bar of `score` with a tick where `threshold` is.
 fn meter<'a>(score: f64, threshold: f64) -> Element<'a, Message> {
@@ -860,7 +1011,12 @@ impl<M> canvas::Program<M> for FaceBox {
             let (x1, y1) = (x0 + w as f32 * sx, y0 + h as f32 * sy);
             let c = ((x1 - x0).min(y1 - y0) * 0.22).max(8.0);
             let br = Path::new(|b| {
-                for (px, py, dx, dy) in [(x0, y0, 1.0, 1.0), (x1, y0, -1.0, 1.0), (x0, y1, 1.0, -1.0), (x1, y1, -1.0, -1.0)] {
+                for (px, py, dx, dy) in [
+                    (x0, y0, 1.0, 1.0),
+                    (x1, y0, -1.0, 1.0),
+                    (x0, y1, 1.0, -1.0),
+                    (x1, y1, -1.0, -1.0),
+                ] {
                     b.move_to(Point::new(px + dx * c, py));
                     b.line_to(Point::new(px, py));
                     b.line_to(Point::new(px, py + dy * c));

@@ -153,14 +153,16 @@ pub async fn load(conn: Connection) -> Result<FaceState, Unavailable> {
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|(service, at, matched, score, detail, elapsed_ms)| Attempt {
-            service,
-            at,
-            matched,
-            score,
-            detail,
-            elapsed_ms,
-        })
+        .map(
+            |(service, at, matched, score, detail, elapsed_ms)| Attempt {
+                service,
+                at,
+                matched,
+                score,
+                detail,
+                elapsed_ms,
+            },
+        )
         .collect();
     Ok(FaceState {
         version: get(&status, "version").unwrap_or_default(),

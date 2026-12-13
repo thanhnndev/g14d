@@ -73,7 +73,10 @@ impl<M> canvas::Program<M> for Chamfer {
         });
         pen.fill(&shape, self.fill);
         if self.line.a > 0.0 {
-            pen.stroke(&shape, Stroke::default().with_color(self.line).with_width(1.0));
+            pen.stroke(
+                &shape,
+                Stroke::default().with_color(self.line).with_width(1.0),
+            );
         }
         vec![pen.into_geometry()]
     }
@@ -126,7 +129,10 @@ pub fn section<'a, M: 'a>(
 
 /// Small bold caps label ("CPU FAN").
 pub fn label<'a>(s: impl AsRef<str>) -> iced::widget::Text<'a> {
-    text(s.as_ref().to_uppercase()).size(11).font(BOLD).color(MUTED)
+    text(s.as_ref().to_uppercase())
+        .size(11)
+        .font(BOLD)
+        .color(MUTED)
 }
 
 /// Page title: bold caps.
@@ -197,25 +203,29 @@ pub fn nav_item<'a, M: Clone + 'a>(name: &'a str, on: bool, msg: M) -> Element<'
             background: on.then_some(ACCENT.into()),
             ..container::Style::default()
         });
-    button(row![bar, text(name).size(14)].spacing(12).align_y(iced::Center))
-        .width(Fill)
-        .padding([9, 0])
-        .on_press(msg)
-        .style(move |_, status| {
-            let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: if on {
-                    Some(Background::Color(ACCENT_DEEP))
-                } else if hover {
-                    Some(Background::Color(RAISED))
-                } else {
-                    None
-                },
-                text_color: if on { TEXT } else { MUTED },
-                ..button::Style::default()
-            }
-        })
-        .into()
+    button(
+        row![bar, text(name).size(14)]
+            .spacing(12)
+            .align_y(iced::Center),
+    )
+    .width(Fill)
+    .padding([9, 0])
+    .on_press(msg)
+    .style(move |_, status| {
+        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: if on {
+                Some(Background::Color(ACCENT_DEEP))
+            } else if hover {
+                Some(Background::Color(RAISED))
+            } else {
+                None
+            },
+            text_color: if on { TEXT } else { MUTED },
+            ..button::Style::default()
+        }
+    })
+    .into()
 }
 
 /// Quiet text button ("Reset to default", "Details").
@@ -258,7 +268,10 @@ pub fn primary<'a, M: Clone + 'a>(name: &'a str, msg: M) -> Element<'a, M> {
 
 /// A striped meter: 22 slanted segments, the first `value` (0–1) of them red, and a white tick at `mark` (0–1).
 pub fn stripes<'a, M: 'a>(value: f32, mark: Option<f32>) -> Element<'a, M> {
-    Canvas::new(Stripes { value, mark }).width(Fill).height(22).into()
+    Canvas::new(Stripes { value, mark })
+        .width(Fill)
+        .height(22)
+        .into()
 }
 
 struct Stripes {
@@ -316,18 +329,27 @@ pub fn rule<'a, M: 'a>() -> Element<'a, M> {
 
 /// Status text in green or red.
 pub fn status<'a, M: 'a>(ok: bool, s: impl text::IntoFragment<'a>) -> Element<'a, M> {
-    text(s).size(12).font(BOLD).color(if ok { OK } else { BAD }).into()
+    text(s)
+        .size(12)
+        .font(BOLD)
+        .color(if ok { OK } else { BAD })
+        .into()
 }
 
 /// A small caps state badge: red "ON" / grey "OFF".
 pub fn badge<'a, M: 'a>(on: bool, s: &'a str) -> Element<'a, M> {
-    container(text(s).size(11).font(BOLD).color(if on { ACCENT_TEXT } else { MUTED }))
-        .padding([4, 8])
-        .style(move |_| container::Style {
-            background: Some(if on { ACCENT_DEEP } else { RAISED }.into()),
-            ..container::Style::default()
-        })
-        .into()
+    container(
+        text(s)
+            .size(11)
+            .font(BOLD)
+            .color(if on { ACCENT_TEXT } else { MUTED }),
+    )
+    .padding([4, 8])
+    .style(move |_| container::Style {
+        background: Some(if on { ACCENT_DEEP } else { RAISED }.into()),
+        ..container::Style::default()
+    })
+    .into()
 }
 
 /// Selectable row (radio-like): a dot, a title and a muted detail line. Without a message it is shown disabled.

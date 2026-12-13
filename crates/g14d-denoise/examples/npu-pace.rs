@@ -5,10 +5,17 @@
 use std::time::{Duration, Instant};
 
 fn main() {
-    let secs: f64 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(10.0);
+    let secs: f64 = std::env::args()
+        .nth(1)
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(10.0);
     let (model, cache) = g14d_denoise::rt::Config::default_paths();
     let mut m = g14d_denoise::dpdf::Dpdfnet::load(&model).expect("model");
-    m.open_npu(&g14d_denoise::dpdf::Builds { cache: &cache, tc: None }).expect("NPU");
+    m.open_npu(&g14d_denoise::dpdf::Builds {
+        cache: &cache,
+        tc: None,
+    })
+    .expect("NPU");
     let (x, mut y) = ([0.01f32; 480], [0f32; 480]);
     let block = 1024usize;
     let mut times = Vec::new();
@@ -31,7 +38,14 @@ fn main() {
     let mut d: Vec<Duration> = times.iter().map(|t| t.1).collect();
     d.sort();
     let q = |p: f64| d[((d.len() - 1) as f64 * p) as usize].as_secs_f64() * 1e3;
-    println!("{} hops: p50 {:.2} p99 {:.2} p99.9 {:.2} max {:.2} ms", d.len(), q(0.5), q(0.99), q(0.999), q(1.0));
+    println!(
+        "{} hops: p50 {:.2} p99 {:.2} p99.9 {:.2} max {:.2} ms",
+        d.len(),
+        q(0.5),
+        q(0.99),
+        q(0.999),
+        q(1.0)
+    );
     for (at, t) in &times {
         if t.as_secs_f64() > 0.012 {
             println!("slow hop at {at:.3} s: {:.2} ms", t.as_secs_f64() * 1e3);

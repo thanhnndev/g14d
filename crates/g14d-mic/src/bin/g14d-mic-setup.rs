@@ -22,8 +22,15 @@ fn run(model: &std::path::Path, cache: &std::path::Path) -> Result<(), String> {
     let tc = g14d_npu_toolchain()?;
     std::fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
     let t = std::time::Instant::now();
-    m.open_npu(&g14d_denoise::dpdf::Builds { cache, tc: Some(&tc) })?;
-    println!("NPU designs ready in {} ({:.0} s)", cache.display(), t.elapsed().as_secs_f64());
+    m.open_npu(&g14d_denoise::dpdf::Builds {
+        cache,
+        tc: Some(&tc),
+    })?;
+    println!(
+        "NPU designs ready in {} ({:.0} s)",
+        cache.display(),
+        t.elapsed().as_secs_f64()
+    );
     let (x, mut y) = ([0f32; 480], [0f32; 480]);
     m.hop(&x, &mut y)?;
     println!("one hop on the NPU: ok");

@@ -280,7 +280,9 @@ impl Monitor {
             cmd.args(["-P", target]);
         }
         die_with_parent(&mut cmd);
-        Ok(Monitor { child: cmd.spawn()? })
+        Ok(Monitor {
+            child: cmd.spawn()?,
+        })
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -324,7 +326,12 @@ pub struct Mic {
 }
 
 impl Mic {
-    pub fn new(settings: MicSettings, state: &BTreeMap<String, String>, runtime_dir: PathBuf, state_path: PathBuf) -> Self {
+    pub fn new(
+        settings: MicSettings,
+        state: &BTreeMap<String, String>,
+        runtime_dir: PathBuf,
+        state_path: PathBuf,
+    ) -> Self {
         Self {
             settings,
             choice: Choice::from_state(state),
@@ -375,7 +382,10 @@ impl Mic {
         }
         match MicChain::start(&self.settings, &self.choice, &self.runtime_dir) {
             Ok(c) => {
-                eprintln!("g14d: mic filter-chain running ({})", self.settings.node_name);
+                eprintln!(
+                    "g14d: mic filter-chain running ({})",
+                    self.settings.node_name
+                );
                 self.chain = Some(c);
                 self.last_error.clear();
                 // a monitor of the old chain lost its source
@@ -398,13 +408,18 @@ impl Mic {
 
     fn apply(&mut self) -> Result<(), String> {
         match &self.chain {
-            Some(c) => c.apply(&self.choice).map_err(|e| format!("setting the mic controls: {e}")),
+            Some(c) => c
+                .apply(&self.choice)
+                .map_err(|e| format!("setting the mic controls: {e}")),
             None => Ok(()),
         }
     }
 
     fn status(&self) -> BTreeMap<String, String> {
-        self.chain.as_ref().map(MicChain::status).unwrap_or_default()
+        self.chain
+            .as_ref()
+            .map(MicChain::status)
+            .unwrap_or_default()
     }
 }
 
@@ -434,14 +449,32 @@ impl MicIface {
         let npu = if !model_ok {
             (false, no_model.clone())
         } else if !npu_built {
-            (false, format!("NPU designs not built ({}): run g14d-mic-setup", designs.display()))
+            (
+                false,
+                format!(
+                    "NPU designs not built ({}): run g14d-mic-setup",
+                    designs.display()
+                ),
+            )
         } else {
             (true, String::new())
         };
         vec![
-            ("auto".into(), model_ok, if model_ok { String::new() } else { no_model.clone() }),
+            (
+                "auto".into(),
+                model_ok,
+                if model_ok {
+                    String::new()
+                } else {
+                    no_model.clone()
+                },
+            ),
             (ENGINES[1].into(), npu.0, npu.1),
-            (ENGINES[2].into(), model_ok, if model_ok { String::new() } else { no_model }),
+            (
+                ENGINES[2].into(),
+                model_ok,
+                if model_ok { String::new() } else { no_model },
+            ),
         ]
     }
 
@@ -459,7 +492,10 @@ impl MicIface {
     /// (before, after) suppression, dBFS, over the last 100 ms; -120 when silent or not recording.
     fn get_levels(&self) -> (f64, f64) {
         let st = self.lock().status();
-        (status_f64(&st, "level_in_db", -120.0), status_f64(&st, "level_out_db", -120.0))
+        (
+            status_f64(&st, "level_in_db", -120.0),
+            status_f64(&st, "level_out_db", -120.0),
+        )
     }
 
     #[zbus(property)]
@@ -472,7 +508,8 @@ impl MicIface {
         let mut m = self.lock();
         m.choice.enabled = v;
         m.apply().map_err(fdo::Error::Failed)?;
-        m.save("mic.enabled", if v { "true" } else { "false" }).map_err(fdo::Error::Failed)
+        m.save("mic.enabled", if v { "true" } else { "false" })
+            .map_err(fdo::Error::Failed)
     }
 
     #[zbus(property)]
@@ -544,7 +581,11 @@ impl MicIface {
         m.monitor_on = v;
         m.ensure_monitor();
         if v && m.monitor.is_none() {
-            let e = if m.chain.is_none() { "G14 Mic is not running".to_string() } else { m.last_error.clone() };
+            let e = if m.chain.is_none() {
+                "G14 Mic is not running".to_string()
+            } else {
+                m.last_error.clone()
+            };
             return Err(fdo::Error::Failed(e));
         }
         Ok(())
@@ -553,7 +594,10 @@ impl MicIface {
     /// `npu-dpdfnet2`, `cpu-dpdfnet2`, `off` (suppression disabled, or the chain not running), `failed`.
     #[zbus(property(emits_changed_signal = "false"))]
     fn active_engine(&self) -> String {
-        self.lock().status().remove("active").unwrap_or_else(|| "off".into())
+        self.lock()
+            .status()
+            .remove("active")
+            .unwrap_or_else(|| "off".into())
     }
 
     /// Latency the chain adds at the current quantum (0 until something records).
@@ -565,18 +609,28 @@ impl MicIface {
     /// CPU use of the mic filter-chain process (all its threads) since the last read, in % of one core.
     #[zbus(property(emits_changed_signal = "false"))]
     fn cpu_percent(&self) -> f64 {
-        self.lock().chain.as_ref().map_or(0.0, MicChain::cpu_percent)
+        self.lock()
+            .chain
+            .as_ref()
+            .map_or(0.0, MicChain::cpu_percent)
     }
 
     #[zbus(property(emits_changed_signal = "false"))]
     fn npu_available(&self) -> bool {
-        self.lock().status().get("npu_available").is_some_and(|v| v == "1")
+        self.lock()
+            .status()
+            .get("npu_available")
+            .is_some_and(|v| v == "1")
     }
 
     /// Hops the model did not finish in time, passed through unprocessed, since the chain started.
     #[zbus(property(emits_changed_signal = "false"))]
     fn fallback_count(&self) -> u64 {
-        self.lock().status().get("late_hops").and_then(|v| v.parse().ok()).unwrap_or(0)
+        self.lock()
+            .status()
+            .get("late_hops")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
     }
 
     /// Starting the chain, or the engine's (model load, NPU open or dispatch); empty when none.
@@ -588,7 +642,6 @@ impl MicIface {
         }
         m.status().remove("error").unwrap_or_default()
     }
-
 }
 
 #[cfg(test)]
@@ -602,10 +655,29 @@ mod tests {
     #[test]
     fn choice_defaults_and_bad_values() {
         let c = Choice::from_state(&BTreeMap::new());
-        assert_eq!(c, Choice { enabled: true, engine: "auto".into(), strength: 1.0, input_device: String::new() });
-        let m = config::parse("mic.enabled = false\nmic.engine = nope\nmic.strength = 7\nmic.input_device = a.b").unwrap();
+        assert_eq!(
+            c,
+            Choice {
+                enabled: true,
+                engine: "auto".into(),
+                strength: 1.0,
+                input_device: String::new()
+            }
+        );
+        let m = config::parse(
+            "mic.enabled = false\nmic.engine = nope\nmic.strength = 7\nmic.input_device = a.b",
+        )
+        .unwrap();
         let c = Choice::from_state(&m);
-        assert_eq!((c.enabled, c.engine.as_str(), c.strength, c.input_device.as_str()), (false, "auto", 1.0, "a.b"));
+        assert_eq!(
+            (
+                c.enabled,
+                c.engine.as_str(),
+                c.strength,
+                c.input_device.as_str()
+            ),
+            (false, "auto", 1.0, "a.b")
+        );
     }
 
     #[test]
@@ -614,7 +686,9 @@ mod tests {
         let r = render(&settings(), &c);
         assert!(r.contains("node.passive = true") && !r.contains("target.object"));
         assert!(r.contains(r#"plugin = "/p/libg14d_mic.so" label = g14d_denoise"#));
-        assert!(r.contains("media.class = Audio/Source") && r.contains(r#"node.name = "g14d.mic""#));
+        assert!(
+            r.contains("media.class = Audio/Source") && r.contains(r#"node.name = "g14d.mic""#)
+        );
         c.input_device = "alsa_input.x".into();
         c.engine = "cpu-dpdfnet2".into();
         c.strength = 0.5;
@@ -635,7 +709,10 @@ mod tests {
                    \tid 91, type PipeWire:Interface:Node/3\n \t\tnode.nick = \"Headset\"\n \t\tnode.name = \"bluez_input.z\"\n \t\tmedia.class = \"Audio/Source\"\n";
         assert_eq!(
             parse_sources(out, "g14d.mic"),
-            [("alsa_input.x".into(), "Internal mic".into()), ("bluez_input.z".into(), "Headset".into())]
+            [
+                ("alsa_input.x".into(), "Internal mic".into()),
+                ("bluez_input.z".into(), "Headset".into())
+            ]
         );
     }
 

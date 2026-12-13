@@ -56,7 +56,12 @@ pub fn key(mlir: &str, objects: &[Object], sources: &[(&str, &str)], flags: &[&s
 /// Builds a design into the directory it is given.
 pub type BuildFn<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
 
-pub fn get(root: &Path, key: &str, files: &[&str], build: Option<BuildFn>) -> Result<PathBuf, String> {
+pub fn get(
+    root: &Path,
+    key: &str,
+    files: &[&str],
+    build: Option<BuildFn>,
+) -> Result<PathBuf, String> {
     let dir = root.join(key);
     if files.iter().all(|f| dir.join(f).is_file()) {
         return Ok(dir);

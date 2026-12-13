@@ -29,14 +29,35 @@ fn sig(x: f32) -> f32 {
 impl GruStream {
     /// Arguments of `g14d_gru_begin` after the arena: ctx, x (bf16[in]), hs (f32[h] state), hb (bf16[h] copy of the
     /// new h, or -1), work (f32[12h]), z (bf16[in + h]), then the sizes and gate order.
-    pub fn begin_args(&self, ctx: usize, x: usize, hs: usize, hb: Option<usize>, work: usize, z: usize) -> Vec<i64> {
-        assert!(self.n_in.is_multiple_of(64) && self.h.is_multiple_of(64), "GRU sizes must be multiples of 64");
+    pub fn begin_args(
+        &self,
+        ctx: usize,
+        x: usize,
+        hs: usize,
+        hb: Option<usize>,
+        work: usize,
+        z: usize,
+    ) -> Vec<i64> {
+        assert!(
+            self.n_in.is_multiple_of(64) && self.h.is_multiple_of(64),
+            "GRU sizes must be multiples of 64"
+        );
         let o = match self.order {
             GateOrder::Torch => 0,
             GateOrder::Onnx => 1,
         };
         let hb = hb.map_or(-1, |v| v as i64);
-        vec![ctx as i64, x as i64, hs as i64, hb, work as i64, z as i64, self.n_in as i64, self.h as i64, o]
+        vec![
+            ctx as i64,
+            x as i64,
+            hs as i64,
+            hb,
+            work as i64,
+            z as i64,
+            self.n_in as i64,
+            self.h as i64,
+            o,
+        ]
     }
     pub const CTX: usize = 320;
     pub fn work_bytes(&self) -> usize {
@@ -57,7 +78,11 @@ impl GruStream {
     pub fn reference(&self, x: &[f32], h: &mut [f32]) {
         let (n, k) = (self.h, self.n_in);
         let dot = |w: &[f32], row: usize, v: &[f32], len: usize| -> f32 {
-            w[row * len..(row + 1) * len].iter().zip(v).map(|(a, b)| round_bf16(*a) * round_bf16(*b)).sum()
+            w[row * len..(row + 1) * len]
+                .iter()
+                .zip(v)
+                .map(|(a, b)| round_bf16(*a) * round_bf16(*b))
+                .sum()
         };
         let (ri, zi) = match self.order {
             GateOrder::Torch => (0, n),
@@ -65,7 +90,12 @@ impl GruStream {
         };
         let hn: Vec<f32> = (0..n)
             .map(|j| {
-                let g = |base: usize| (dot(&self.wi, base + j, x, k) + self.bi[base + j], dot(&self.wh, base + j, h, n) + self.bh[base + j]);
+                let g = |base: usize| {
+                    (
+                        dot(&self.wi, base + j, x, k) + self.bi[base + j],
+                        dot(&self.wh, base + j, h, n) + self.bh[base + j],
+                    )
+                };
                 let (ir, hr) = g(ri);
                 let (iz, hz) = g(zi);
                 let (inn, hnn) = g(2 * n);

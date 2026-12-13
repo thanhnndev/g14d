@@ -8,11 +8,12 @@ g14d làm những phần OEM mà Windows có **và asusctl không có**:
 
 | Mảng | g14d làm gì | Trạng thái |
 |---|---|---|
-| Loa | Dựng lại đáp ứng loa Dolby Atmos đã đo (EQ, virtualizer, dialog enhancer, leveler, limiter) bằng PipeWire filter-chain | Đang làm: kiểm tra offline đạt, chưa chạy ra loa |
-| Mic | Chống ồn thời gian thực; chọn engine bằng benchmark, **ưu tiên thử NPU (XDNA2) trước** | Benchmark |
+| Loa | Dựng lại đáp ứng loa Dolby Atmos đã đo (EQ, virtualizer, dialog enhancer, leveler, limiter) bằng PipeWire filter-chain, đủ 19 preset đã đo | Chạy được: kiểm tra offline đạt, đang chạy trên máy của tác giả, đang nghe thử |
+| Mic | Chống ồn thời gian thực trên NPU (DPDFNet2, chọn bằng benchmark), dự phòng CPU; nguồn "G14 Mic" | Chạy được trên máy của tác giả; chưa đánh giá bằng tai |
+| Mở khoá bằng khuôn mặt | Đăng nhập bằng camera IR cho greetd, màn hình khoá, sudo và polkit; nhận diện chạy trên NPU; mật khẩu vẫn là dự phòng | Chạy được cho tác giả; gói root riêng `g14d-face` |
 | Màn hình | Profile màu theo app: đổi ICC factory của GameVisual và chế độ HDR khi app tương ứng được focus | Nghiên cứu |
 
-Trạng thái: **pre-alpha, chưa dùng được.** Kế hoạch và thứ tự làm nằm trong [ROADMAP.md](ROADMAP.md).
+Trạng thái: **alpha, mới thử trên một máy.** Kế hoạch và thứ tự làm nằm trong [ROADMAP.md](ROADMAP.md).
 
 ## g14d không làm gì
 
@@ -24,7 +25,8 @@ g14d chỉ thêm phần ASUS khi đã kiểm tra là asusctl không làm đượ
 
 ## Nguyên tắc thiết kế
 
-- **Không có daemon root.** g14d chạy trong phiên người dùng; quyền phần cứng đi qua asusd.
+- **App chính không có daemon root.** g14d chạy trong phiên người dùng; quyền phần cứng đi qua asusd. Ngoại lệ duy nhất là
+  mở khoá bằng khuôn mặt (`g14d-faced`), phải chạy root để dùng ở màn hình đăng nhập; phần này là gói riêng.
 - **DSP âm thanh chạy trong PipeWire**, không chạy trong g14d. Đổi preset là đổi tham số của filter đang chạy, nên không mất tiếng.
   Phần PipeWire không có sẵn thì viết thành plugin LADSPA (`g14d-dsp`).
 - **Chọn bằng số đo.** Mọi lựa chọn engine đều được benchmark trên chính máy này trước khi làm mặc định; kết quả nằm trong `bench/`.
@@ -54,6 +56,10 @@ cd packaging/arch && makepkg -si
 ```bash
 ./install.sh --build
 ```
+
+G14 Mic chạy trên NPU khi đã cài AMD XRT (`xrt`, `xrt-plugin-amdxdna`): chạy `g14d-mic-setup` một lần (khoảng 3 phút)
+để build design NPU. Model DPDFNet2 không đi kèm; trình cài sẽ báo chỗ đặt file. Mở khoá bằng khuôn mặt là gói root
+riêng: xem [packaging/face](packaging/face/README.md).
 
 Gỡ: `~/.local/share/g14d/install.sh --uninstall` trả lại đầu ra mặc định và âm lượng cũ, tắt service và xoá các file
 đã cài (cài đặt trong `~/.config/g14d` được giữ). Với gói Arch: `g14 setup --undo` rồi `sudo pacman -R g14d-git`.

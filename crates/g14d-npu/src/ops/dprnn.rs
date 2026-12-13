@@ -27,13 +27,19 @@ impl PosLinear {
         ch / 64 / (self.go / 8)
     }
     pub fn stream(&self, ch: usize) -> Vec<u16> {
-        assert!(self.go.is_multiple_of(8) && self.k0.is_multiple_of(8) && self.k1.is_multiple_of(8));
+        assert!(
+            self.go.is_multiple_of(8) && self.k0.is_multiple_of(8) && self.k1.is_multiple_of(8)
+        );
         // no bias: accumulate into y
         let mut s: Vec<u16> = f32_slots(&self.b).collect();
         if !self.b.is_empty() {
             s.resize(ch, 0);
         }
-        let (k, nb, kbpc) = ((self.k0 + self.k1) / 8, self.go / 8, self.kblocks_per_chunk(ch));
+        let (k, nb, kbpc) = (
+            (self.k0 + self.k1) / 8,
+            self.go / 8,
+            self.kblocks_per_chunk(ch),
+        );
         for kb0 in (0..k).step_by(kbpc) {
             let at = s.len();
             for kb in kb0..(kb0 + kbpc).min(k) {
@@ -49,9 +55,26 @@ impl PosLinear {
         }
         s
     }
-    pub fn begin_args(&self, ctx: usize, x0: usize, x1: Option<usize>, y: usize, w: usize) -> Vec<i64> {
+    pub fn begin_args(
+        &self,
+        ctx: usize,
+        x0: usize,
+        x1: Option<usize>,
+        y: usize,
+        w: usize,
+    ) -> Vec<i64> {
         let flags = self.relu as i64 | (self.b.is_empty() as i64) << 1;
-        vec![ctx as i64, x0 as i64, self.k0 as i64, x1.map_or(-1, |v| v as i64), self.k1 as i64, y as i64, w as i64, self.go as i64, flags]
+        vec![
+            ctx as i64,
+            x0 as i64,
+            self.k0 as i64,
+            x1.map_or(-1, |v| v as i64),
+            self.k1 as i64,
+            y as i64,
+            w as i64,
+            self.go as i64,
+            flags,
+        ]
     }
     /// x0 [w][k0], x1 [w][k1] → y [w][go].
     pub fn reference(&self, x0: &[f32], x1: &[f32], w: usize, y: &mut [f32]) {
@@ -59,7 +82,11 @@ impl PosLinear {
             let yp = &mut y[p * self.go..(p + 1) * self.go];
             yp.copy_from_slice(&self.b);
             for k in 0..self.k0 + self.k1 {
-                let xv = round_bf16(if k < self.k0 { x0[p * self.k0 + k] } else { x1[p * self.k1 + k - self.k0] });
+                let xv = round_bf16(if k < self.k0 {
+                    x0[p * self.k0 + k]
+                } else {
+                    x1[p * self.k1 + k - self.k0]
+                });
                 for (o, v) in yp.iter_mut().enumerate() {
                     *v += xv * round_bf16(self.w[k * self.go + o]);
                 }
@@ -80,7 +107,9 @@ pub struct LnRes {
 impl LnRes {
     pub const CTX: usize = 64 + 512;
     pub fn stream(&self, ch: usize) -> Vec<u16> {
-        let mut s: Vec<u16> = f32_slots(&self.gamma).chain(f32_slots(&self.beta)).collect();
+        let mut s: Vec<u16> = f32_slots(&self.gamma)
+            .chain(f32_slots(&self.beta))
+            .collect();
         s.resize(s.len().div_ceil(ch) * ch, 0);
         s
     }
@@ -102,13 +131,17 @@ pub struct GruBatch {
 impl GruBatch {
     /// The two projections of group `g` (16 hidden units): rows r[16g..], z[16g..], n[16g..].
     pub fn group(&self, g: usize) -> (PosLinear, PosLinear) {
-        let rows: Vec<usize> = (0..3).flat_map(|gate| (0..16).map(move |u| gate * 64 + 16 * g + u)).collect();
+        let rows: Vec<usize> = (0..3)
+            .flat_map(|gate| (0..16).map(move |u| gate * 64 + 16 * g + u))
+            .collect();
         let mk = |m: &[f32], b: &[f32]| PosLinear {
             k0: 64,
             k1: 0,
             go: 48,
             relu: false,
-            w: (0..64).flat_map(|k| rows.iter().map(move |&r| m[r * 64 + k])).collect(),
+            w: (0..64)
+                .flat_map(|k| rows.iter().map(move |&r| m[r * 64 + k]))
+                .collect(),
             b: rows.iter().map(|&r| b[r]).collect(),
         };
         (mk(&self.wi, &self.bi), mk(&self.wh, &self.bh))

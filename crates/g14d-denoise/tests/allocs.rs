@@ -22,7 +22,10 @@ static A: Counting = Counting;
 fn cpu_hop_allocates_nothing() {
     let path = std::env::var_os("G14D_MIC_MODEL")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/mic/data/models/dpdfnet/dpdfnet2_48khz_hr.onnx"));
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../bench/mic/data/models/dpdfnet/dpdfnet2_48khz_hr.onnx")
+        });
     if !path.is_file() {
         eprintln!("skipped: no model at {}", path.display());
         return;
@@ -39,7 +42,13 @@ fn cpu_hop_allocates_nothing() {
         m.hop(&x, &mut y).unwrap();
     }
     let dt = t.elapsed();
-    let (n, b) = (N.load(Ordering::Relaxed) - n0, B.load(Ordering::Relaxed) - b0);
-    eprintln!("1000 hops: {n} allocations, {b} bytes, {:.3} ms per hop", dt.as_secs_f64());
+    let (n, b) = (
+        N.load(Ordering::Relaxed) - n0,
+        B.load(Ordering::Relaxed) - b0,
+    );
+    eprintln!(
+        "1000 hops: {n} allocations, {b} bytes, {:.3} ms per hop",
+        dt.as_secs_f64()
+    );
     assert_eq!(n, 0, "{b} bytes");
 }

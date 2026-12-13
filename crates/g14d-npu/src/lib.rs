@@ -9,7 +9,7 @@
 //! consumer crates (`g14d-face`, the mic engine); kernels used by more than one model live in `kernels/` here.
 
 pub mod mlir;
+pub mod ops;
 pub mod toolchain;
 #[cfg(feature = "xrt")]
 pub mod xrt;
-pub mod ops;

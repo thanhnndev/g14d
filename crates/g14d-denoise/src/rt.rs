@@ -7,9 +7,9 @@
 //! input, delayed to line up exactly (counted in [`Status::late_hops`]); the model keeps its state either way, so
 //! the next hops are processed again. While disabled, starting or after an error, the output is that same delayed
 //! input: the node keeps one fixed latency, so switching never jumps in time.
-use crate::dpdf::{Dpdfnet, FRAME as HOP, LATENCY};
 #[cfg(feature = "npu")]
 use crate::dpdf;
+use crate::dpdf::{Dpdfnet, FRAME as HOP, LATENCY};
 use std::cell::UnsafeCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -39,7 +39,9 @@ impl Engine {
         }
     }
     pub fn from_id(s: &str) -> Option<Engine> {
-        [Engine::Auto, Engine::Npu, Engine::Cpu].into_iter().find(|e| e.id() == s)
+        [Engine::Auto, Engine::Npu, Engine::Cpu]
+            .into_iter()
+            .find(|e| e.id() == s)
     }
     fn from_u8(v: u8) -> Engine {
         match v {
@@ -93,8 +95,12 @@ impl Config {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .unwrap_or_else(|| PathBuf::from("/nonexistent"))
             .join("g14d");
-        let model = std::env::var_os("G14D_MIC_MODEL").map(PathBuf::from).unwrap_or_else(|| data.join("models/dpdfnet2_48khz_hr.onnx"));
-        let cache = std::env::var_os("G14D_NPU_CACHE").map(PathBuf::from).unwrap_or_else(|| data.join("npu/designs"));
+        let model = std::env::var_os("G14D_MIC_MODEL")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data.join("models/dpdfnet2_48khz_hr.onnx"));
+        let cache = std::env::var_os("G14D_NPU_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data.join("npu/designs"));
         (model, cache)
     }
 }
@@ -128,7 +134,8 @@ impl Status {
         Engine::from_u8(self.engine.load(Ordering::Relaxed))
     }
     pub fn set_strength(&self, v: f32) {
-        self.strength.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.strength
+            .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
     pub fn strength(&self) -> f32 {
         f32::from_bits(self.strength.load(Ordering::Relaxed))
@@ -177,11 +184,20 @@ unsafe impl Sync for Ring {}
 
 impl Ring {
     fn new() -> Ring {
-        Ring { slots: (0..RING).map(|_| UnsafeCell::new((0, [0.0; HOP]))).collect(), head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
+        Ring {
+            slots: (0..RING)
+                .map(|_| UnsafeCell::new((0, [0.0; HOP])))
+                .collect(),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
     }
     /// Producer side. False when full.
     fn push(&self, seq: u64, v: &[f32]) -> bool {
-        let (h, t) = (self.head.load(Ordering::Relaxed), self.tail.load(Ordering::Acquire));
+        let (h, t) = (
+            self.head.load(Ordering::Relaxed),
+            self.tail.load(Ordering::Acquire),
+        );
         if h.wrapping_sub(t) >= RING {
             return false;
         }
@@ -194,7 +210,10 @@ impl Ring {
     }
     /// Consumer side: the oldest entry's sequence number, without taking it.
     fn peek(&self) -> Option<u64> {
-        let (t, h) = (self.tail.load(Ordering::Relaxed), self.head.load(Ordering::Acquire));
+        let (t, h) = (
+            self.tail.load(Ordering::Relaxed),
+            self.head.load(Ordering::Acquire),
+        );
         if t == h {
             return None;
         }
@@ -203,7 +222,10 @@ impl Ring {
     }
     /// Consumer side: take the oldest entry into `out`.
     fn pop(&self, out: &mut [f32]) -> Option<u64> {
-        let (t, h) = (self.tail.load(Ordering::Relaxed), self.head.load(Ordering::Acquire));
+        let (t, h) = (
+            self.tail.load(Ordering::Relaxed),
+            self.head.load(Ordering::Acquire),
+        );
         if t == h {
             return None;
         }
@@ -279,7 +301,10 @@ impl Threaded {
             stop: AtomicBool::new(false),
         });
         let s2 = sh.clone();
-        let worker = thread::Builder::new().name("g14d-denoise".into()).spawn(move || work(s2, cfg)).expect("spawn the denoise worker");
+        let worker = thread::Builder::new()
+            .name("g14d-denoise".into())
+            .spawn(move || work(s2, cfg))
+            .expect("spawn the denoise worker");
         let worker_thread = worker.thread().clone();
         Threaded {
             sh,
@@ -379,7 +404,10 @@ impl Threaded {
             self.out_pos += 1;
             let mut y = dry;
             if on && p >= 0 {
-                let (k, j) = ((self.epoch << 40) + (p as u64) / HOP as u64, (p as usize) % HOP);
+                let (k, j) = (
+                    (self.epoch << 40) + (p as u64) / HOP as u64,
+                    (p as usize) % HOP,
+                );
                 if j == 0 {
                     // a new hop starts: drop older ones, take hop k if it is back
                     self.wet_seq = None;
@@ -467,7 +495,10 @@ fn open(cfg: &Config, want: Engine, st: &Status, base: &mut Option<Dpdfnet>) -> 
 
 #[cfg(feature = "npu")]
 fn open_npu(m: &mut Dpdfnet, cfg: &Config) -> crate::onnx::Result<()> {
-    m.open_npu(&dpdf::Builds { cache: &cfg.npu_cache, tc: None })
+    m.open_npu(&dpdf::Builds {
+        cache: &cfg.npu_cache,
+        tc: None,
+    })
 }
 
 #[cfg(not(feature = "npu"))]
@@ -530,7 +561,10 @@ fn work(sh: Arc<Shared>, cfg: Config) {
             st.active.store(active as u8, Ordering::Relaxed);
             last_hop = std::time::Instant::now();
         }
-        let Some(m) = model.as_mut().filter(|_| matches!(active, Active::Npu | Active::Cpu)) else {
+        let Some(m) = model
+            .as_mut()
+            .filter(|_| matches!(active, Active::Npu | Active::Cpu))
+        else {
             // failed: wait for a new setting
             while sh.to_worker.pop(&mut x).is_some() {}
             thread::park_timeout(Duration::from_millis(200));

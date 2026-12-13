@@ -10,9 +10,9 @@
 //! The int8 scales come from calibration on IR frames of this camera, taken during setup and not stored.
 
 use crate::camera::{H, W};
-use crate::qyunet::{NGraph, QYuNet};
 #[cfg(feature = "xrt")]
 use crate::qyunet::im2col as y_im2col;
+use crate::qyunet::{NGraph, QYuNet};
 use crate::yunet::{self, Face, YuNet};
 use crate::{npu, npu_flow, onnx, quant, sface};
 use std::path::{Path, PathBuf};

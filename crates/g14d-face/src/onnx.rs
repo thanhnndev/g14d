@@ -151,9 +151,9 @@ fn tensor(b: &[u8]) -> Result<(String, Tensor), String> {
             (2, Val::Var(x)) => dt = x,
             (8, Val::Bytes(s)) => name = string(s),
             (9, Val::Bytes(s)) => raw = Some(s),
-            (4, Val::Bytes(s)) => fl.extend(
-                s.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)),
-            ),
+            (4, Val::Bytes(s)) => {
+                fl.extend(s.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)))
+            }
             (4, Val::Fixed32(x)) => fl.push(f32::from_le_bytes(x)),
             _ => {}
         }

@@ -122,9 +122,11 @@ impl App {
                 .on_toggle(|on| Message::MicWrite(MicWrite::Monitor(on))),
         );
         body = body.push(
-            text("Use headphones: through the laptop speakers the mic hears itself and it can howl.")
-                .size(12)
-                .color(ui::WARN),
+            text(
+                "Use headphones: through the laptop speakers the mic hears itself and it can howl.",
+            )
+            .size(12)
+            .color(ui::WARN),
         );
         if s.monitor {
             body = body
@@ -141,8 +143,12 @@ impl App {
                     "Noise suppression off (same delay, so the switch is fair)".into(),
                     Some(Message::MicWrite(MicWrite::Enabled(false))),
                 ));
-            let (before, after) = self.mic_levels.unwrap_or((FLOOR_DB as f64, FLOOR_DB as f64));
-            body = body.push(meter("Mic", before, true)).push(meter("You hear", after, false));
+            let (before, after) = self
+                .mic_levels
+                .unwrap_or((FLOOR_DB as f64, FLOOR_DB as f64));
+            body = body
+                .push(meter("Mic", before, true))
+                .push(meter("You hear", after, false));
             body = body.push(ui::note(format!(
                 "You hear yourself about {:.0} ms late (processing plus the monitor); apps get the same sound.",
                 s.latency_ms.max(80.0) + 20.0

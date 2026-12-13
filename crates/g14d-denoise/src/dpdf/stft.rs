@@ -18,8 +18,19 @@ struct Fft {
 impl Fft {
     fn new(m: usize) -> Fft {
         let bits = m.trailing_zeros();
-        let rev = (0..m).map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (usize::BITS - bits) }).collect();
-        let (cos, sin) = (0..m / 2).map(|k| (-2.0 * PI * k as f64 / m as f64).sin_cos()).map(|(s, c)| (c, s)).unzip();
+        let rev = (0..m)
+            .map(|i| {
+                if bits == 0 {
+                    0
+                } else {
+                    i.reverse_bits() >> (usize::BITS - bits)
+                }
+            })
+            .collect();
+        let (cos, sin) = (0..m / 2)
+            .map(|k| (-2.0 * PI * k as f64 / m as f64).sin_cos())
+            .map(|(s, c)| (c, s))
+            .unzip();
         Fft { m, cos, sin, rev }
     }
     fn run(&self, re: &mut [f64], im: &mut [f64]) {
@@ -83,7 +94,16 @@ impl Dft {
             }
         }
         fft.run(&mut br, &mut bi);
-        Dft { n, fft, wr, wi, br, bi, ar: vec![0.0; m], ai: vec![0.0; m] }
+        Dft {
+            n,
+            fft,
+            wr,
+            wi,
+            br,
+            bi,
+            ar: vec![0.0; m],
+            ai: vec![0.0; m],
+        }
     }
 
     /// In-place complex forward DFT of (re, im), each of length n.
@@ -126,7 +146,11 @@ impl Default for Stft {
 
 impl Stft {
     pub fn new() -> Stft {
-        Stft { dft: Dft::new(N), re: vec![0.0; N], im: vec![0.0; N] }
+        Stft {
+            dft: Dft::new(N),
+            re: vec![0.0; N],
+            im: vec![0.0; N],
+        }
     }
     /// x (len N) → bins 0..=N/2 interleaved (re, im) into `out` (len 2·NB), unscaled.
     pub fn rfft(&mut self, x: &[f32], out: &mut [f32]) {
@@ -174,7 +198,9 @@ mod tests {
     use super::*;
     #[test]
     fn rfft_matches_naive_and_inverts() {
-        let x: Vec<f32> = (0..N).map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0).collect();
+        let x: Vec<f32> = (0..N)
+            .map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0)
+            .collect();
         let mut st = Stft::new();
         let mut spec = vec![0.0; 2 * NB];
         st.rfft(&x, &mut spec);
@@ -185,7 +211,11 @@ mod tests {
                 re += *v as f64 * a.cos();
                 im += *v as f64 * a.sin();
             }
-            assert!((spec[2 * k] as f64 - re).abs() < 1e-3 && (spec[2 * k + 1] as f64 - im).abs() < 1e-3, "bin {k}");
+            assert!(
+                (spec[2 * k] as f64 - re).abs() < 1e-3
+                    && (spec[2 * k + 1] as f64 - im).abs() < 1e-3,
+                "bin {k}"
+            );
         }
         let mut y = vec![0.0; N];
         st.irfft(&spec, &mut y);

@@ -23,18 +23,49 @@ impl Dw3 {
     pub const CTX: usize = 64;
     pub fn stream(&self, ch: usize) -> Vec<u16> {
         assert!(self.k * 192 <= ch && (self.k == 1 || self.s == 1));
-        let mut s: Vec<u16> = (0..self.k).flat_map(|j| (0..3).flat_map(move |t| (0..64).map(move |c| (j, t, c)))).map(|(j, t, c)| bf16(self.w[(j * 64 + c) * 3 + t])).collect();
+        let mut s: Vec<u16> = (0..self.k)
+            .flat_map(|j| (0..3).flat_map(move |t| (0..64).map(move |c| (j, t, c))))
+            .map(|(j, t, c)| bf16(self.w[(j * 64 + c) * 3 + t]))
+            .collect();
         s.resize(ch, 0);
         s
     }
     /// Input rows x_p0.. (x_n of them) of a sequence of `w_in`; output rows y_p0.. (y_n).
     #[allow(clippy::too_many_arguments)]
-    pub fn begin_args(&self, ctx: usize, x: usize, x_p0: isize, x_n: usize, y: usize, y_p0: isize, y_n: usize, w_in: usize, f32_out: bool) -> Vec<i64> {
-        vec![ctx as i64, x as i64, x_p0 as i64, x_n as i64, y as i64, y_p0 as i64, y_n as i64, w_in as i64, self.s as i64, self.k as i64, f32_out as i64, 0]
+    pub fn begin_args(
+        &self,
+        ctx: usize,
+        x: usize,
+        x_p0: isize,
+        x_n: usize,
+        y: usize,
+        y_p0: isize,
+        y_n: usize,
+        w_in: usize,
+        f32_out: bool,
+    ) -> Vec<i64> {
+        vec![
+            ctx as i64,
+            x as i64,
+            x_p0 as i64,
+            x_n as i64,
+            y as i64,
+            y_p0 as i64,
+            y_n as i64,
+            w_in as i64,
+            self.s as i64,
+            self.k as i64,
+            f32_out as i64,
+            0,
+        ]
     }
     /// Output length for an input of `w_in` positions.
     pub fn out_len(&self, w_in: usize) -> usize {
-        if self.k > 1 { w_in * self.k } else { (w_in - 1) / self.s + 1 }
+        if self.k > 1 {
+            w_in * self.k
+        } else {
+            (w_in - 1) / self.s + 1
+        }
     }
     /// Whole sequence: x [w_in][64] → y [out_len][64] (f32, inputs rounded to bf16).
     pub fn reference(&self, x: &[f32], w_in: usize) -> Vec<f32> {
@@ -47,7 +78,8 @@ impl Dw3 {
                 for t in 0..3 {
                     let i = p as isize + t as isize - 1;
                     if i >= 0 && (i as usize) < w_in {
-                        a += round_bf16(self.w[(j * 64 + c) * 3 + t]) * round_bf16(x[i as usize * 64 + c]);
+                        a += round_bf16(self.w[(j * 64 + c) * 3 + t])
+                            * round_bf16(x[i as usize * 64 + c]);
                     }
                 }
                 y[o * 64 + c] = a;
@@ -85,13 +117,35 @@ pub struct Head3 {
 impl Head3 {
     pub const CTX: usize = 64;
     pub fn stream(&self, ch: usize) -> Vec<u16> {
-        let mut s: Vec<u16> = (0..3).flat_map(|t| (0..64).map(move |c| (t, c))).map(|(t, c)| bf16(self.w[c * 3 + t])).collect();
+        let mut s: Vec<u16> = (0..3)
+            .flat_map(|t| (0..64).map(move |c| (t, c)))
+            .map(|(t, c)| bf16(self.w[c * 3 + t]))
+            .collect();
         s.extend(f32_slots(&[self.b]));
         s.resize(ch, 0);
         s
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn begin_args(&self, ctx: usize, x: usize, x_p0: isize, x_n: usize, y: usize, y_p0: usize, y_n: usize, w_in: usize) -> Vec<i64> {
-        vec![ctx as i64, x as i64, x_p0 as i64, x_n as i64, y as i64, y_p0 as i64, y_n as i64, w_in as i64]
+    pub fn begin_args(
+        &self,
+        ctx: usize,
+        x: usize,
+        x_p0: isize,
+        x_n: usize,
+        y: usize,
+        y_p0: usize,
+        y_n: usize,
+        w_in: usize,
+    ) -> Vec<i64> {
+        vec![
+            ctx as i64,
+            x as i64,
+            x_p0 as i64,
+            x_n as i64,
+            y as i64,
+            y_p0 as i64,
+            y_n as i64,
+            w_in as i64,
+        ]
     }
 }

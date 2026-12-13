@@ -6,21 +6,21 @@ Legend: ☐ not started · ◐ in progress · ☑ done · ⚠ blocked
 
 ## Status at a glance
 
-Last reviewed 2026-12-12.
+Last reviewed 2026-12-13.
 
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
-| Repo, baseline | Workspace, README (EN/VI), baseline of this machine, D-Bus name and config location | CI | — |
-| NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain, shared op library `g14d_npu::ops`); whole DTLN on the NPU in one dispatch ([Rust route](docs/npu-rust.md)); **whole DPDFNet2 on the NPU, 3 dispatches per hop, 52.4 dB vs ORT, quality = f32** ([DPDFNet2](docs/npu-dpdfnet.md)); real-time worker with deadline and CPU fallback (`g14d_denoise::rt`); designs built once at install (`g14d-mic-setup`) | Battery power; share the NPU with face unlock | — |
-| Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN, DPDFNet2 (CPU and NPU); DNSMOS scorer; VCTK-DEMAND café quick check ([plan](docs/mic-benchmark.md)); **"G14 Mic" source in the daemon: DPDFNet2 on the NPU, CPU fallback, D-Bus `Mic` API, checked in an isolated graph** ([integration](docs/npu-dpdfnet.md#integration-g14-mic-2026-12-13)) | Battery power; quality on the user's own recordings and by ear (Listen live) | Model file location on install (not shipped) |
+| Repo, baseline | Workspace, README (EN/VI), baseline of this machine, D-Bus name and config location, CI (fmt, clippy, tests without XRT) | First release `v0.1.0` (`packaging/release/publish.sh`) | — |
+| NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain, shared op library `g14d_npu::ops`); whole DTLN on the NPU in one dispatch ([Rust route](docs/npu-rust.md)); **whole DPDFNet2 on the NPU, 3 dispatches per hop, 52.4 dB vs ORT, quality = f32** ([DPDFNet2](docs/npu-dpdfnet.md)); real-time worker with deadline and CPU fallback (`g14d_denoise::rt`); designs built once at install (`g14d-mic-setup`) | Battery power; check mic and face sharing the NPU at the same time (face calls are cut to ≤ 3 ms for this) | — |
+| Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN, DPDFNet2 (CPU and NPU); DNSMOS scorer; VCTK-DEMAND café quick check ([plan](docs/mic-benchmark.md)); **"G14 Mic" source in the daemon: DPDFNet2 on the NPU, CPU fallback, D-Bus `Mic` API, installed and live for the owner (4–5.5 % CPU); on battery the real-time slack is one hop (no late hops, +10 ms delay)** ([integration](docs/npu-dpdfnet.md#integration-g14-mic-2026-12-13)) | Battery power; quality by ear (Listen live) and on the owner's recordings | Model file location on install (not shipped) |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`), volume after the chain, installed for the owner and running | Listening test on the real speakers (in progress; `tools/listen/sweep.py` for rattles), package | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
-| Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, offline `g14` commands; GUI toolkits reviewed from docs | Package; tray; merge the iced GUI branch | — |
-| Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI | Move the face designs onto `g14d_npu::ops`; the untested cases (password at the greeter, lid resume, spoofs, false accepts) | False-accept data: other faces or a dataset download (ask first) |
+| Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, `g14 setup`; one-command install (`install.sh`, release bundle, `g14d-git` PKGBUILD); iced GUI with the approved ROG look (every page, striped meters), tray and Noctalia plugin | First release; tray on a desktop without Noctalia; Noctalia from `/usr/share` untested | — |
+| Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI | Match scores dropped to 0.53–0.58 after the new `g14d-face-setup` (were 0.67–0.78, threshold 0.50): find why; the untested cases (password at the greeter, lid resume, spoofs, false accepts) | False-accept data: other faces or a dataset download (ask first) |
 
-Installed for the owner at user level only (2026-12-12, for listening): `~/.local/bin/g14d`, `~/.local/bin/g14`,
-`~/.local/lib/ladspa/libg14d_dsp.so`, `~/.config/g14d/config`, `~/.config/systemd/user/g14d.service` (enabled), with
-"G14 Speakers" as the default sink. Nothing system-wide. All measurements so far ran in an isolated PipeWire
+Installed for the owner with `./install.sh --build` (user level, `~/.local`): the `g14d` user service with "G14 Speakers"
+as the default sink and "G14 Mic" as the default source, the GUI and the Noctalia plugin. Face unlock is installed
+system-wide as the pacman package `g14d-face` (0.0.1-2). Speaker and mic measurements ran in an isolated PipeWire
 filter-chain feeding a private null sink (the daemon on a private session bus).
 
 ## Phase 0 — Repository and baseline
@@ -31,8 +31,10 @@ filter-chain feeding a private null sink (the daemon on a private session bus).
 - ☑ D-Bus name `dev.thanhnn.G14d` (reverse DNS of the owner's domain thanhnn.dev), object `/dev/thanhnn/G14d`,
   interfaces `dev.thanhnn.G14d1` and `dev.thanhnn.G14d1.Speaker` (constants in `g14d_core::dbus`). Config
   `~/.config/g14d/config` and state `~/.local/state/g14d/state`, plain `key = value` (no TOML crate).
-- ◐ CI: `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` on every push
-  and PR (not run on GitHub yet). `release.yml` builds and publishes the bundle on a `v*` tag.
+- ☑ CI: `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` on every push
+  and PR. The runners have no AMD XRT, so the NPU code is checked without it (`g14d-mic` CPU-only; every `xrt`/`npu`
+  feature off). Releases are built on a G14 with XRT: `packaging/release/publish.sh` tags `v<version>`, builds the
+  bundle and uploads it with `gh release create`.
 
 ## Phase 1 — Microphone: benchmark first, NPU first
 

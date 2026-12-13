@@ -17,12 +17,9 @@ fn main() {
         );
         return;
     }
-    let out = arg
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-                .join(".local/share/g14d/face/npu")
-        });
+    let out = arg.map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".local/share/g14d/face/npu")
+    });
     let models =
         runtime::models_dir().expect("YuNet / SFace ONNX models not found (G14D_FACE_MODELS)");
     let tc = g14d_npu::toolchain::Toolchain::discover()

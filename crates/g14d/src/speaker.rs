@@ -179,7 +179,9 @@ pub(crate) fn wait_gone(name: &str) -> io::Result<()> {
     if let Some(id) = node_id(name)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("node {name} already exists (id {id}): another g14d or filter-chain is running"),
+            format!(
+                "node {name} already exists (id {id}): another g14d or filter-chain is running"
+            ),
         ));
     }
     Ok(())
@@ -192,7 +194,9 @@ pub(crate) fn set_props(id: u32, json: &str) -> io::Result<()> {
         .stdout(Stdio::null())
         .status()?;
     if !status.success() {
-        return Err(io::Error::other(format!("pw-cli set-param failed: {status}")));
+        return Err(io::Error::other(format!(
+            "pw-cli set-param failed: {status}"
+        )));
     }
     Ok(())
 }

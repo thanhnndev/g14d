@@ -2,7 +2,12 @@
 //! XDNA2 NPU (feature `npu`) with the same model on the CPU as the fallback.
 
 // Numeric code: index loops mirror the model's layout; fixed chunk sizes are the point.
-#![allow(clippy::needless_range_loop, clippy::manual_range_contains, clippy::chunks_exact_to_as_chunks, clippy::type_complexity)]
+#![allow(
+    clippy::needless_range_loop,
+    clippy::manual_range_contains,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::type_complexity
+)]
 
 pub mod dpdf;
 pub mod onnx;

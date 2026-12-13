@@ -37,7 +37,7 @@ pub fn engine_value(e: Engine) -> f32 {
 }
 
 struct Levels {
-    sum_in: AtomicU64,  // f64 bits: Σ x² since the last report
+    sum_in: AtomicU64, // f64 bits: Σ x² since the last report
     sum_out: AtomicU64,
     n: AtomicU64,
     latency: AtomicU64,
@@ -72,7 +72,11 @@ pub fn status_text(st: &StatusHandle, latency: usize, level_in: f64, level_out: 
 }
 
 fn db(sum: f64, n: u64) -> f64 {
-    if n == 0 { -120.0 } else { (10.0 * (sum / n as f64 + 1e-12).log10()).max(-120.0) }
+    if n == 0 {
+        -120.0
+    } else {
+        (10.0 * (sum / n as f64 + 1e-12).log10()).max(-120.0)
+    }
 }
 
 fn report(st: StatusHandle, levels: Arc<Levels>, stop: Arc<AtomicBool>, path: std::path::PathBuf) {
@@ -82,7 +86,12 @@ fn report(st: StatusHandle, levels: Arc<Levels>, stop: Arc<AtomicBool>, path: st
         let n = levels.n.swap(0, Ordering::Relaxed);
         let li = f64::from_bits(levels.sum_in.swap(0, Ordering::Relaxed));
         let lo = f64::from_bits(levels.sum_out.swap(0, Ordering::Relaxed));
-        let text = status_text(&st, levels.latency.load(Ordering::Relaxed) as usize, db(li, n), db(lo, n));
+        let text = status_text(
+            &st,
+            levels.latency.load(Ordering::Relaxed) as usize,
+            db(li, n),
+            db(lo, n),
+        );
         if std::fs::write(&tmp, text).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
@@ -148,7 +157,13 @@ fn descriptor() -> &'static Built {
             deactivate: None,
             cleanup: Some(cleanup),
         };
-        Built { desc, _strings: strings, _names: names, _kinds: kinds, _hints: hints }
+        Built {
+            desc,
+            _strings: strings,
+            _names: names,
+            _kinds: kinds,
+            _hints: hints,
+        }
     })
 }
 
@@ -165,12 +180,23 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
 }
 
 unsafe extern "C" fn instantiate(_desc: *const Descriptor, sample_rate: c_ulong) -> Handle {
-    let levels = Arc::new(Levels { sum_in: AtomicU64::new(0), sum_out: AtomicU64::new(0), n: AtomicU64::new(0), latency: AtomicU64::new(0) });
+    let levels = Arc::new(Levels {
+        sum_in: AtomicU64::new(0),
+        sum_out: AtomicU64::new(0),
+        n: AtomicU64::new(0),
+        latency: AtomicU64::new(0),
+    });
     let stop = Arc::new(AtomicBool::new(false));
     // DPDFNet2 runs at 48 kHz only; at another rate the plugin passes audio through
     let t = (sample_rate == RATE).then(|| {
         let (model, npu_cache) = Config::default_paths();
-        Threaded::new(Config { model, npu_cache, engine: Engine::Auto, enabled: true, strength: 1.0 })
+        Threaded::new(Config {
+            model,
+            npu_cache,
+            engine: Engine::Auto,
+            enabled: true,
+            strength: 1.0,
+        })
     });
     if sample_rate != RATE {
         eprintln!("g14d_denoise: sample rate {sample_rate}, needs {RATE}: passing audio through");
@@ -178,11 +204,22 @@ unsafe extern "C" fn instantiate(_desc: *const Descriptor, sample_rate: c_ulong)
     let reporter = match (&t, std::env::var_os("G14D_MIC_STATUS")) {
         (Some(t), Some(path)) => {
             let (st, lv, sp) = (t.status_handle(), levels.clone(), stop.clone());
-            std::thread::Builder::new().name("g14d-mic-status".into()).spawn(move || report(st, lv, sp, path.into())).ok()
+            std::thread::Builder::new()
+                .name("g14d-mic-status".into())
+                .spawn(move || report(st, lv, sp, path.into()))
+                .ok()
         }
         _ => None,
     };
-    Box::into_raw(Box::new(Instance { ports: [ptr::null_mut(); PORTS], t, levels, stop, reporter, scratch: vec![0.0; MAX_BLOCK] })).cast()
+    Box::into_raw(Box::new(Instance {
+        ports: [ptr::null_mut(); PORTS],
+        t,
+        levels,
+        stop,
+        reporter,
+        scratch: vec![0.0; MAX_BLOCK],
+    }))
+    .cast()
 }
 
 unsafe extern "C" fn connect_port(h: Handle, port: c_ulong, data: *mut Data) {
@@ -240,8 +277,14 @@ unsafe extern "C" fn run(h: Handle, n: c_ulong) {
     }
     let lv = &inst.levels;
     lv.latency.store(t.latency() as u64, Ordering::Relaxed);
-    lv.sum_in.store((f64::from_bits(lv.sum_in.load(Ordering::Relaxed)) + si).to_bits(), Ordering::Relaxed);
-    lv.sum_out.store((f64::from_bits(lv.sum_out.load(Ordering::Relaxed)) + so).to_bits(), Ordering::Relaxed);
+    lv.sum_in.store(
+        (f64::from_bits(lv.sum_in.load(Ordering::Relaxed)) + si).to_bits(),
+        Ordering::Relaxed,
+    );
+    lv.sum_out.store(
+        (f64::from_bits(lv.sum_out.load(Ordering::Relaxed)) + so).to_bits(),
+        Ordering::Relaxed,
+    );
     lv.n.fetch_add(n as u64, Ordering::Relaxed);
 }
 

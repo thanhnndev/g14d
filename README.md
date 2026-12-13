@@ -9,11 +9,12 @@ It covers the OEM extras that kept this laptop on Windows **and that asusctl doe
 
 | Area | What g14d does | Status |
 |---|---|---|
-| Speakers | Rebuilds the measured Dolby Atmos speaker response (EQ, virtualizer, dialog enhancer, leveler, limiter) as a PipeWire filter chain | In progress: offline checks pass, not on the speakers yet |
-| Microphone | Real-time noise suppression; the engine is chosen by benchmark, **NPU (XDNA2) evaluated first** | Benchmark |
+| Speakers | Rebuilds the measured Dolby Atmos speaker response (EQ, virtualizer, dialog enhancer, leveler, limiter) as a PipeWire filter chain, 19 measured presets | Working: offline checks pass, running on the owner's laptop, listening test in progress |
+| Microphone | Real-time noise suppression on the NPU (DPDFNet2, chosen by benchmark), CPU fallback; "G14 Mic" source | Working on the owner's laptop; quality by ear not checked yet |
+| Face unlock | IR-camera face login for greetd, lock screen, sudo and polkit; detection and recognition on the NPU; password stays as fallback | Working for the owner; separate root package `g14d-face` |
 | Display | Per-app colour profiles: switch the factory GameVisual ICC and HDR mode when a matching app is focused | Research |
 
-Status: **pre-alpha, nothing usable yet.** The plan and its order are in [ROADMAP.md](ROADMAP.md).
+Status: **alpha, tested on one laptop.** The plan and its order are in [ROADMAP.md](ROADMAP.md).
 
 ## What g14d does not do
 
@@ -32,7 +33,8 @@ Where a gap exists, the preferred fix is a patch to asusctl, not a parallel impl
 
 ## Design rules
 
-- **No root daemon.** g14d runs in the user session. Privileged hardware access goes through asusd.
+- **No root daemon for the main app.** g14d runs in the user session; privileged hardware access goes through asusd.
+  The one exception is face unlock (`g14d-faced`), which must run as root for the login screen; it ships as its own package.
 - **Audio DSP runs inside PipeWire**, not in g14d. g14d writes and switches filter-chain presets; switching a preset changes
   control values on a running filter, so audio does not drop out. Custom DSP that PipeWire lacks ships as a LADSPA plugin (`g14d-dsp`).
 - **Decide by measurement.** Every engine choice (mic denoiser, speaker chain, display switching) is benchmarked on this laptop
@@ -44,17 +46,21 @@ Where a gap exists, the preferred fix is a patch to asusctl, not a parallel impl
 
 ```
 crates/
-  g14d-core/     speaker model and filter-chain generator, per-app display rules
-  g14d/          user-session daemon: PipeWire presets, display profiles, tray
-  g14/           command-line client
+  g14d-core/     speaker model and filter-chain generator, D-Bus names, per-app display rules
+  g14d/          user-session daemon: speaker and mic filter-chains, D-Bus API
+  g14/           command-line client and `g14 setup`
+  g14d-gui/      settings window, tray and Noctalia shell helper (iced)
   g14d-dsp/      LADSPA plugins for PipeWire filter-chain (leveler, limiter)
-  g14d-denoise/  mic noise-suppression backends behind one trait (NPU, CPU)
-bench/mic/       mic denoiser benchmark: harness, method, results
-presets/speaker/ generated speaker filter-chain presets
-docs/            design notes
+  g14d-mic/      LADSPA plugin: DPDFNet2 noise suppression for "G14 Mic"
+  g14d-denoise/  mic noise-suppression engines behind one trait (NPU, CPU)
+  g14d-npu/      shared XDNA2 layer: XRT host, MLIR helpers, native aiecc + Peano toolchain, op library
+  g14d-face/     face unlock: g14d-faced service, YuNet + SFace on the NPU, setup
+  pam-g14face/   PAM module that asks g14d-faced
+bench/           mic and NPU benchmarks: harness, method, results
+packaging/       release bundle, Arch packages, systemd units, Noctalia and Umbriel plugins
+tools/           EQ fit, offline PipeWire checks, listening sweeps
+docs/            design notes and measurements
 ```
-
-A GUI crate is added once the daemon works (iced is the current candidate; see ROADMAP.md).
 
 ## Hardware
 
@@ -95,6 +101,10 @@ cd packaging/arch && makepkg -si
 ./install.sh --build
 ```
 
+G14 Mic runs on the NPU when AMD XRT (`xrt`, `xrt-plugin-amdxdna`) is installed: run `g14d-mic-setup` once
+(about 3 min) to build the NPU designs. The DPDFNet2 model is not shipped; the installer says where to put it.
+Face unlock is a separate root package: see [packaging/face](packaging/face/README.md).
+
 Options: `--no-setup` (files only), `--tray` / `--no-tray` (the tray is enabled when Noctalia is not installed),
 `--force` (speaker processing on another model; the presets are measured on the GA403WM). Needs PipeWire,
 WirePlumber and `pactl`; the settings window and the panel need `asusd` for the ASUS controls.
@@ -103,7 +113,8 @@ Remove it again: `~/.local/share/g14d/install.sh --uninstall` restores the previ
 the services and deletes the installed files (your settings in `~/.config/g14d` stay). For the package:
 `g14 setup --undo`, then `sudo pacman -R g14d-git`.
 
-Releases are built by GitHub Actions when a `v*` tag is pushed (`.github/workflows/release.yml`).
+Releases are built on a G14 with XRT installed (`packaging/release/publish.sh`), because the bundle links XRT and the
+GitHub runners do not have it. CI on GitHub checks formatting, lints and tests without the NPU.
 
 ## Support
 

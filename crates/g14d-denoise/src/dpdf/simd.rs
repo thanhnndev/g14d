@@ -52,7 +52,9 @@ mod x86 {
     }
     pub fn avx2() -> bool {
         static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *F.get_or_init(|| std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+        *F.get_or_init(|| {
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+        })
     }
 }
 
@@ -87,12 +89,17 @@ mod tests {
     #[test]
     fn matvec_matches_naive() {
         let (rows, k) = (7, 37);
-        let w: Vec<f32> = (0..rows * k).map(|i| ((i * 7919) % 101) as f32 / 50.0 - 1.0).collect();
+        let w: Vec<f32> = (0..rows * k)
+            .map(|i| ((i * 7919) % 101) as f32 / 50.0 - 1.0)
+            .collect();
         let x: Vec<f32> = (0..k).map(|i| ((i * 31) % 17) as f32 / 8.0 - 1.0).collect();
         let mut y = vec![0.5f32; rows];
         super::matvec(&w, &x, &mut y);
         for r in 0..rows {
-            let n: f64 = 0.5 + (0..k).map(|i| w[r * k + i] as f64 * x[i] as f64).sum::<f64>();
+            let n: f64 = 0.5
+                + (0..k)
+                    .map(|i| w[r * k + i] as f64 * x[i] as f64)
+                    .sum::<f64>();
             assert!((y[r] as f64 - n).abs() < 1e-4, "{r}: {} vs {n}", y[r]);
         }
     }

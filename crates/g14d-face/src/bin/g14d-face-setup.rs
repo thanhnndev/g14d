@@ -8,8 +8,16 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn main() {
-    let out = std::env::args()
-        .nth(1)
+    let arg = std::env::args().nth(1);
+    if arg.as_deref().is_some_and(|a| a.starts_with('-')) {
+        println!(
+            "Usage: g14d-face-setup [<out_dir>]\n\nLook at the camera for 10 s; builds the face NPU designs into out_dir \
+             (default ~/.local/share/g14d/face/npu).\nInstall them for the service: \
+             sudo cp -r <out_dir> /var/lib/g14d/face/npu (replacing the old folder), then restart g14d-faced."
+        );
+        return;
+    }
+    let out = arg
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").expect("HOME"))

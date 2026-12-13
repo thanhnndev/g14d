@@ -8,7 +8,7 @@
 
 pkgname=g14d-face
 pkgver=0.0.1
-pkgrel=1
+pkgrel=2
 pkgdesc='Face unlock for the ROG Zephyrus G14 (IR camera, NPU): service, PAM module, GNOME keyring tool'
 arch=('x86_64')
 url='https://github.com/thanhnndev/g14d'

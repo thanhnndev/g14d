@@ -434,7 +434,7 @@ Shared pieces:
   Linux-PAM (`pam_start_confdir`) against a scripted fake service as a normal user (18 pass). Built with
   `cargo build --profile pam` (panic = unwind). Behaviour as built: [face-unlock.md §4](docs/face-unlock.md#pam-socket-protocol-v1-2026-12-13).
 - ◐ Root service `g14d-faced` (built 2026-12-13, `crates/g14d-face/src/bin/g14d-faced.rs`; tested end to end as the
-  user with `--user`, not yet installed as root; idle exit not implemented, it stays up once started): socket-activated (`g14d-faced.socket` with `root.sock` 0600 and `user.sock` 0666 under
+  user with `--user` and installed as root (`packaging/face/install.sh`); idle exit not implemented, it stays up once started): socket-activated (`g14d-faced.socket` with `root.sock` 0600 and `user.sock` 0666 under
   `/run/g14d-face`), speaks protocol v1, checks `SO_PEERCRED` (root.sock: peer uid 0; user.sock: uid of `<user>` =
   peer uid), opens the camera only during an attempt, runs YuNet + SFace on the NPU (CPU fallback), stops at
   `<timeout_ms>`, exits after idle. Templates in `/var/lib/g14d/face/<uid>.tpl` (root 0600, embeddings only).
@@ -448,7 +448,8 @@ Shared pieces:
   every step that needs root.
 
 Stage 1 — sudo, polkit, lock screen (no secret, `user.sock` or `root.sock` without `SECRET`):
-- ☐ sudo: `auth sufficient pam_g14face.so` above the include in `/etc/pam.d/sudo`; test in a terminal.
+- ☑ sudo: `auth sufficient pam_g14face.so` above the include in `/etc/pam.d/sudo`; test in a terminal. Works
+  2026-12-13 with the installed service: no password, match 0.76 in 508 ms.
 - ☐ polkit: copy `/usr/lib/pam.d/polkit-1` to `/etc/pam.d/polkit-1`, add the line; check that the
   `polkit-agent-helper-1` sandbox (`ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX`) can still `connect()` to
   `/run/g14d-face/root.sock`.

@@ -655,11 +655,20 @@ Measured with `g14d-faced --user`, the user at the machine, indoors:
 | Real Linux-PAM → module → service (`pam_start_confdir`, `auth sufficient`) | PAM_SUCCESS, "Looking for your face…" shown, 347–701 ms; with PAM_RHOST the module is skipped |
 | GUI Face unlock page | shows camera found, NPU, models installed, the enrolled face |
 
+Installed as root (`sudo sh packaging/face/install.sh`, 2026-12-13):
+
+| Step | Result |
+|---|---|
+| D-Bus activation, `Status` | 52 ms; camera, NPU, models found; sockets `root.sock` 0600 / `user.sock` 0666, root owned |
+| Enroll in the GUI | polkit `enroll-self` asked for the password once; NPU load 317 ms; enrolled |
+| PAM socket of the installed service | MATCH 3 of 3, 0.64–0.67, 362–736 ms |
+| `sudo true` with `auth sufficient pam_g14face.so` in `/etc/pam.d/sudo` | no password asked; MATCH 0.76 in 508 ms (NPU load 136 ms) |
+
 Not measured yet:
+- Polkit prompts and the lock screen (stage 1 of ROADMAP 7d).
 - False accepts: there are no other people's faces to test against, so the default threshold 0.5 is not
   validated. The scores of the right person reached 0.67–0.90.
 - Lighting, glasses, and a printed photo against the lit-by-emitter check.
-- The installed system service (it needs root to install).
 
 ### PAM socket protocol (v1, 2026-12-13)
 

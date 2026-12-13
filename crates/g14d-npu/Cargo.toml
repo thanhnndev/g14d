@@ -1,0 +1,19 @@
+[package]
+name = "g14d-npu"
+description = "Shared XDNA2 NPU layer for g14d: XRT host, MLIR emit helpers, native aiecc + Peano toolchain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# Link the XRT host (needs the system `xrt` headers and libxrt_coreutil). Off by default so the workspace builds on
+# machines without XRT; `mlir` and `toolchain` work without it.
+xrt = []
+
+[dependencies]
+
+[[example]]
+name = "npu-dispatch"
+required-features = ["xrt"]

@@ -11,12 +11,12 @@ Last reviewed 2026-12-12.
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
-| NPU bring-up | `xrt-smi examine` sees `NPU Strix` (aie2p 6x8, FW 1.1.2.64); `xrt-smi validate` passes (no-op round trip ~52 µs warm) | ONNX on the NPU from Rust, dispatch latency p50/p99 | Ryzen AI SDK (Vitis AI EP) not downloaded yet ([plan](docs/npu-onnx.md)) |
-| Mic | `Denoiser` trait only | NPU smoke test, then benchmark | NPU bring-up |
+| NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain): nop p50 56 µs, int8 conv bit-exact from Rust ([architecture](docs/npu-architecture.md)) | Runtime worker with deadline + CPU fallback; face and mic branches move onto `g14d-npu` | — |
+| Mic | `Denoiser` trait; `bench/mic` harness; RNNoise + WebRTC NS delay and CPU measured ([plan](docs/mic-benchmark.md)) | Quality numbers: user's recordings, then GTCRN / DTLN / DFN3 / DNSMOS | NPU compile route not chosen yet (Ryzen AI SDK vs mlir-aie/IRON, both need downloads) |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14 speaker list` / `render` / `controls` / `measured` (offline); GUI toolkits reviewed from docs | Daemon after the speaker chain is stable; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
-| Face login (IR) | Research only: IR camera found (`/dev/video2`, 640×400 GREY); PAM stacks of greetd / sudo / lock screen read | IR emitter check, design note, model licences | Model + crate downloads (ask first) |
+| Face login (IR) | IR emitter works out of the box (lit/dark alternating frames, 15 fps); design + model survey in [docs/face-unlock.md](docs/face-unlock.md); shortlist YuNet + SFace | Benchmark YuNet + SFace on IR frames (false accept/reject, p50/p99); webcam LED + sunlight checks at the machine | Model downloads + `onnxruntime-cpu` install (ask first) |
 
 Nothing is installed on the system by g14d yet. Every speaker test so far ran in an isolated PipeWire filter-chain feeding a
 private null sink.
@@ -32,6 +32,11 @@ private null sink.
 ## Phase 1 — Microphone: benchmark first, NPU first
 
 Goal: choose the noise-suppression engine from data, not opinion. Raw (unprocessed) mic is not a candidate.
+
+**The NPU is the target** (corrected 2026-12-13; the earlier "NPU parked, CPU first" note was wrong). CPU runs are only the
+comparison baseline and the fallback. The blocker is the NPU compile route (1a): Ryzen AI SDK (Vitis AI EP, ONNX) or
+mlir-aie / IRON (hand-written kernels). Design, CPU baseline numbers and download questions:
+[docs/mic-benchmark.md](docs/mic-benchmark.md).
 
 ### 1a. Bring up the NPU
 
@@ -49,47 +54,55 @@ Goal: choose the noise-suppression engine from data, not opinion. Raw (unprocess
     ~93 000 op/s, INT8 GEMM ~28–31 TOPS (cold 4.2). Details in [docs/baseline.md](docs/baseline.md#npu).
   - ◐ Report the plugin/XRT mismatch to Arch / CachyOS packaging: drafted in
     [docs/packaging-report-xrt-plugin-amdxdna.md](docs/packaging-report-xrt-plugin-amdxdna.md), not filed.
-- ⚠ Run a trivial ONNX model on the NPU from Rust (`ort` crate, Vitis AI / AMD EP, `load-dynamic`).
-  AMD only supports Ubuntu 24.04 officially, so record exactly which libraries were needed and from where.
-  Blocked on downloads: no ONNX Runtime with the Vitis AI EP exists on this machine (Arch `onnxruntime-*` 1.29 has
-  CPU/CUDA/ROCm only); it ships only in AMD's Ryzen AI SDK (`ryzen_ai-1.9.0.tgz`, built for XRT 2.26 and Python 3.12,
-  while Arch has XRT 2.25 and Python 3.14). Plan and download questions: [docs/npu-onnx.md](docs/npu-onnx.md).
-- ☑ ~~Container fallback~~ dropped 2026-12-13 (user): **native only**. If the SDK does not load on Arch, use the open
-  mlir-aie / IRON + Peano route, whose runtime is just Arch's XRT (Rust → XRT dispatch already measured,
-  [bench/npu-xrt](bench/npu-xrt/)).
-- ◐ Measure per-inference dispatch latency (p50 / p99) for an empty and a tiny model. Empty kernel from Rust: p50 ~70 µs,
-  p99 136–182 µs ([baseline](docs/baseline.md#npu)); tiny model still to do. This sets the floor for any NPU denoiser.
+- ☑ Run code on the NPU from Rust. Route changed 2026-12-13: not ONNX through the Vitis AI EP (needs AMD's Ryzen AI SDK,
+  Ubuntu 24.04 / Python 3.12 / XRT 2.26, i.e. a container: against the user's native-only and Rust-only rules) but
+  **mlir-aie compiled natively** (Peano `clang++` + `aiecc`, no Python) and dispatched through XRT from Rust. Libraries:
+  repo `xrt` 2.25 + rebuilt `xrt-plugin-amdxdna` (system); `mlir_aie` 1.5.0 + `llvm_aie` 22 wheels unpacked into
+  `~/.local/share/g14d/npu/mlir-aie-venv` (build-time only, fetched with the user's approval). Shared crate
+  `crates/g14d-npu`; contract in [docs/npu-architecture.md](docs/npu-architecture.md).
+- ☑ Ubuntu container fallback: not needed (native route works).
+- ☑ Dispatch latency from Rust (`g14d-npu` example `npu-dispatch`, default power mode): empty (AMD `nop.elf`) back to
+  back p50 56 µs / p99 81 µs; once per 8 ms hop p50 119 µs / p99 540 µs (clocks drop between hops); tiny (int8 1×1
+  conv 32×32 64→64) p50 103 µs / p99 135–167 µs, bit-exact. Paced tail is what an NPU denoiser must budget for.
+- ☐ Shared runtime worker in `g14d-npu` (deadline + CPU fallback), and two processes holding NPU contexts at once
+  (face root service + mic user daemon): measure.
+- ☐ `sudo xrt-smi configure --pmode performance` (user runs it): does it remove the paced-dispatch tail?
 
 ### 1b. Candidates
 
-| Candidate | Runs on | Note |
-|---|---|---|
-| GTCRN | NPU, CPU | 48K params, ONNX, streaming variant, 16 kHz (needs resampling) |
-| DeepFilterNet3 | NPU (if ops map), CPU | 48 kHz, Rust implementation, heavier |
-| DTLN | NPU, CPU | LSTM; likely partial CPU fallback on NPU |
-| RNNoise (nnnoiseless) | CPU | pure Rust, very light |
-| WebRTC NS + AGC + AEC | CPU | built into PipeWire `module-echo-cancel`; the only one with echo cancellation |
+| Candidate | Runs on | Note | CPU bench |
+|---|---|---|---|
+| GTCRN | NPU, CPU | 48K params, ONNX, streaming variant, 16 kHz (needs resampling), MIT | ⚠ model download (0.9 MB) |
+| DeepFilterNet3 | NPU (if ops map), CPU | 48 kHz, Rust implementation, heavier, MIT/Apache-2.0 | ⚠ download (LADSPA 52.7 MB or ONNX 8 MB) |
+| DTLN | NPU, CPU | LSTM; likely partial CPU fallback on NPU, MIT | ⚠ model download (4 MB) |
+| RNNoise | CPU | system `librnnoise` 0.2 (installed); `nnnoiseless` is the pure-Rust option | ◐ measured: 20.0 ms delay, 0.44 % of a core |
+| WebRTC NS + AGC + AEC | CPU | built into PipeWire `module-echo-cancel`; the only one with echo cancellation | ◐ NS measured: 7.0 ms delay, 0.08 % of a core |
 
 NPU variants are quantized (BF16 / INT8) and checked for ops silently falling back to CPU.
 
 ### 1c. Benchmark (`bench/mic`)
 
-- ☐ Test set:
+- ◐ Harness `bench/mic` (Rust, no network crates; engines implement `Denoiser`): `latency`, `noise`, `timing` (with a
+  PipeWire-quantum adapter simulation), `eval`, `run`. Raw numbers in `bench/mic/results/`.
+- ◐ Test set (designed; recording protocol in [docs/mic-benchmark.md](docs/mic-benchmark.md); no speech on the machine yet):
   - Synthetic: clean speech mixed digitally with noise (laptop fan at Performance profile, keyboard typing, café, HVAC)
     at several SNRs, so a clean reference exists.
   - Real: recordings from the internal mic in the same scenarios, plus speaking while the speakers play (echo).
   - Record the mixer gains used (Capture and Internal Mic Boost are both at +30 dB at baseline; check for clipping and
     noise floor first).
-- ☐ Metrics:
-  - Quality with reference: PESQ, STOI, SI-SDR.
-  - Quality without reference: DNSMOS on the real recordings; blind ABX listening.
-  - Latency: algorithmic latency + measured end-to-end through PipeWire, at the default quantum (1024) and a low one.
-  - Cost: CPU % of one core, p99 time per frame, missed deadlines, battery power draw.
+- ◐ Metrics:
+  - Quality with reference: PESQ (☐, needs download), STOI (◐ implemented, cross-check vs pystoi pending), SI-SDR (☑).
+  - Quality without reference: DNSMOS on the real recordings (⚠ model download); blind ABX listening (☐).
+  - Latency: algorithmic latency (☑ measured by cross-correlation) + measured end-to-end through PipeWire, at the default
+    quantum (1024) and a low one (☐). Found: 480-sample engines need +448 samples (9.3 ms) of adapter delay at every
+    power-of-two quantum; a quantum that is a multiple of 480 removes it (to confirm live).
+  - Cost: CPU % of one core, p99 time per frame, missed deadlines (◐ offline, RNNoise + WebRTC), battery power draw (☐).
 - ☐ Publish `bench/mic/RESULTS.md` with the table and the decision.
 
 ### 1d. Integration
 
-- ◐ `g14d_denoise::Denoiser` trait (real-time safe: no blocking, no allocation). No backend yet.
+- ◐ `g14d_denoise::Denoiser` trait (real-time safe: no blocking, no allocation). Bench-only backends (RNNoise,
+  WebRTC NS) live in `bench/mic`; nothing in the shipping crate until a choice has numbers.
 - ☐ Implement the chosen backend(s); NPU work runs on a worker with a one-frame deadline and a CPU fallback.
 - ☐ Expose it as a PipeWire virtual source ("G14 Mic"); WirePlumber makes it the default input.
 

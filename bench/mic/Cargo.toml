@@ -13,7 +13,7 @@ build = "build.rs"
 
 [dependencies]
 g14d-npu = { path = "../../crates/g14d-npu", features = ["xrt"] }
-g14d-denoise = { path = "../../crates/g14d-denoise" }
+g14d-denoise = { path = "../../crates/g14d-denoise", features = ["npu"] }
 # Already in the local cargo cache (no fetch). load-dynamic: libonnxruntime.so is found at run time
 # through ORT_DYLIB_PATH (for the benchmark: Microsoft Edge's private copy, ONNX Runtime 1.32).
 ort = { version = "=2.0.0-rc.9", default-features = false, features = ["load-dynamic"] }

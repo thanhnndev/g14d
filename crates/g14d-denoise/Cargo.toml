@@ -7,3 +7,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+g14d-npu = { path = "../g14d-npu", optional = true }
+
+[features]
+# DPDFNet2 on the XDNA2 NPU (needs the system XRT; the designs are built with the native mlir-aie toolchain).
+npu = ["dep:g14d-npu", "g14d-npu/xrt"]

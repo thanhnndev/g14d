@@ -20,6 +20,9 @@ dependencies = [
 [[package]]
 name = "g14d-denoise"
 version = "0.0.1"
+dependencies = [
+ "g14d-npu",
+]
 
 [[package]]
 name = "g14d-npu"

@@ -1,16 +1,18 @@
-//! DPDFNet2's embedding GRU and both decoder heads on the NPU, built from `g14d_npu::ops` (three workers, one core
+//! DPDFNet2 on the NPU (`g14d_npu::ops`). The shipped path is three dispatches per hop: [`NpuEnc`], [`NpuRnns`],
+//! [`NpuMidDec`]; the single-stage designs ([`NpuMid`], [`NpuRnn`], [`NpuDec`]) are kept for per-stage checks.
+//!
+//! First stage written: the embedding GRU and both decoder heads on the NPU, built from `g14d_npu::ops` (three workers, one core
 //! each; 2.3 M bf16 weights streamed every hop; GRU states stay on the cores):
 //!
 //!   host ─xe─▶ W0 ─xd─▶ (erb_fc_emb, df_fc_emb, emb_in, emb GRU 256, emb_out) ─emb─▶ W1, W2
 //!   W1: ed_in, 2 × GRU 256, ed_out, ed_fc ─d [40][64]─▶ host
 //!   W2: dd_in, 2 × GRU 256, + dd_skip(emb), dd_out, tanh ─coefs [16][64]─▶ host (60 of each 64 used)
-use crate::dpdf::{GruCell, Grouped, Mid, Model};
+use super::model::{GruCell, Grouped, Mid, Model};
+use super::Builds;
 use g14d_npu::ops::gru::{GateOrder, GruStream};
 use g14d_npu::ops::linear::Linear;
 use g14d_npu::ops::worker::{Builder, CH, Design, End, Ew, Fifo, HDR, Session};
 use g14d_npu::ops::bf16;
-use g14d_npu::toolchain::Toolchain;
-use std::path::Path;
 
 fn lin(g: &Grouped, relu: bool) -> Linear {
     Linear::padded(g.g, g.gi, g.go, relu, &g.w, &g.b)
@@ -72,7 +74,7 @@ pub fn design(m: &Model) -> Design {
     let (t, _) = b.ew(Ew::Tanh, o, None, 1024, true, false);
     b.output(3, t.unwrap());
     let (w2, a2) = b.finish();
-    eprintln!("dpdf-npu mid arenas: {a0} {a1} {a2}");
+    if super::verbose() { eprintln!("dpdf-npu mid arenas: {a0} {a1} {a2}"); }
     let arena = a0.max(a1).max(a2).div_ceil(1024) * 1024;
     Design { links: vec![], fifos, workers: vec![w0, w1, w2], arena, stack: 5632 }
 }
@@ -82,18 +84,19 @@ pub struct NpuMid {
     s: Session,
     reset: bool,
     pub times: Vec<f64>,
+    /// The first dispatch error; outputs are zeros from then on, and the owner should stop using this design.
+    pub fail: Option<String>,
 }
 
 #[allow(dead_code)] // single-design runs, kept for per-stage debugging
 impl NpuMid {
-    pub fn open(m: &Model, dir: &Path) -> Result<NpuMid, String> {
+    pub fn open(m: &Model, b: &Builds) -> Result<NpuMid, String> {
         let d = design(m);
-        let tc = Toolchain::discover()?;
-        let (x, i) = d.build(dir, &tc)?;
+        let (x, i) = b.get(&d)?;
         let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
         let kb = d.workers.iter().map(|w| w.stream.len()).sum::<usize>() / 512;
         eprintln!("dpdf-npu mid: arena {} B, {kb} KB of weights per hop", d.arena);
-        Ok(NpuMid { d, s, reset: true, times: vec![] })
+        Ok(NpuMid { d, s, reset: true, times: vec![], fail: None })
     }
     pub fn reset(&mut self) {
         self.reset = true;
@@ -119,8 +122,14 @@ impl Mid for NpuMid {
         self.put(1, xd);
         self.reset = false;
         let t = std::time::Instant::now();
-        self.s.run(1000).expect("NPU dispatch");
-        self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        if self.fail.is_none()
+            && let Err(e) = self.s.run(1000)
+        {
+            self.fail = Some(format!("NPU dispatch: {}", e.0));
+        }
+        if super::verbose() {
+            self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        }
         let d = self.get(2);
         let c = self.get(3);
         let coefs = (0..960).map(|i| c[(i / 60) * 64 + i % 60]).collect();
@@ -131,6 +140,9 @@ impl Mid for NpuMid {
 
 impl Drop for NpuMid {
     fn drop(&mut self) {
+        if !super::verbose() {
+            return;
+        }
         let mut t = self.times.clone();
         if t.len() > 10 {
             t.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -146,7 +158,7 @@ impl Drop for NpuMid {
 //
 //   host ─x─▶ {Rf0, Rb0, mem0} ; Rf0, Rb0 ─y─▶ mem0 ─join─▶ D0 ─x─▶ {Rf1, Rb1, mem1} ; … ─▶ D1 ─x─▶ host
 
-use crate::dpdf::{Dprnn, Rnn};
+use super::model::{Dprnn, Rnn};
 use g14d_npu::ops::dprnn::{GruBatch, LnRes, PosLinear};
 use g14d_npu::ops::gru_seq::GruSeq;
 use g14d_npu::ops::worker::{Item, Worker, bound};
@@ -233,7 +245,7 @@ pub fn rnn_design(blocks: &[Dprnn; 2], w: usize) -> Design {
         }
         src = End::Worker(dk);
     }
-    eprintln!("dpdf-npu rnn (w {w}) arenas: {arenas:?}");
+    if super::verbose() { eprintln!("dpdf-npu rnn (w {w}) arenas: {arenas:?}"); }
     let arena = arenas.iter().max().unwrap().div_ceil(1024) * 1024;
     Design { fifos, links, workers, arena, stack: 5632 }
 }
@@ -244,16 +256,17 @@ pub struct NpuRnn {
     w: usize,
     reset: bool,
     pub times: Vec<f64>,
+    /// The first dispatch error; outputs are zeros from then on, and the owner should stop using this design.
+    pub fail: Option<String>,
 }
 
 #[allow(dead_code)]
 impl NpuRnn {
-    pub fn open(blocks: &[Dprnn; 2], w: usize, dir: &Path) -> Result<NpuRnn, String> {
+    pub fn open(blocks: &[Dprnn; 2], w: usize, b: &Builds) -> Result<NpuRnn, String> {
         let d = rnn_design(blocks, w);
-        let tc = Toolchain::discover()?;
-        let (x, i) = d.build(dir, &tc)?;
+        let (x, i) = b.get(&d)?;
         let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
-        Ok(NpuRnn { d, s, w, reset: true, times: vec![] })
+        Ok(NpuRnn { d, s, w, reset: true, times: vec![], fail: None })
     }
     pub fn reset(&mut self) {
         self.reset = true;
@@ -272,8 +285,14 @@ impl Rnn for NpuRnn {
             buf[HDR + 2 * i..HDR + 2 * i + 2].copy_from_slice(&bf16(*v).to_le_bytes());
         }
         let t = std::time::Instant::now();
-        self.s.run(1000).expect("NPU dispatch");
-        self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        if self.fail.is_none()
+            && let Err(e) = self.s.run(1000)
+        {
+            self.fail = Some(format!("NPU dispatch: {}", e.0));
+        }
+        if super::verbose() {
+            self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        }
         let out_fifo = self.d.fifos.len() - 1;
         let o = self.s.output(out_fifo, &self.d);
         for (i, v) in x.iter_mut().enumerate().take(64 * self.w) {
@@ -284,6 +303,9 @@ impl Rnn for NpuRnn {
 
 impl Drop for NpuRnn {
     fn drop(&mut self) {
+        if !super::verbose() {
+            return;
+        }
         let mut t = self.times.clone();
         if t.len() > 10 {
             t.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -300,7 +322,7 @@ impl Drop for NpuRnn {
 //   E1: e1 -> e2 (stride 2), in two halves of 40 rows; E2: e2 -> e3 (stride 2).
 // e1, e2, e3 go to the host and to the next core.
 
-use crate::dpdf::{DwPw, Enc};
+use super::model::{DwPw, Enc};
 use g14d_npu::ops::conv::Dw3;
 use g14d_npu::ops::worker::Kernel;
 
@@ -414,7 +436,7 @@ pub fn enc_design(m: &Model) -> Design {
     b.w.items.push(Item::Release { fifo: 7, produce: true });
     workers.push(b.finish());
     let arenas: Vec<usize> = workers.iter().map(|w| w.1).collect();
-    eprintln!("dpdf-npu encoders arenas: {arenas:?}");
+    if super::verbose() { eprintln!("dpdf-npu encoders arenas: {arenas:?}"); }
     let arena = arenas.iter().max().unwrap().div_ceil(1024) * 1024;
     Design { fifos, links: vec![], workers: workers.into_iter().map(|w| w.0).collect(), arena, stack: 4608 }
 }
@@ -423,15 +445,16 @@ pub struct NpuEnc {
     d: Design,
     s: Session,
     pub times: Vec<f64>,
+    /// The first dispatch error; outputs are zeros from then on, and the owner should stop using this design.
+    pub fail: Option<String>,
 }
 
 impl NpuEnc {
-    pub fn open(m: &Model, dir: &Path) -> Result<NpuEnc, String> {
+    pub fn open(m: &Model, b: &Builds) -> Result<NpuEnc, String> {
         let d = enc_design(m);
-        let tc = Toolchain::discover()?;
-        let (x, i) = d.build(dir, &tc)?;
+        let (x, i) = b.get(&d)?;
         let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
-        Ok(NpuEnc { d, s, times: vec![] })
+        Ok(NpuEnc { d, s, times: vec![], fail: None })
     }
 }
 
@@ -441,7 +464,7 @@ fn get_bf16(b: &[u8], n: usize) -> Vec<f32> {
 
 impl Enc for NpuEnc {
     fn run(&mut self, erb_buf: &[f32], df_buf: &[f32]) -> ([Vec<f32>; 4], Vec<f32>, Vec<f32>) {
-        const NB: usize = crate::dpdf::NB;
+        const NB: usize = super::model::NB;
         const NDF: usize = 96;
         let buf = self.s.input(5, 0, &self.d);
         buf[..HDR].fill(0);
@@ -469,8 +492,14 @@ impl Enc for NpuEnc {
             }
         }
         let t = std::time::Instant::now();
-        self.s.run(1000).expect("NPU dispatch");
-        self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        if self.fail.is_none()
+            && let Err(e) = self.s.run(1000)
+        {
+            self.fail = Some(format!("NPU dispatch: {}", e.0));
+        }
+        if super::verbose() {
+            self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        }
         let mut e0 = Vec::with_capacity(480 * 64);
         for s in 0..10 {
             let o = self.s.output_k(1, s, &self.d);
@@ -487,6 +516,9 @@ impl Enc for NpuEnc {
 
 impl Drop for NpuEnc {
     fn drop(&mut self) {
+        if !super::verbose() {
+            return;
+        }
         let mut t = self.times.clone();
         if t.len() > 10 {
             t.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -503,7 +535,7 @@ impl Drop for NpuEnc {
 //       bf16(relu(pw(dw_k3(x2))) + skip3(e0)), mask = sig(head3(x3))                    (160 -> 480)
 //   P: convp over the last five frames of c0 (one linear per frame, accumulated), pointwise + ReLU.
 
-use crate::dpdf::{Dec, Skip as CpuSkip, Up};
+use super::model::{Dec, Skip as CpuSkip, Up};
 use g14d_npu::ops::conv::{Head3, Skip};
 
 const MSTRIP: usize = 32; // mask rows per strip
@@ -661,7 +693,7 @@ pub fn dec_design(m: &Model) -> Design {
     b.w.items.push(Item::Release { fifo: 12, produce: true });
     workers.push(b.finish());
     let arenas: Vec<usize> = workers.iter().map(|w| w.1).collect();
-    eprintln!("dpdf-npu decoder arenas: {arenas:?}");
+    if super::verbose() { eprintln!("dpdf-npu decoder arenas: {arenas:?}"); }
     let arena = arenas.iter().max().unwrap().div_ceil(1024) * 1024;
     Design { fifos, links, workers: workers.into_iter().map(|w| w.0).collect(), arena, stack: 4608 }
 }
@@ -670,16 +702,17 @@ pub struct NpuDec {
     d: Design,
     s: Session,
     pub times: Vec<f64>,
+    /// The first dispatch error; outputs are zeros from then on, and the owner should stop using this design.
+    pub fail: Option<String>,
 }
 
 #[allow(dead_code)]
 impl NpuDec {
-    pub fn open(m: &Model, dir: &Path) -> Result<NpuDec, String> {
+    pub fn open(m: &Model, b: &Builds) -> Result<NpuDec, String> {
         let d = dec_design(m);
-        let tc = Toolchain::discover()?;
-        let (x, i) = d.build(dir, &tc)?;
+        let (x, i) = b.get(&d)?;
         let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
-        Ok(NpuDec { d, s, times: vec![] })
+        Ok(NpuDec { d, s, times: vec![], fail: None })
     }
     fn put(&mut self, fifo: usize, k: usize, v: &[f32], f32: bool) {
         let buf = self.s.input(fifo, k, &self.d);
@@ -713,8 +746,14 @@ impl Dec for NpuDec {
             self.put(11, t, &c0_hist[t * 96 * 64..(t + 1) * 96 * 64], false);
         }
         let t = std::time::Instant::now();
-        self.s.run(1000).expect("NPU dispatch");
-        self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        if self.fail.is_none()
+            && let Err(e) = self.s.run(1000)
+        {
+            self.fail = Some(format!("NPU dispatch: {}", e.0));
+        }
+        if super::verbose() {
+            self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        }
         let o = self.s.output(10, &self.d);
         let mut mask: Vec<f32> = (0..480).map(|i| f32::from_le_bytes(o[4 * i..4 * i + 4].try_into().unwrap())).collect();
         mask.push(mask[478]);
@@ -726,6 +765,9 @@ impl Dec for NpuDec {
 
 impl Drop for NpuDec {
     fn drop(&mut self) {
+        if !super::verbose() {
+            return;
+        }
         let mut t = self.times.clone();
         if t.len() > 10 {
             t.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -738,11 +780,10 @@ impl Drop for NpuDec {
 // Combined designs (one dispatch each): both RNN paths side by side; mid stage + ERB decoder + convp with the mid
 // stage's d fed straight into the decoder.
 
-use crate::dpdf::{MidDec, Rnns};
+use super::model::{MidDec, Rnns};
 
-fn open_session(d: &Design, dir: &Path) -> Result<Session, String> {
-    let tc = Toolchain::discover()?;
-    let (x, i) = d.build(dir, &tc)?;
+fn open_session(d: &Design, b: &Builds) -> Result<Session, String> {
+    let (x, i) = b.get(d)?;
     Session::open(d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))
 }
 
@@ -769,15 +810,17 @@ pub struct NpuRnns {
     io: [(usize, usize); 2], // (input, output) FIFO of the erb and df paths
     reset: bool,
     pub times: Vec<f64>,
+    /// The first dispatch error; outputs are zeros from then on, and the owner should stop using this design.
+    pub fail: Option<String>,
 }
 
 impl NpuRnns {
-    pub fn open(m: &Model, dir: &Path) -> Result<NpuRnns, String> {
-        let (a, b) = (rnn_design(&m.dprnn_erb, 40), rnn_design(&m.dprnn_df, 48));
-        let (na, nb) = (a.fifos.len(), b.fifos.len());
-        let (d, base) = Design::combine(vec![a, b]);
-        let s = open_session(&d, dir)?;
-        Ok(NpuRnns { d, s, io: [(0, na - 1), (base[1], base[1] + nb - 1)], reset: true, times: vec![] })
+    pub fn open(m: &Model, b: &Builds) -> Result<NpuRnns, String> {
+        let (de, dd) = (rnn_design(&m.dprnn_erb, 40), rnn_design(&m.dprnn_df, 48));
+        let (na, nb) = (de.fifos.len(), dd.fifos.len());
+        let (d, base) = Design::combine(vec![de, dd]);
+        let s = open_session(&d, b)?;
+        Ok(NpuRnns { d, s, io: [(0, na - 1), (base[1], base[1] + nb - 1)], reset: true, times: vec![], fail: None })
     }
     pub fn reset(&mut self) {
         self.reset = true;
@@ -792,8 +835,14 @@ impl Rnns for NpuRnns {
         put_bf16(&mut self.s, &self.d, self.io[0].0, 0, xe, r);
         put_bf16(&mut self.s, &self.d, self.io[1].0, 0, xd, r);
         let t = std::time::Instant::now();
-        self.s.run(1000).expect("NPU dispatch");
-        self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        if self.fail.is_none()
+            && let Err(e) = self.s.run(1000)
+        {
+            self.fail = Some(format!("NPU dispatch: {}", e.0));
+        }
+        if super::verbose() {
+            self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        }
         for (x, (_, out)) in [xe, xd].into_iter().zip(self.io) {
             let n = x.len();
             x.copy_from_slice(&get_bf16(self.s.output(out, &self.d), n));
@@ -803,6 +852,9 @@ impl Rnns for NpuRnns {
 
 impl Drop for NpuRnns {
     fn drop(&mut self) {
+        if !super::verbose() {
+            return;
+        }
         report("rnns", &self.times);
     }
 }
@@ -813,14 +865,16 @@ pub struct NpuMidDec {
     mid: usize, // the mid stage's first FIFO
     reset: bool,
     pub times: Vec<f64>,
+    /// The first dispatch error; outputs are zeros from then on, and the owner should stop using this design.
+    pub fail: Option<String>,
 }
 
 impl NpuMidDec {
-    pub fn open(m: &Model, dir: &Path) -> Result<NpuMidDec, String> {
+    pub fn open(m: &Model, b: &Builds) -> Result<NpuMidDec, String> {
         let (mut d, base) = Design::combine(vec![dec_design(m), design(m)]);
         d.connect(base[1] + 2, 13); // the mid stage's d (W1 -> host) into the decoder's d input
-        let s = open_session(&d, dir)?;
-        Ok(NpuMidDec { d, s, mid: base[1] - 1, reset: true, times: vec![] })
+        let s = open_session(&d, b)?;
+        Ok(NpuMidDec { d, s, mid: base[1] - 1, reset: true, times: vec![], fail: None })
     }
     pub fn reset(&mut self) {
         self.reset = true;
@@ -852,8 +906,14 @@ impl MidDec for NpuMidDec {
             put_bf16(s, d, b + 11, t, &c0_hist[t * 96 * 64..(t + 1) * 96 * 64], false);
         }
         let t = std::time::Instant::now();
-        s.run(1000).expect("NPU dispatch");
-        self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        if self.fail.is_none()
+            && let Err(e) = s.run(1000)
+        {
+            self.fail = Some(format!("NPU dispatch: {}", e.0));
+        }
+        if super::verbose() {
+            self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        }
         let f32s = |o: &[u8]| -> Vec<f32> { o.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect() };
         let c = f32s(s.output(mid + 3, d));
         let coefs = (0..960).map(|i| c[(i / 60) * 64 + i % 60]).collect();
@@ -867,6 +927,9 @@ impl MidDec for NpuMidDec {
 
 impl Drop for NpuMidDec {
     fn drop(&mut self) {
+        if !super::verbose() {
+            return;
+        }
         report("mid+dec", &self.times);
     }
 }

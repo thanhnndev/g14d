@@ -127,8 +127,8 @@ pub fn vorbis(n: usize) -> Vec<f32> {
 pub enum Backend {
     Ort(Session),
     Rs(crate::onnx_run::Graph),
-    /// The layer-by-layer Rust model (`dpdf.rs`), the NPU port's structure.
-    St(Box<crate::dpdf::Model>, Box<crate::dpdf::State>, Box<crate::dpdf::State>, Option<Box<NpuParts>>),
+    /// The shipping engine (`g14d_denoise::dpdf`): the layer-by-layer Rust model, optionally on the NPU.
+    St(Box<g14d_denoise::dpdf::Dpdfnet>),
 }
 
 pub struct Dpdfnet {
@@ -143,25 +143,17 @@ pub struct Dpdfnet {
     spec: Vec<f32>,
 }
 
-/// The parts of DPDFNet2 that run on the NPU.
-pub struct NpuParts {
-    pub enc: crate::dpdf_npu::NpuEnc,
-    pub rnns: crate::dpdf_npu::NpuRnns,
-    pub mid_dec: crate::dpdf_npu::NpuMidDec,
-}
-
 impl Dpdfnet {
     pub fn new(model: &str) -> Dpdfnet {
         Self::with(model, false)
     }
     /// `rs`: run the graph with the plain-Rust interpreter instead of ONNX Runtime.
     pub fn structured(model: &str, bf16: bool) -> Dpdfnet {
-        let mut d = Self::with(model, true);
-        if let Backend::Rs(g) = &d.s {
-            let m = crate::dpdf::Model::load(&if bf16 { g.weights_bf16() } else { g.clone() });
-            let st = m.state(&d.init[..481], &d.init[481..577]);
-            d.s = Backend::St(Box::new(m), Box::new(st.clone()), Box::new(st), None);
-        }
+        let mut d = Self::with(model, false);
+        let b = std::fs::read(crate::onnx::models_dir().join(model)).unwrap();
+        let g = g14d_denoise::onnx::Graph::load(&b).unwrap();
+        let e = g14d_denoise::dpdf::Dpdfnet::from_graph(&if bf16 { g.weights_bf16() } else { g }).unwrap();
+        d.s = Backend::St(Box::new(e));
         d
     }
     /// The structured model (bf16) with its embedding GRU and decoder heads on the NPU (`dpdf_npu`).
@@ -170,12 +162,10 @@ impl Dpdfnet {
         crate::dpdf::BF16_ACT.store(true, std::sync::atomic::Ordering::Relaxed);
         crate::dpdf::BF16_STORE.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut d = Self::structured(model, true);
-        if let Backend::St(m, _, _, parts) = &mut d.s {
-            let t = std::env::temp_dir();
-            let enc = crate::dpdf_npu::NpuEnc::open(m, &t.join("g14d-dpdf-enc")).expect("NPU encoders");
-            let rnns = crate::dpdf_npu::NpuRnns::open(m, &t.join("g14d-dpdf-rnns")).expect("NPU RNNs");
-            let mid_dec = crate::dpdf_npu::NpuMidDec::open(m, &t.join("g14d-dpdf-middec")).expect("NPU mid + decoder");
-            *parts = Some(Box::new(NpuParts { enc, rnns, mid_dec }));
+        if let Backend::St(e) = &mut d.s {
+            let tc = g14d_npu::toolchain::Toolchain::discover().expect("NPU toolchain");
+            let cache = std::env::temp_dir().join("g14d-dpdf-cache");
+            e.open_npu(&g14d_denoise::dpdf::Builds { cache: &cache, tc: Some(&tc) }).expect("NPU designs");
         }
         d
     }
@@ -255,18 +245,9 @@ impl Denoiser for Dpdfnet {
                 self.spec.copy_from_slice(o["spec_e"].f());
                 self.state.copy_from_slice(o["state_out"].f());
             }
-            Backend::St(m, st, _, parts) => {
-                let hooks = match parts.as_deref_mut() {
-                    Some(p) => crate::dpdf::Hooks {
-                        enc: Some(&mut p.enc),
-                        rnns: Some(&mut p.rnns),
-                        mid_dec: Some(&mut p.mid_dec),
-                        ..Default::default()
-                    },
-                    None => crate::dpdf::Hooks::default(),
-                };
-                let o = m.hop_mid(st, &self.spec, hooks);
-                self.spec.copy_from_slice(&o);
+            Backend::St(e) => {
+                e.hop(input, out).expect("NPU hop");
+                return;
             }
         }
         self.stft.irfft(&self.spec, &mut self.frame);
@@ -278,12 +259,8 @@ impl Denoiser for Dpdfnet {
         self.ola[HOP..].fill(0.0);
     }
     fn reset(&mut self) {
-        if let Backend::St(_, st, init, parts) = &mut self.s {
-            **st = (**init).clone();
-            if let Some(p) = parts {
-                p.rnns.reset();
-                p.mid_dec.reset();
-            }
+        if let Backend::St(e) = &mut self.s {
+            e.reset();
         }
         self.state.copy_from_slice(&self.init);
         self.buf.fill(0.0);

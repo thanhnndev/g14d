@@ -16,6 +16,34 @@ pub fn kernel_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("kernels")
 }
 
+/// Every kernel source and header, embedded: an installed binary builds (and keys its build cache) from these, not
+/// from the source tree.
+pub const KERNEL_SOURCES: &[(&str, &str)] = &[
+    ("dw3_bf16.cc", include_str!("../../kernels/dw3_bf16.cc")),
+    ("ew_bf16.cc", include_str!("../../kernels/ew_bf16.cc")),
+    ("f32_exact.h", include_str!("../../kernels/f32_exact.h")),
+    ("gru_bf16.cc", include_str!("../../kernels/gru_bf16.cc")),
+    ("gru_gates_bf16.cc", include_str!("../../kernels/gru_gates_bf16.cc")),
+    ("gru_seq_bf16.cc", include_str!("../../kernels/gru_seq_bf16.cc")),
+    ("head3_bf16.cc", include_str!("../../kernels/head3_bf16.cc")),
+    ("io.cc", include_str!("../../kernels/io.cc")),
+    ("linear_bf16.cc", include_str!("../../kernels/linear_bf16.cc")),
+    ("ln_res_bf16.cc", include_str!("../../kernels/ln_res_bf16.cc")),
+    ("ops_common.h", include_str!("../../kernels/ops_common.h")),
+    ("pos_linear_bf16.cc", include_str!("../../kernels/pos_linear_bf16.cc")),
+    ("skip_bf16.cc", include_str!("../../kernels/skip_bf16.cc")),
+    ("state.cc", include_str!("../../kernels/state.cc")),
+];
+
+/// Write [`KERNEL_SOURCES`] into `dir` (quoted includes resolve next to each source).
+pub fn write_kernel_sources(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for (name, text) in KERNEL_SOURCES {
+        std::fs::write(dir.join(name), text)?;
+    }
+    Ok(())
+}
+
 /// f32 → bf16 bits, round to nearest even (what the core's f32 → bf16 conversion does).
 pub fn bf16(x: f32) -> u16 {
     let b = x.to_bits();

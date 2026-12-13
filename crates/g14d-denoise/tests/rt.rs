@@ -1,0 +1,157 @@
+//! `rt::Threaded` against the plain model: paced blocks of several sizes in, the same samples out (shifted by the
+//! reported latency), with no late hops. Needs the model file (`G14D_MIC_MODEL`, else the bench's copy); skipped
+//! without it.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+use g14d_denoise::dpdf::{Dpdfnet, FRAME, LATENCY};
+use g14d_denoise::rt::{Active, Config, Engine, Threaded};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+fn model() -> Option<PathBuf> {
+    let p = std::env::var_os("G14D_MIC_MODEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/mic/data/models/dpdfnet/dpdfnet2_48khz_hr.onnx"));
+    p.is_file().then_some(p)
+}
+
+fn signal(n: usize) -> Vec<f32> {
+    // a voiced-like tone with harmonics plus pseudo-random noise
+    let mut r = 0x1234_5678u32;
+    (0..n)
+        .map(|i| {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            let t = i as f32 / 48_000.0;
+            let v = (0..5).map(|h| (2.0 * std::f32::consts::PI * 180.0 * (h + 1) as f32 * t).sin() / (h + 1) as f32).sum::<f32>();
+            0.1 * v * (1.0 + (2.0 * std::f32::consts::PI * 3.0 * t).sin()) + 0.02 * (r as f32 / u32::MAX as f32 - 0.5)
+        })
+        .collect()
+}
+
+fn check(block: usize) {
+    let Some(path) = model() else {
+        eprintln!("skipped: no model file");
+        return;
+    };
+    let secs = 3;
+    let x = signal(48_000 * secs);
+    // reference: the model hop by hop
+    let mut m = Dpdfnet::load(&path).unwrap();
+    let mut refy = vec![0f32; x.len()];
+    for (a, b) in x.as_chunks::<FRAME>().0.iter().zip(refy.chunks_exact_mut(FRAME)) {
+        m.hop(a, b).unwrap();
+    }
+    let (_, cache) = Config::default_paths();
+    let mut t = Threaded::new(Config { model: path, npu_cache: cache, engine: Engine::Cpu, enabled: true, strength: 1.0 });
+    // wait for the worker to load the model
+    let t0 = Instant::now();
+    while t.status().active() != Active::Cpu {
+        assert!(t0.elapsed() < Duration::from_secs(10), "worker did not start: {}", t.status().error());
+        let mut o = vec![0f32; block];
+        t.run(&vec![0f32; block], &mut o);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // restart the stream so sample 0 of `x` is sample 0 of a fresh model state: a larger block restarts it
+    let block_r = block + 1;
+    let mut y = vec![0f32; x.len()];
+    let start = Instant::now();
+    let mut pos = 0;
+    let late0 = t.status().late_hops();
+    while pos < x.len() {
+        let n = block_r.min(x.len() - pos);
+        t.run(&x[pos..pos + n], &mut y[pos..pos + n]);
+        pos += n;
+        // pace like a sound card
+        let due = start + Duration::from_secs_f64(pos as f64 / 48_000.0);
+        if let Some(d) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(d);
+        }
+    }
+    let late = t.status().late_hops() - late0;
+    let lat = t.latency();
+    assert_eq!(lat, Threaded::latency_for(block_r));
+    assert!(lat > LATENCY);
+    let extra = lat - LATENCY;
+    // y[i] = refy[i - extra] once the stream is running
+    let mut worst = 0f32;
+    for i in extra + 4 * FRAME..x.len() {
+        worst = worst.max((y[i] - refy[i - extra]).abs());
+    }
+    eprintln!("block {block_r}: latency {lat} samples, late hops {late}, max |threaded - model| {worst:e}");
+    assert_eq!(late, 0, "late hops");
+    assert!(worst < 1e-6, "output differs from the model: {worst}");
+}
+
+#[test]
+fn threaded_matches_model_small_blocks() {
+    check(255);
+}
+
+#[test]
+fn threaded_matches_model_large_blocks() {
+    check(1023);
+}
+
+/// The NPU engine through `Threaded`, paced with PipeWire's default quantum: no late hops, output close to the f32
+/// model (bf16 on the NPU). Needs prebuilt designs in `G14D_NPU_CACHE`; skipped otherwise.
+#[cfg(feature = "npu")]
+#[test]
+fn threaded_npu_keeps_up() {
+    let (Some(path), Some(cache)) = (model(), std::env::var_os("G14D_NPU_CACHE").map(PathBuf::from)) else {
+        eprintln!("skipped: no model file or G14D_NPU_CACHE");
+        return;
+    };
+    let block = 1024;
+    let x = signal(48_000 * 5);
+    let mut m = Dpdfnet::load(&path).unwrap();
+    let mut f32y = vec![0f32; x.len()];
+    for (a, b) in x.as_chunks::<FRAME>().0.iter().zip(f32y.chunks_exact_mut(FRAME)) {
+        m.hop(a, b).unwrap();
+    }
+    // the same model on the NPU, hop by hop
+    m.open_npu(&g14d_denoise::dpdf::Builds { cache: &cache, tc: None }).unwrap();
+    let mut refy = vec![0f32; x.len()];
+    for (a, b) in x.as_chunks::<FRAME>().0.iter().zip(refy.chunks_exact_mut(FRAME)) {
+        m.hop(a, b).unwrap();
+    }
+    drop(m);
+    let snr = |a: &[f32], b: &[f32]| {
+        let (e, s) = a.iter().zip(b).fold((0f64, 0f64), |(e, s), (x, y)| (e + ((x - y) as f64).powi(2), s + (*y as f64).powi(2)));
+        10.0 * (s / e).log10()
+    };
+    eprintln!("offline: NPU vs f32 model {:.1} dB", snr(&refy, &f32y));
+    let mut t = Threaded::new(Config { model: path, npu_cache: cache, engine: Engine::Npu, enabled: true, strength: 1.0 });
+    let t0 = Instant::now();
+    while t.status().active() != Active::Npu {
+        assert!(t0.elapsed() < Duration::from_secs(20), "NPU did not start: {:?} {}", t.status().active(), t.status().error());
+        let mut o = vec![0f32; 256];
+        t.run(&[0f32; 256], &mut o);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut y = vec![0f32; x.len()];
+    let start = Instant::now();
+    let late0 = t.status().late_hops();
+    let mut pos = 0;
+    while pos < x.len() {
+        let n = block.min(x.len() - pos);
+        t.run(&x[pos..pos + n], &mut y[pos..pos + n]);
+        pos += n;
+        let due = start + Duration::from_secs_f64(pos as f64 / 48_000.0);
+        if let Some(d) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(d);
+        }
+    }
+    let late = t.status().late_hops() - late0;
+    let extra = t.latency() - LATENCY;
+    let (mut e, mut s) = (0f64, 0f64);
+    for i in extra + 8 * FRAME..x.len() {
+        e += ((y[i] - refy[i - extra]) as f64).powi(2);
+        s += (refy[i - extra] as f64).powi(2);
+    }
+    let snr = 10.0 * (s / e).log10();
+    eprintln!("NPU via Threaded: late hops {late}, vs the NPU model offline {snr:.1} dB, error '{}'", t.status().error());
+    assert_eq!(t.status().active(), Active::Npu);
+    assert_eq!(late, 0);
+    assert!(snr > 60.0, "{snr}");
+}

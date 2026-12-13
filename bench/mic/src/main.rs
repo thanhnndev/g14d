@@ -15,11 +15,10 @@ mod onnx_engines;
 #[path = "../../npu/src/onnx_pb.rs"]
 #[allow(dead_code)]
 mod onnx_pb;
-#[path = "../../npu/src/dpdf.rs"]
-#[allow(dead_code)]
-mod dpdf;
-#[path = "../../npu/src/dpdf_npu.rs"]
-mod dpdf_npu;
+/// The DPDFNet2 model and its NPU designs live in the shipping crate.
+mod dpdf {
+    pub use g14d_denoise::dpdf::model::*;
+}
 #[path = "../../npu/src/onnx_run.rs"]
 #[allow(dead_code)]
 mod onnx_run;

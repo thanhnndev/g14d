@@ -673,6 +673,26 @@ noctalia starts verification at lock time only for fingerprints: it talks to fpr
 (`net.reactivated.Fprint`: `GetDefaultDevice`, `Claim`, `VerifyStart`, `VerifyStatus` `verify-match` /
 `verify-no-match`). This machine has neither fprintd nor a fingerprint reader.
 
+Ways to start the face at lock time on noctalia (checked 2026-12-13, noctalia 5.7, greeter 1.7.2):
+
+| Way | What it needs | Verdict |
+|---|---|---|
+| **logind `Unlock`** | noctalia sets `LockedHint` on its logind session when it locks and unlocks on the session's `Unlock` signal (it ignores one not sent by logind). `g14d-faced` (root) watches `LockedHint`, runs the face while it is true, and on a match calls `org.freedesktop.login1.Session.Unlock` | **chosen**: hands-free, no change to noctalia, nothing faked; also covers resume from suspend |
+| fake fprintd (`net.reactivated.Fprint`) | the service answers `VerifyStart` with `verify-match` | works but pretends to be a fingerprint reader to every app; the lock screen would talk about fingers |
+| empty Enter | noctalia submits an empty password → PAM → `pam_g14face` | one key press; not tested whether noctalia submits an empty field |
+| patch noctalia (MIT) to start PAM when it locks | an upstream change | right fix long term; out of our hands |
+| another locker (hyprlock starts PAM at once) | swap the lock screen | loses the noctalia look |
+| virtual keyboard presses Enter | `zwp_virtual_keyboard` into the lock surface | hack; a compositor may refuse input while locked |
+
+Measured: the user's own process may call `Unlock` on their own session without polkit (logind lets a session's owner
+lock and unlock it), and logind then emits the signal. So the logind path adds no new power: any process of the user can
+already unlock noctalia this way. Only the root service will do it, and only after a live face match for the session's owner.
+
+The greeter (`noctalia-greeter` on greetd, PAM service `greetd`) sends `create_session` and the password together on
+Enter, so the same limit applies there. Its `auth.allow_empty_password` setting would let Enter on an empty field reach
+the face. At login the face cannot unlock the GNOME keyring (it needs the password), which is stage 2 (TPM-sealed keyring
+password); until then login keeps the password.
+
 Not measured yet:
 - False accepts: there are no other people's faces to test against, so the default threshold 0.5 is not
   validated. The scores of the right person reached 0.67–0.90.

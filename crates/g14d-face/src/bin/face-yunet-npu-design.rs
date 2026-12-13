@@ -2,7 +2,7 @@
 //! aiecc via g14d_npu::toolchain, no Python), params.bin, meta.txt, mask.bin, and test vectors (input_<k>.bin
 //! im2col in NPU layout, expect_<k>.bin the three head tensors as the NPU writes them). Run it with
 //! `face-npu-run <outdir>`. Calibration is face-yunet-quant's (first half of the lit frames, clip 1e-4).
-//! Usage: face-yunet-npu-design <yunet_2023mar.onnx> <frames.raw> <outdir> [scale=2] [layers|all] [group=1]
+//! Usage: face-yunet-npu-design <face_detection_yunet_2026may.onnx> <frames.raw> <outdir> [scale=2] [layers|all] [group=1]
 //! group: layers per device (one column each), see npu::mlir_grouped; `flow` = one dataflow device (npu_flow).
 //! G14D_FLOW_SKIP="t:depth,..." sets the memtile hold depth of the up-add skip inputs; G14D_FLOW_TARGET the device.
 //! Test vectors contain face data: keep <outdir> private.

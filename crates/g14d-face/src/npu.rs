@@ -518,6 +518,198 @@ fn layer_parts(i: usize, l: &Layer, sz: &Sizes, col: Option<usize>) -> (String, 
     (dev, s)
 }
 
+/// A pw or dw layer split by output rows over `k` cores, one per column (`npu2_<k>col`): each core runs every block
+/// on its rows, so DMA and compute both spread over `k` shims and cores. The params stream once, broadcast to all
+/// cores. Other kinds, and layers with fewer rows than `k`, use fewer cores.
+/// Open bug: stride-1 dw layers with several channel blocks (SFace L9, L13) hang with the real kernel (not with
+/// `KERNEL_NOP`); all other SFace layers are bit-exact split over 4 columns. Research only (`G14D_NPU_SPLIT=k`).
+fn layer_parts_split(i: usize, l: &Layer, sz: &Sizes, k: usize) -> (String, String) {
+    let sym = l.symbol(i);
+    let (wpi, wpo) = (wp(l.w), wp(l.wo()));
+    let nb = l.blocks();
+    let blk = l.block_prm();
+    let (h, ho) = (l.h, l.ho());
+    let k = k.min(ho);
+    let parts: Vec<(usize, usize)> = (0..k).map(|j| (ho * j / k, ho * (j + 1) / k)).collect();
+    let (c_in, c_out) = (l.cin(), l.cout());
+    let (a_el, o_el, a_depth) = match l.kind {
+        Kind::Pw { ic, ob, .. } => (ic * wpi, ob * wpo, 2),
+        Kind::Dw { cb, .. } => (cb * wpi, cb * wpo, 3),
+        _ => unreachable!(),
+    };
+    let a_t = format!("memref<{a_el}xi8>");
+    let o_t = format!("memref<{o_el}xi8>");
+    let p_t = format!("memref<{blk}xi8>");
+    let sig = match l.kind {
+        Kind::Pw { .. } => format!("{a_t}, {p_t}, {o_t}, i32"),
+        _ => format!("{a_t}, {a_t}, {a_t}, {p_t}, {o_t}, i32, i32"),
+    };
+    let mut s = String::new();
+    let _ = writeln!(s, "    %shim_p{i} = aie.logical_tile<ShimNOCTile>(0, ?)");
+    for j in 0..k {
+        let _ = writeln!(s, "    %core{i}_{j} = aie.logical_tile<CoreTile>({j}, ?)");
+        let _ = writeln!(s, "    %shim_i{i}_{j} = aie.logical_tile<ShimNOCTile>({j}, ?)");
+        let _ = writeln!(s, "    %shim_o{i}_{j} = aie.logical_tile<ShimNOCTile>({j}, ?)");
+        let _ = writeln!(s, "    aie.objectfifo @act{i}_{j}(%shim_i{i}_{j}, {{%core{i}_{j}}}, {a_depth} : i32) : !aie.objectfifo<{a_t}>");
+        let _ = writeln!(s, "    aie.objectfifo @out{i}_{j}(%core{i}_{j}, {{%shim_o{i}_{j}}}, 2 : i32) : !aie.objectfifo<{o_t}>");
+    }
+    let each = false; // one params stream per core instead of a broadcast (tried while chasing the dw hang)
+    if each {
+        for j in 0..k {
+            let _ = writeln!(s, "    aie.objectfifo @prm{i}_{j}(%shim_i{i}_{j}, {{%core{i}_{j}}}, 1 : i32) : !aie.objectfifo<{p_t}>");
+        }
+    } else {
+        let cores: Vec<String> = (0..k).map(|j| format!("%core{i}_{j}")).collect();
+        let _ = writeln!(s, "    aie.objectfifo @prm{i}(%shim_p{i}, {{{}}}, 1 : i32) : !aie.objectfifo<{p_t}>", cores.join(", "));
+    }
+    let prm = |j: usize| if each { format!("prm{i}_{j}") } else { format!("prm{i}") };
+    let _ = writeln!(s, "    func.func private @{sym}({sig}) attributes {{link_with = \"{sym}.o\"}}");
+    for (j, &(a, b)) in parts.iter().enumerate() {
+        let n = b - a;
+        let act = format!("act{i}_{j}");
+        let out = format!("out{i}_{j}");
+        let _ = write!(s, "    %cp{i}_{j} = aie.core(%core{i}_{j}) {{\n");
+        s += "      %c0 = arith.constant 0 : index\n      %c1 = arith.constant 1 : index\n";
+        let _ = writeln!(s, "      %nb = arith.constant {nb} : index\n      %sh = arith.constant {} : i32", l.shift);
+        s += "      scf.while : () -> () {\n        %true = arith.constant true\n        scf.condition(%true)\n      } do {\n";
+        s += "        scf.for %b = %c0 to %nb step %c1 {\n";
+        let _ = writeln!(s, "          %p = aie.objectfifo.acquire @{}(Consume, 1) : {p_t}", prm(j));
+        match l.kind {
+            Kind::Pw { .. } => {
+                let _ = writeln!(s, "          %h = arith.constant {n} : index");
+                s += "          scf.for %r = %c0 to %h step %c1 {\n";
+                let _ = writeln!(s, "            %a = aie.objectfifo.acquire @{act}(Consume, 1) : {a_t}");
+                let _ = writeln!(s, "            %o = aie.objectfifo.acquire @{out}(Produce, 1) : {o_t}");
+                let _ = writeln!(s, "            func.call @{sym}(%a, %p, %o, %sh) : ({sig}) -> ()");
+                let _ = writeln!(s, "            aie.objectfifo.release @{act}(Consume, 1)\n            aie.objectfifo.release @{out}(Produce, 1)");
+                s += "          }\n";
+            }
+            Kind::Dw { stride, .. } => {
+                let (top, bottom) = (a == 0, stride == 1 && b == ho);
+                let mut q = 0;
+                let mut call = |s: &mut String, n_rows: usize, flags: u32, release: usize| {
+                    let names: Vec<String> = (0..n_rows).map(|r| format!("%x{q}_{r}")).collect();
+                    let (t, m, bo) = match (n_rows, flags) {
+                        (2, 1) => (&names[0], &names[0], &names[1]),
+                        (2, _) => (&names[0], &names[1], &names[1]),
+                        _ => (&names[0], &names[1], &names[2]),
+                    };
+                    let _ = writeln!(s, "            {} = aie.objectfifo.acquire @{act}(Consume, {n_rows}) : {}", names.join(", "), vec![a_t.as_str(); n_rows].join(", "));
+                    let _ = writeln!(s, "            %o{q} = aie.objectfifo.acquire @{out}(Produce, 1) : {o_t}");
+                    let _ = writeln!(s, "            %f{q} = arith.constant {flags} : i32");
+                    let _ = writeln!(s, "            func.call @{sym}({t}, {m}, {bo}, %p, %o{q}, %sh, %f{q}) : ({sig}) -> ()");
+                    let _ = writeln!(s, "            aie.objectfifo.release @{out}(Produce, 1)");
+                    if release > 0 {
+                        let _ = writeln!(s, "            aie.objectfifo.release @{act}(Consume, {release})");
+                    }
+                    q += 1;
+                };
+                let mut left = n;
+                if top {
+                    s += "          scf.execute_region {\n";
+                    call(&mut s, 2, 1, if stride == 2 { 1 } else { 0 });
+                    s += "            scf.yield\n          }\n";
+                    left -= 1;
+                }
+                let mid = left - if bottom { 1 } else { 0 };
+                if mid > 0 {
+                    let _ = writeln!(s, "          %rows = arith.constant {mid} : index");
+                    s += "          scf.for %r = %c0 to %rows step %c1 {\n";
+                    call(&mut s, 3, 0, stride);
+                    s += "          }\n";
+                }
+                s += "          scf.execute_region {\n";
+                if bottom {
+                    call(&mut s, 2, 2, 2);
+                } else {
+                    // rows still held: 2 (stride 1) or 1 (stride 2)
+                    let _ = writeln!(s, "            aie.objectfifo.release @{act}(Consume, {})", 3 - stride);
+                }
+                s += "            scf.yield\n          }\n";
+            }
+            _ => unreachable!(),
+        }
+        let _ = writeln!(s, "          aie.objectfifo.release @{}(Consume, 1)", prm(j));
+        s += "        }\n        scf.yield\n      }\n      aie.end\n    } ";
+        s += &g14d_npu::mlir::core_attrs(&[("stack_size", 4096)]);
+        s += "\n";
+    }
+    let dev = s;
+    let mut s = String::new();
+    let attrs = |d: &Dims, token: bool| {
+        let mut v = Vec::new();
+        if token {
+            v.push("issue_token = true".to_string());
+        }
+        if d.0[0] > 1 {
+            v.push(format!("repeat_count = {} : i32", d.0[0] - 1));
+        }
+        if v.is_empty() { String::new() } else { format!(" {{{}}}", v.join(", ")) }
+    };
+    let pnames: Vec<String> = if each { (0..k).map(|j| format!("prm{i}_{j}")).collect() } else { vec![format!("prm{i}")] };
+    for (q, name) in pnames.iter().enumerate() {
+        let _ = writeln!(
+            s,
+            "      %t{i}_p{q} = aiex.dma_configure_task_for @{name} {{\n        {}\n        aie.end\n      }}\n      aiex.dma_start_task(%t{i}_p{q})",
+            bd("%prm", sz.params, l.prm_off, contiguous(l.prm_len, 1))
+        );
+    }
+    let src = *l.src.last().unwrap();
+    let (iarg, itotal) = sz.arg(src.buf);
+    let (oarg, ototal) = sz.arg(l.dst.buf);
+    for (j, &(a, b)) in parts.iter().enumerate() {
+        let n = b - a;
+        // input rows of this part
+        let (ia, ib) = match l.kind {
+            Kind::Pw { .. } => (a, b),
+            Kind::Dw { stride: 1, .. } => (a.saturating_sub(1), (b + 1).min(h)),
+            _ => (if a == 0 { 0 } else { 2 * a - 1 }, 2 * b),
+        };
+        let (in_bd, out_bd): (Dims, Dims) = match l.kind {
+            Kind::Pw { oc, ob, .. } => {
+                let out = if nb == 1 { contiguous(n * oc * wpo, 1) } else { ([nb, n, ob / 8, wpo * 8], [ob * wpo, oc * wpo, wpo * 8, 1]) };
+                (contiguous((ib - ia) * c_in * wpi, nb), out)
+            }
+            Kind::Dw { cb, .. } => (blocked(nb, ib - ia, c_in, cb, wpi), blocked(nb, n, c_out, cb, wpo)),
+            _ => unreachable!(),
+        };
+        let _ = writeln!(s, "      %t{i}_a{j} = aiex.dma_configure_task_for @act{i}_{j} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%t{i}_a{j})", bd(iarg, itotal, src.off + ia * c_in * wpi, in_bd), attrs(&in_bd, false));
+        let _ = writeln!(s, "      %t{i}_o{j} = aiex.dma_configure_task_for @out{i}_{j} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%t{i}_o{j})", bd(oarg, ototal, l.dst.off + a * c_out * wpo, out_bd), attrs(&out_bd, true));
+    }
+    for j in 0..k {
+        let _ = writeln!(s, "      aiex.dma_await_task(%t{i}_o{j})");
+    }
+    for j in 0..k {
+        let _ = writeln!(s, "      aiex.dma_free_task(%t{i}_a{j})\n      aiex.dma_free_task(%t{i}_o{j})");
+    }
+    for q in 0..pnames.len() {
+        let _ = writeln!(s, "      aiex.dma_free_task(%t{i}_p{q})");
+    }
+    (dev, s)
+}
+
+/// Every layer on its own device of `k` columns ([`layer_parts_split`]), chained.
+pub fn mlir_split(p: &Plan, k: usize) -> String {
+    let sz = p.sizes();
+    let target = if k == 8 { "npu2".to_string() } else { format!("npu2_{k}col") };
+    let types = [memref(sz.input, "i8"), memref(sz.params, "i8"), memref(sz.out, "i8"), memref(sz.scratch, "i8")];
+    let mut chain = Chain::new();
+    for (i, l) in p.layers.iter().enumerate() {
+        let (dev, seq) = match l.kind {
+            Kind::Pw { .. } | Kind::Dw { .. } if k > 1 => layer_parts_split(i, l, &sz, k),
+            _ => layer_parts(i, l, &sz, None),
+        };
+        let device = format!(
+            "  aie.device({target}) @g{i} {{\n{dev}    aie.runtime_sequence @s{i}(%in: {}, %prm: {}, %out: {}, %scr: {}) {{\n{seq}    }}\n  }}\n",
+            types[0], types[1], types[2], types[3]
+        );
+        chain.stage(&format!("g{i}"), &format!("s{i}"), &device, &["%in", "%prm", "%out", "%scr"], &types);
+    }
+    let names = ["%in", "%prm", "%out", "%scr"];
+    let params: Vec<(&str, String)> = names.iter().zip(types).map(|(n, t)| (*n, t)).collect();
+    chain.module("main", &target, &params)
+}
+
 impl Plan {
     pub fn sizes(&self) -> Sizes {
         Sizes { input: self.in_bytes, params: self.params.len(), out: self.out_bytes, scratch: self.scratch_bytes.max(64) }
@@ -548,7 +740,26 @@ pub fn mlir_grouped(p: &Plan, group: usize) -> String {
     }
     let names = ["%in", "%prm", "%out", "%scr"];
     let params: Vec<(&str, String)> = names.iter().zip(types).map(|(n, t)| (*n, t)).collect();
-    chain.module("main", &target, &params)
+    let mut m = chain.module("main", &target, &params);
+    // research hook: G14D_NPU_REPEAT=cfg:k repeats the first stage's configure block k times; run:k repeats its run
+    // k times inside one configure
+    if let Ok(r) = std::env::var("G14D_NPU_REPEAT") {
+        let (mode, k) = r.split_once(':').unwrap();
+        let k: usize = k.parse().unwrap();
+        let start = m.find("      aiex.configure @g0 {").unwrap();
+        let end = start + m[start..].find("\n      }\n").unwrap() + "\n      }\n".len();
+        let block = m[start..end].to_string();
+        let new = if mode == "cfg" {
+            block.repeat(k)
+        } else {
+            let run_start = block.find("        aiex.run").unwrap();
+            let run_end = run_start + block[run_start..].find('\n').unwrap() + 1;
+            let run = &block[run_start..run_end];
+            format!("{}{}{}", &block[..run_start], run.repeat(k), &block[run_end..])
+        };
+        m.replace_range(start..end, &new);
+    }
+    m
 }
 
 /// One layer per stage (`npu2_1col`).
@@ -569,7 +780,11 @@ pub fn build(p: &Plan, dir: &Path, tc: &Toolchain) -> Result<PathBuf, String> {
 /// [`build`] with `group` layers per device ([`mlir_grouped`]).
 pub fn build_grouped(p: &Plan, dir: &Path, tc: &Toolchain, group: usize) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("design.mlir"), mlir_grouped(p, group)).map_err(|e| e.to_string())?;
+    let text = match std::env::var("G14D_NPU_SPLIT").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(k) => mlir_split(p, k),
+        None => mlir_grouped(p, group),
+    };
+    std::fs::write(dir.join("design.mlir"), text).map_err(|e| e.to_string())?;
     std::thread::scope(|s| {
         let jobs: Vec<_> = p
             .layers

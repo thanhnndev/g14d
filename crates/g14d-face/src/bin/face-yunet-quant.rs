@@ -1,5 +1,5 @@
 //! Research bench: YuNet int8 (the NPU arithmetic, `qyunet`) against fp32, on IR frames.
-//! Usage: face-yunet-quant <yunet_2023mar.onnx> <sface.onnx> <frames.raw> [scale=2] [clip=1e-4]
+//! Usage: face-yunet-quant <face_detection_yunet_2026may.onnx> <sface.onnx> <frames.raw> [scale=2] [clip=1e-4]
 //! Lit frames: the first half calibrates, the second half is the test set. Per test frame: does int8 find the same
 //! face as fp32 (score ≥ 0.6), box IoU, worst landmark error in frame pixels, and the SFace cosine between the crop
 //! aligned with fp32 landmarks and the crop aligned with int8 landmarks (1.0 = alignment unchanged).

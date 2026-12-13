@@ -109,8 +109,9 @@ fallback when the NPU stack is missing or broken, not the end state. ONNX on the
 SDK ([npu-onnx.md](npu-onnx.md)), so the work is split so that nothing has to be redone when it unblocks:
 
 - **Models.** Both shortlisted models are small plain CNNs (conv / BN / PReLU / pooling), the class the Vitis AI EP
-  compiles for XDNA2 (INT8 or BF16 CNNs). Use **static input shapes** for the NPU: YuNet `2023mar` (fixed shape) rather
-  than `2026may` (dynamic H×W), at one fixed size (e.g. 640×400 or a 320-wide downscale), and SFace at 112×112, batch 1.
+  compiles for XDNA2 (INT8 or BF16 CNNs). Use **static input shapes** for the NPU: one fixed size per model (YuNet at a
+  320-wide downscale, SFace at 112×112, batch 1). The design fixes the shape, so YuNet `2026may` (dynamic H×W in the
+  ONNX) works as well as `2023mar`; they have the same 53 conv weights, bit for bit (checked 2026-12-13).
 - **Quantisation.** The zoo's `_int8` files are ONNX Runtime dynamic/static-quantised for CPU; whether the Vitis AI EP
   accepts them as-is or needs its own QDQ quantisation (AMD Quark, calibrated on IR frames from this camera) is to be
   checked with the SDK. Calibration frames are taken at runtime and never stored in the repo.
@@ -375,6 +376,30 @@ The best fix is what mlir-aie's own MobileNet / YOLO26n examples do: one device 
 A dataflow design does not fit as is, because its pw weights (up to 1024×1024 int8) exceed core memory. Its lever is
 splitting each layer over several cores or columns, with weights streamed through memtiles.
 
+#### Measured: what a stage switch costs, and the aiecc flags that remove most of it (2026-12-13)
+
+**Identical stages are about free.** The same 1-column device can be configured 8 or 16 times in a row, or run 8 or
+16 times inside one configure. Either way, each extra run of a YuNet layer (no compute) costs about 25 µs, which is
+its DMA. A switch to a *different* device costs about 85 µs more, although its PDI is only about 2 KB. So the cost is
+the firmware's PDI load and reset, not the size of the configuration. (An `expand_mode` attribute on
+`aiex.configure` is ignored: the ELFs are identical.)
+
+**aiecc can lower the switches itself.** All bit-exact; p50 of 300 runs, input and output sync included:
+
+| aiecc flags | 8 YuNet layers, no compute | 8 YuNet layers | SFace, 27 layers |
+|---|---|---|---|
+| (none) | 927 µs | 1457 µs | 6.96 ms |
+| `--expand-load-pdis` | 503 µs | 1016 µs | |
+| `--load-pdi-to-ctrl-pkt` | 292 µs | 792 µs | 4.68 ms |
+| `--expand-load-pdis --reconfig-teardown` | 273 µs | 791 µs | **4.67 ms** (p99 4.92) |
+
+- SFace with no compute and these flags: 2.07 ms, down from 4.1 ms. About 2.6 ms of SFace is now compute on one
+  core per layer; the rest is mostly DMA.
+- The next lever is splitting each layer over several columns (`npu::mlir_split`, rows split, params broadcast).
+  25 of 27 layers are bit-exact over 4 columns. Two stride-1 dw layers with several channel blocks (L9, L13) hang
+  with the real kernel and not with `KERNEL_NOP`; still open.
+- YuNet `2026may` was checked on the NPU dataflow design as well: bit-exact, 0.59 ms (it has the same weights).
+
 #### How a Rust program can run a CNN on the XDNA2 NPU (survey 2026-12-13)
 
 | Path | Strix on Linux | Licence | From Rust | CNN end to end? | Verdict |
@@ -553,7 +578,7 @@ Crates for the implementation (versions from crates.io, 2026-12-12; nothing fetc
 
 | Slot | First choice | Why | Compared against (benchmark only, not shipped) |
 |---|---|---|---|
-| Detector | YuNet `2023mar` fp32 + `_int8` (fixed shape, needed for the NPU); `2026may` for CPU-only checks | MIT, tiny, 5 landmarks, official INT8 | SCRFD-500M-KPS (NC) from `buffalo_s`, if the user agrees |
+| Detector | YuNet `2026may` (the current zoo release; same weights as `2023mar`, which stays as a cross-check) | MIT, tiny, 5 landmarks, official INT8 | SCRFD-500M-KPS (NC) from `buffalo_s`, if the user agrees |
 | Embedder | SFace fp32 + INT8 | Apache-2.0, official INT8, 574 MMAC, one output | ArcFace w600k_mbf (NC) from `buffalo_s`, if the user agrees |
 | Liveness | lit − dark statistics (own) | native to this camera, no licence issue | — |
 

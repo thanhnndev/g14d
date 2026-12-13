@@ -1,5 +1,5 @@
 //! Research bench: YuNet fp32 on IR frames, plus the 5-point alignment SFace expects.
-//! Usage: face-detect <yunet_2023mar.onnx> <frames.raw> <outdir> [scale=1] [min_score=0.6]
+//! Usage: face-detect <face_detection_yunet_2026may.onnx> <frames.raw> <outdir> [scale=1] [min_score=0.6]
 //! Frames are GREY 640×400 (`v4l2-ctl --stream-to`); dark (emitter-off) frames are skipped. Writes into <outdir>
 //! (keep it private: it holds face images): det_<k>.png (frame, box, landmarks) for a few frames,
 //! aligned.png (all aligned 112×112 crops in a grid), aligned.raw (the crops, for SFace), detect.txt.

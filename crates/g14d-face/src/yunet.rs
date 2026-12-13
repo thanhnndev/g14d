@@ -1,4 +1,4 @@
-//! YuNet (OpenCV zoo `face_detection_yunet_2023mar.onnx`, MIT) as a small graph of convs, max-pools, 2× nearest
+//! YuNet (OpenCV zoo `face_detection_yunet_2026may.onnx`, MIT; same weights as `2023mar`) as a small graph of convs, max-pools, 2× nearest
 //! upsamples and adds, with an fp32 reference forward pass, the OpenCV decode (boxes, 5 landmarks, score =
 //! √(cls·obj)), NMS, and the 5-point similarity alignment to SFace's 112×112 input.
 //!

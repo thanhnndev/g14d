@@ -155,3 +155,35 @@ fn threaded_npu_keeps_up() {
     assert_eq!(late, 0);
     assert!(snr > 60.0, "{snr}");
 }
+
+/// With no audio for longer than `NPU_IDLE` the worker releases the NPU (status off); the next audio reopens it.
+#[cfg(feature = "npu")]
+#[test]
+fn npu_released_when_idle_and_reopened() {
+    let (Some(path), Some(cache)) = (model(), std::env::var_os("G14D_NPU_CACHE").map(PathBuf::from)) else {
+        eprintln!("skipped: no model file or G14D_NPU_CACHE");
+        return;
+    };
+    let mut t = Threaded::new(Config { model: path, npu_cache: cache, engine: Engine::Auto, enabled: true, strength: 1.0 });
+    let mut o = vec![0f32; 512];
+    let feed = |t: &mut Threaded, o: &mut Vec<f32>, until: Active| {
+        let t0 = Instant::now();
+        while t.status().active() != until {
+            assert!(t0.elapsed() < Duration::from_secs(20), "not {until:?}: {:?} {}", t.status().active(), t.status().error());
+            t.run(&[0.01f32; 512], o);
+            std::thread::sleep(Duration::from_micros(10_667));
+        }
+        t0.elapsed()
+    };
+    feed(&mut t, &mut o, Active::Npu);
+    // silence on the audio side: no run() calls
+    let t0 = Instant::now();
+    while t.status().active() != Active::Off {
+        assert!(t0.elapsed() < g14d_denoise::rt::NPU_IDLE + Duration::from_secs(2), "NPU not released");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("released after {:?} idle", t0.elapsed());
+    let reopen = feed(&mut t, &mut o, Active::Npu);
+    eprintln!("reopened in {reopen:?}, late hops {}", t.status().late_hops());
+    assert!(reopen < Duration::from_secs(2), "{reopen:?}");
+}

@@ -242,5 +242,8 @@ Checks (VCTK-DEMAND p257_008 played into a private source):
 | Same, nothing recording (passive capture) | 0 % |
 | Late hops in a 5.6 s run, no switching / with engine switches | 2 / 15 (at start and on each switch) |
 
-Open: the worker keeps its NPU context while the chain runs (also when nobody records); it should release it when idle
-so face unlock gets the whole NPU. Battery power is not measured yet.
+- **Sharing the NPU.** After `rt::NPU_IDLE` (3 s) without audio (nothing records from G14 Mic, or it is disabled) the
+  worker closes its NPU contexts, so face unlock gets the NPU whole; the next audio reopens them in ~65 ms (those first
+  hops pass through). Test `npu_released_when_idle_and_reopened`.
+
+Open: battery power is not measured yet.

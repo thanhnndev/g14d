@@ -342,6 +342,8 @@ impl Threaded {
         }
         let st = &self.sh.status;
         let on = st.enabled() && matches!(st.active(), Active::Npu | Active::Cpu);
+        // hops go to the worker also while it is off (starting, or asleep with the NPU released: a hop wakes it)
+        let feed = st.enabled() && st.active() != Active::Failed;
         let strength = st.strength();
         let delay = LATENCY + self.extra; // dry lines up with the processed stream
         let mut fed = false;
@@ -357,7 +359,7 @@ impl Threaded {
             self.acc_n += 1;
             if self.acc_n == HOP {
                 self.acc_n = 0;
-                if on {
+                if feed {
                     if self.sh.to_worker.push(self.seq_in, &self.acc) {
                         fed = true;
                     } else {
@@ -468,6 +470,10 @@ fn open_npu(_: &mut Dpdfnet, _: &Config) -> crate::onnx::Result<()> {
     Err("built without NPU support".into())
 }
 
+/// No hop for this long (nothing records from the source, or it is disabled): the NPU is released so other users
+/// (face unlock) get it whole; the next hop opens it again (those first hops pass through).
+pub const NPU_IDLE: Duration = Duration::from_secs(3);
+
 fn work(sh: Arc<Shared>, cfg: Config) {
     let st = &sh.status;
     let mut model: Option<Dpdfnet> = None;
@@ -475,15 +481,37 @@ fn work(sh: Arc<Shared>, cfg: Config) {
     let mut epoch = 0u64;
     let (mut x, mut y) = ([0f32; HOP], [0f32; HOP]);
     let mut active = Active::Off;
+    // NPU released while idle; reopened on the next hop
+    let mut asleep = false;
+    let mut last_hop = std::time::Instant::now();
+    let release = |model: &mut Option<Dpdfnet>| {
+        if let Some(m) = model.as_mut()
+            && m.on_npu()
+        {
+            m.close_npu();
+            if dpdf::verbose() {
+                eprintln!("g14d-denoise: idle, NPU released");
+            }
+        }
+    };
     while !sh.stop.load(Ordering::Acquire) {
         if !st.enabled() {
             if active != Active::Off {
                 active = Active::Off;
                 st.active.store(Active::Off as u8, Ordering::Relaxed);
             }
+            release(&mut model);
             while sh.to_worker.pop(&mut x).is_some() {}
             thread::park_timeout(Duration::from_millis(100));
             continue;
+        }
+        if asleep {
+            if sh.to_worker.pop(&mut x).is_none() {
+                thread::park_timeout(Duration::from_millis(20));
+                continue;
+            }
+            asleep = false;
+            active = Active::Off;
         }
         let g = st.generation.load(Ordering::Relaxed);
         if g != gen_seen || active == Active::Off {
@@ -495,6 +523,7 @@ fn work(sh: Arc<Shared>, cfg: Config) {
             }
             while sh.to_worker.pop(&mut x).is_some() {}
             st.active.store(active as u8, Ordering::Relaxed);
+            last_hop = std::time::Instant::now();
         }
         let Some(m) = model.as_mut().filter(|_| matches!(active, Active::Npu | Active::Cpu)) else {
             // failed: wait for a new setting
@@ -506,9 +535,16 @@ fn work(sh: Arc<Shared>, cfg: Config) {
             continue;
         };
         let Some(seq) = sh.to_worker.pop(&mut x) else {
+            if active == Active::Npu && last_hop.elapsed() > NPU_IDLE {
+                release(&mut model);
+                asleep = true;
+                st.active.store(Active::Off as u8, Ordering::Relaxed);
+                continue;
+            }
             thread::park_timeout(Duration::from_millis(50));
             continue;
         };
+        last_hop = std::time::Instant::now();
         if seq >> 40 != epoch {
             // the audio side restarted its stream: this is its first hop
             epoch = seq >> 40;

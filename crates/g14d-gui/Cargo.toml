@@ -1,0 +1,22 @@
+[package]
+name = "g14d-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "g14d settings window: ASUS controls through asusd, audio through the g14d daemon"
+
+[dependencies]
+# Software renderer only (tiny-skia): no wgpu, Vulkan or GL, so the NVIDIA GPU is never touched.
+# No `linux-theme-detection` (a D-Bus round trip at start; we use our own theme), no `web-colors`.
+iced = { version = "0.14", default-features = false, features = [
+    "tiny-skia",
+    "canvas",
+    "smol",
+    "wayland",
+    "x11",
+    "crisp",
+] }
+# Same version as the daemon and the CLI.
+zbus = "6.6.0"

@@ -1,0 +1,8 @@
+# Umbriel window rules for g14d. Append to ~/.config/umbriel/config.toml.
+
+# Quick settings popover (opened from the tray): floating at the top right, under the bar.
+[[window_rule]]
+match.app_id = "^dev[.]thanhnn[.]g14d[.]Popover$"
+default_floating = true
+default_maximize = false
+default_position = { x = 10, y = 10, anchor = "top_right" }

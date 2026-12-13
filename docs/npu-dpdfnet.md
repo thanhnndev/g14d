@@ -219,7 +219,8 @@ mic (or InputDevice) ──passive capture──▶ filter-chain child of g14d �
 
 - **Engine.** `g14d_denoise::dpdf::Dpdfnet` loads the ONNX file (`$XDG_DATA_HOME/g14d/models/dpdfnet2_48khz_hr.onnx`),
   checks every weight size, and runs a hop on the CPU (vectorized, AVX2+FMA when present: 136 dB vs ORT, ~2 ms/hop)
-  or the NPU (`open_npu`; designs from `$XDG_DATA_HOME/g14d/npu/designs`, keyed by MLIR + kernel sources).
+  or the NPU (`open_npu`; designs from `$XDG_DATA_HOME/g14d/npu/designs`, keyed by MLIR + kernel sources through
+  `g14d_npu::ops::cache`, the cache face unlock uses too).
 - **Designs at install time.** `g14d-mic-setup` builds the three designs with aiecc + Peano (about 150 s) and runs one
   hop. The plugin never compiles: no designs means the CPU.
 - **Real time.** `rt::Threaded`: the audio callback copies samples into lock-free rings and back; the worker runs the
@@ -230,7 +231,14 @@ mic (or InputDevice) ──passive capture──▶ filter-chain child of g14d �
   (wet/dry). A non-RT thread writes a status file every 100 ms (`$G14D_MIC_STATUS`).
 - **Daemon.** `crates/g14d/src/mic.rs`: config `mic.enabled`, `mic.node_name`, `mic.description`, `mic.plugin`; state
   `mic.enabled`, `mic.engine`, `mic.strength`, `mic.input_device`. Controls go live with `pw-cli set-param`; a new
-  input device restarts the chain. The default source is not changed.
+  input device restarts the chain. The daemon does not change the default source (the owner chose G14 Mic as default
+  on 2026-12-13, after the live install).
+- **Listen live.** D-Bus property `Monitor` (never saved, off at every daemon start): a `pw-loopback` child of the
+  daemon plays G14 Mic to the default output (or `mic.monitor_target`), like EasyEffects' monitor, so the owner hears
+  what apps get. It dies with the daemon and restarts with the chain. The GUI's "Listen live" section switches
+  Cleaned / Original (`Enabled`; the delay stays the same, so the switch compares fairly) and shows the Mic / You hear
+  meters. Checked in `tools/verify/mic-daemon.sh` into a private null sink: one link in, out to that sink, no node
+  left after `Monitor = false`.
 
 Checks (VCTK-DEMAND p257_008 played into a private source):
 
@@ -246,6 +254,10 @@ Checks (VCTK-DEMAND p257_008 played into a private source):
 - **Sharing the NPU.** After `rt::NPU_IDLE` (3 s) without audio (nothing records from G14 Mic, or it is disabled) the
   worker closes its NPU contexts, so face unlock gets the NPU whole; the next audio reopens them in ~65 ms (those first
   hops pass through). Test `npu_released_when_idle_and_reopened`.
+
+Live on the owner's machine (2026-12-13, internal mic at 35 %, quantum 1024): NPU engine, 4–5.5 % of one core while
+recording, 0.4 % after, 91 ms added, 3 late hops at the start of recording (NPU reopening), none after; levels −24…−29 dBFS
+in, background −26 dB in → −56…−97 dB out between words.
 
 Open: battery power is not measured yet.
 

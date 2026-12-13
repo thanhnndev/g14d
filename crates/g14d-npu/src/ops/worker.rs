@@ -684,53 +684,35 @@ impl Design {
         m
     }
 
-    /// Compile the kernels and the design into `dir` (xclbin + instruction stream).
-    /// A stable key for what [`Self::build`] produces: FNV-1a over the MLIR and every kernel source and its defines
-    /// (weights are not part of it; they are streamed at run time).
+    /// A stable key for what [`Self::build`] produces: [`super::cache::key`] over the MLIR and every kernel source
+    /// and its defines (weights are not part of it; they are streamed at run time).
     pub fn build_key(&self) -> String {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut eat = |b: &[u8]| {
-            for x in b {
-                h = (h ^ *x as u64).wrapping_mul(0x100_0000_01b3);
-            }
-            h = (h ^ 0xff).wrapping_mul(0x100_0000_01b3);
-        };
-        eat(self.mlir().as_bytes());
-        for (src, obj, defs) in self.kernels() {
-            eat(src.as_bytes());
-            eat(obj.as_bytes());
-            for d in defs {
-                eat(d.as_bytes());
-            }
-        }
-        for (name, text) in super::KERNEL_SOURCES {
-            eat(name.as_bytes());
-            eat(text.as_bytes());
-        }
-        format!("{h:016x}")
+        let objects: Vec<super::cache::Object> = self
+            .kernels()
+            .into_iter()
+            .map(|(src, obj, defs)| super::cache::Object { src, obj, defs })
+            .collect();
+        super::cache::key(&self.mlir(), &objects, super::KERNEL_SOURCES, &[])
     }
 
-    /// The built design under `root/<build key>/`: reused when it is there, else built with `tc` (`None`: an error
-    /// saying it is not built). The build goes to a temporary directory first, so a failed or interrupted build
-    /// never leaves a half-written entry.
-    pub fn cached_build(&self, root: &std::path::Path, tc: Option<&crate::toolchain::Toolchain>) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
-        let dir = root.join(self.build_key());
-        let (x, i) = (dir.join("final.xclbin"), dir.join("insts.bin"));
-        if x.is_file() && i.is_file() {
-            return Ok((x, i));
-        }
-        let tc = tc.ok_or_else(|| format!("NPU design not built ({})", dir.display()))?;
-        let tmp = root.join(format!("{}.tmp{}", self.build_key(), std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        self.build(&tmp, tc)?;
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        for f in ["final.xclbin", "insts.bin", "aie.mlir"] {
-            std::fs::rename(tmp.join(f), dir.join(f)).map_err(|e| e.to_string())?;
-        }
-        let _ = std::fs::remove_dir_all(&tmp);
-        Ok((x, i))
+    /// The built design under `root/<build key>/` ([`super::cache::get`]): reused when it is there, else built with
+    /// `tc` (`None`: an error saying it is not built).
+    pub fn cached_build(
+        &self,
+        root: &std::path::Path,
+        tc: Option<&crate::toolchain::Toolchain>,
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+        let build = |d: &std::path::Path| tc.map(|tc| self.build(d, tc).map(|_| ())).unwrap();
+        let dir = super::cache::get(
+            root,
+            &self.build_key(),
+            &["final.xclbin", "insts.bin", "aie.mlir"],
+            tc.is_some().then_some(&build as super::cache::BuildFn),
+        )?;
+        Ok((dir.join("final.xclbin"), dir.join("insts.bin")))
     }
 
+    /// Compile the kernels and the design into `dir` (xclbin + instruction stream).
     pub fn build(&self, dir: &std::path::Path, tc: &crate::toolchain::Toolchain) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let src_dir = dir.join("src");

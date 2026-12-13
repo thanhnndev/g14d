@@ -12,7 +12,7 @@ Last reviewed 2026-12-12.
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine, D-Bus name and config location | CI | — |
 | NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain, shared op library `g14d_npu::ops`); whole DTLN on the NPU in one dispatch ([Rust route](docs/npu-rust.md)); **whole DPDFNet2 on the NPU, 3 dispatches per hop, 52.4 dB vs ORT, quality = f32** ([DPDFNet2](docs/npu-dpdfnet.md)); real-time worker with deadline and CPU fallback (`g14d_denoise::rt`); designs built once at install (`g14d-mic-setup`) | Battery power; share the NPU with face unlock | — |
-| Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN, DPDFNet2 (CPU and NPU); DNSMOS scorer; VCTK-DEMAND café quick check ([plan](docs/mic-benchmark.md)); **"G14 Mic" source in the daemon: DPDFNet2 on the NPU, CPU fallback, D-Bus `Mic` API, checked in an isolated graph** ([integration](docs/npu-dpdfnet.md#integration-g14-mic-2026-12-13)) | Install for the owner and test live; quality on the user's own recordings | Model file location on install (not shipped) |
+| Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN, DPDFNet2 (CPU and NPU); DNSMOS scorer; VCTK-DEMAND café quick check ([plan](docs/mic-benchmark.md)); **"G14 Mic" source in the daemon: DPDFNet2 on the NPU, CPU fallback, D-Bus `Mic` API, checked in an isolated graph** ([integration](docs/npu-dpdfnet.md#integration-g14-mic-2026-12-13)) | Battery power; quality on the user's own recordings and by ear (Listen live) | Model file location on install (not shipped) |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`), volume after the chain, installed for the owner and running | Listening test on the real speakers (in progress; `tools/listen/sweep.py` for rattles), package | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, offline `g14` commands; GUI toolkits reviewed from docs | Package; tray; merge the iced GUI branch | — |
@@ -117,8 +117,10 @@ NPU variants are quantized (BF16 / INT8) and checked for ops silently falling ba
 - ☑ LADSPA plugin `g14d_denoise` (crate `g14d-mic`) and the daemon's "G14 Mic" filter-chain (passive capture, so the
   mic opens only while something records), `dev.thanhnn.G14d1.Mic` on the bus, GUI engine ids. Checked with
   `tools/verify/mic.sh` and `tools/verify/mic-daemon.sh` (private source, private bus).
-- ☐ Install for the owner, choose G14 Mic in an app, measure live (latency at the app's quantum, CPU, battery).
-- ☐ Make it the default input (WirePlumber) only once the owner agrees after listening.
+- ◐ Installed for the owner and measured live (91 ms at quantum 1024, 4–5.5 % CPU on the NPU engine); battery power not
+  measured yet.
+- ☑ Default input: G14 Mic, set by the owner's choice (WirePlumber remembers it); internal mic level 35 %.
+- ☑ Listen live: `Monitor` on the bus and the GUI's "Listen live" section (hear G14 Mic, compare cleaned / original).
 
 ## Phase 2 — Speakers: rebuild the measured response
 

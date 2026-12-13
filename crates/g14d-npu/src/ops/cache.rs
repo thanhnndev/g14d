@@ -1,7 +1,7 @@
 //! Build cache of NPU designs, shared by every execution mode: a design is built once (at install time, with the
 //! toolchain) into `<root>/<key>/` and only loaded afterwards. The key is FNV-1a over the MLIR, every kernel object
-//! (source, object name, defines), the kernel sources and the compiler flags: the same algorithm as
-//! [`super::worker::Design::build_key`] (which keeps its own copy for now).
+//! (source, object name, defines), the kernel sources and the compiler flags: also what
+//! [`super::worker::Design::build_key`] and `cached_build` use.
 use std::path::{Path, PathBuf};
 
 /// `$G14D_NPU_CACHE`, else `$XDG_DATA_HOME/g14d/npu/designs`, else `~/.local/share/g14d/npu/designs` (what the mic uses).

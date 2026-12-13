@@ -726,6 +726,12 @@ It is still the GNOME keyring. Your secrets stay in `~/.local/share/keyrings/`, 
   `pam_gnome_keyring` in place of the typed password. So a face login and a password login both open the keyring, and
   a later change of the login password does not touch it.
 
+Measured at boot 2026-12-13: g14d-faced up at 20:54:26 (6 s into boot); Enter on the empty password field at
+20:54:34; NPU load 198 ms; `pam greetd` MATCH 0.67 in 652 ms; keyring secret given; the desktop started with the
+`login` and `Default_keyring` collections unlocked. Enter is needed because noctalia-greeter starts PAM only on
+submit (`allow_empty_password = true` lets the field stay empty); logind `Unlock` cannot help before a session exists.
+Starting PAM when the greeter shows would need a change in noctalia-greeter (MIT, upstream).
+
 **Recovery key.** `setup` prints the random password once, and `g14d-face-keyring recovery-key` shows it again
 (polkit asks for your password or face each time). Keep it in a password manager or on paper, not only on this disk.
 

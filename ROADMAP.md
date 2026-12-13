@@ -461,16 +461,19 @@ Stage 1 — sudo, polkit, lock screen (no secret, `user.sock` or `root.sock` wit
 - ☐ For each: camera unplugged / service stopped / NOMATCH → the password prompt still works and `pam_faillock` is not
   hit.
 
-Stage 2 — greeter + GNOME keyring (`root.sock`, `SECRET` for `greetd` only):
-- ☐ Create the `login` keyring (none exists today) and set its password to a random value once (Secret Service
-  `ChangeLock` / Seahorse prompt).
-- ☐ Seal that value with `systemd-creds` (host + tpm2) to `/var/lib/g14d/face/<uid>.keyring.cred`; the service unseals
-  it after a match and sends `SECRET <base64>` on `root.sock` for `greetd` only.
-- ☐ Install the `substack` greetd stack from [face-unlock.md](docs/face-unlock.md#pam-stacks-the-user-installs-these-g14d-prints-them-and-keeps-the-originals-for-uninstall)
-  and test: face login unlocks `login`, the keyring password is never tried as the Unix password, no faillock hit,
-  `pam_env` still runs in session.
-- ☐ Test the `SECRET` → `PAM_AUTHTOK` path as root on the machine (the module's tests cover it only as unit tests,
-  since they run without root).
+Stage 2 — greeter + GNOME keyring (done 2026-12-13, measured at boot):
+- ☑ `g14d-face-keyring setup` moves the existing `login` keyring to a random password (gnome-keyring
+  `ChangeWithMasterPassword`) and prints a recovery key; `restore` moves it back; `recovery-key` shows the key again.
+  The GUI's Face unlock page has the same (branch `claude/iced-gui-0c0749`).
+- ☑ Sealed with `systemd-creds --with-key=tpm2`, no PCRs (a firmware change must not lock the keyring), in
+  `/var/lib/g14d/face/<uid>.keyring.cred`. `pam_g14face.so keyring` asks for it on `root.sock` (`G14FACE1 SECRET`,
+  root peers only) after the face or password lines, so both logins open the keyring.
+- ☑ greetd stack (`packaging/face/greetd.pam`): face `quiet` with `[success=1]` over a `substack` of the password
+  stack, then `keyring`, then `pam_gnome_keyring`. At boot: Enter on an empty field → match 0.67 in 652 ms → desktop
+  with `login` and `Default_keyring` unlocked.
+- ☐ Test a password login (camera covered) also opens the keyring, and no faillock entry after a face login.
+- ☐ Enter is still needed: noctalia-greeter starts PAM only on submit. Starting PAM when the greeter shows needs an
+  upstream change (MIT).
 
 ## Housekeeping
 

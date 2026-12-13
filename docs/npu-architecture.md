@@ -45,6 +45,12 @@ while for conv1x1 bytes and words were both bit-exact here (2026-12-13), so the 
 - **AIE2P precision:** `aie::mul` on float vectors rounds through bf16, and `aie::tanh` returns bf16 (identity for
   |x| ≤ 0.5). The mic LSTM needed an exact f32 multiply (3×bf16 split, 6 MACs) and a rational tanh with a Newton
   reciprocal. Int8 conv kernels round half-up (`(sum + 2^(s-1)) >> s`), checked bit-exact.
+- **bf16 rounding (mic, 2026-12-13):** the core's default f32→bf16 conversion is not round-to-nearest-even. Every bf16
+  kernel sets `aie::set_rounding(aie::rounding_mode::conv_even)`: the streamed GRU cell went from 5e-3 to 3.6e-7 error
+  vs its reference with it. `dtln.cc` predates this and does not set it (a likely part of its 48 dB gap). Int8 kernels
+  are checked bit-exact against a half-up reference, so their rounding is pinned by test.
+- **aiecc flags for chained designs (face, 2026-12-13):** `--expand-load-pdis --reconfig-teardown` kept SFace bit-exact
+  and cut it from 6.96 to 4.67 ms; `ops::build` uses them by default (`Toolchain::build_full_elf_with`).
 - **Core memory:** large cores need `stack_size` / data size attributes or aiecc refuses them (`mlir::core_attrs`).
 - **Mic result (mic branch, 2026-12-13):** whole DTLN in one dispatch per hop, built from Rust with Peano + aiecc, output
   equal to ONNX Runtime within 48.4 dB SNR, same DNSMOS; live-paced CPU 1.2–1.9 % vs 6.5–7.1 % for ONNX Runtime on CPU.
@@ -75,6 +81,14 @@ dispatches. `sudo xrt-smi configure --pmode performance` may remove that; untest
 
 ## Migration (who does what)
 
+- **Shared op library `g14d_npu::ops`** (decided by the user 2026-12-13, "Thư viện op dùng chung", when mic moved to
+  DPDFNet2): reusable NPU ops (bf16 matmul / matvec, GRU cell + BiGRU, depthwise / pointwise conv, LayerNorm, exact
+  sigmoid / tanh) plus the Rust layer that places ops on cores and emits the MLIR, instead of hand-porting each model.
+  Built by the mic session on its branch as **new files only** under `crates/g14d-npu/src/ops/` and
+  `crates/g14d-npu/kernels/`; the existing `xrt` / `mlir` / `toolchain` API is not changed from there. The op and
+  placement interface must not be bf16-only: face's int8 conv generator (`g14d-face`) folds into it later, so the
+  face session reviews the interface before it settles. Changes to the rest of the crate still go through the
+  coordinating session.
 - Coordinating session (`claude/npu-bringup-de23f3`): owns `crates/g14d-npu` (this crate, the shim, `mlir`,
   `toolchain`, the future worker). Changes to it go through that branch, or are proposed to it, so the two consumers
   never edit it at the same time.

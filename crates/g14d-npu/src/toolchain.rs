@@ -107,14 +107,22 @@ impl Toolchain {
         mlir: &str,
         elf_name: &str,
     ) -> Result<PathBuf, String> {
-        self.aiecc_run(
-            dir,
-            &[
-                "--get-full-elf",
-                &format!("--full-elf-name={elf_name}"),
-                mlir,
-            ],
-        )?;
+        self.build_full_elf_with(dir, mlir, elf_name, &[])
+    }
+
+    /// [`Self::build_full_elf`] with extra aiecc flags (e.g. `--no-progress`, a device cache), placed before `mlir`.
+    pub fn build_full_elf_with(
+        &self,
+        dir: &Path,
+        mlir: &str,
+        elf_name: &str,
+        extra: &[&str],
+    ) -> Result<PathBuf, String> {
+        let name = format!("--full-elf-name={elf_name}");
+        let mut args = vec!["--get-full-elf", name.as_str()];
+        args.extend_from_slice(extra);
+        args.push(mlir);
+        self.aiecc_run(dir, &args)?;
         Ok(dir.join(elf_name))
     }
 

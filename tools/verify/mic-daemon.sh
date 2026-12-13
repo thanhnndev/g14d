@@ -11,19 +11,26 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 BIN=$REPO/target/debug
 SIGNAL=$1 OUT=$2
 W=$(mktemp -d "$XDG_RUNTIME_DIR/g14d-micdaemon.XXXXXX")
-SRC=g14d.micdaemon.src MIC=g14d.micdaemon.mic
+SRC=g14d.micdaemon.src MIC=g14d.micdaemon.mic MON=g14d.micdaemon.monsink
 id_of() { pw-cli ls Node | awk -v n="node.name = \"$1\"" '/^\tid /{id=$2; sub(",","",id)} index($0,n){print id; exit}'; }
-cleanup() { [ -n "${SRC_ID:-}" ] && pw-cli destroy "$SRC_ID" >/dev/null 2>&1; rm -rf "$W"; }
+cleanup() {
+  [ -n "${SRC_ID:-}" ] && pw-cli destroy "$SRC_ID" >/dev/null 2>&1
+  [ -n "${MON_ID:-}" ] && pw-cli destroy "$MON_ID" >/dev/null 2>&1
+  rm -rf "$W"
+}
 trap cleanup EXIT
 pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$SRC node.description=g14d-micdaemon
   media.class=Audio/Source/Virtual audio.channels=1 audio.position=[MONO] object.linger=true priority.session=0 }" >/dev/null
-sleep 0.5; SRC_ID=$(id_of $SRC); echo "test source id $SRC_ID"
+# the monitor plays here, not to the speakers
+pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$MON node.description=g14d-micdaemon-monitor
+  media.class=Audio/Sink audio.channels=2 audio.position=[FL FR] object.linger=true priority.session=0 }" >/dev/null
+sleep 0.5; SRC_ID=$(id_of $SRC); MON_ID=$(id_of $MON); echo "test source id $SRC_ID, monitor sink id $MON_ID"
 mkdir -p "$W/config" "$W/state" "$W/run"
-printf 'speaker.enabled = false\nmic.node_name = %s\nmic.description = g14d mic daemon test\nmic.plugin = %s\n' \
-  $MIC "$REPO/target/release/libg14d_mic.so" > "$W/config/config"
+printf 'speaker.enabled = false\nmic.node_name = %s\nmic.description = g14d mic daemon test\nmic.plugin = %s\nmic.monitor_target = %s\n' \
+  $MIC "$REPO/target/release/libg14d_mic.so" $MON > "$W/config/config"
 printf 'mic.input_device = %s\n' $SRC > "$W/state/state"
 export G14D_CONFIG_DIR=$W/config G14D_STATE_DIR=$W/state G14D_RUNTIME_DIR=$W/run
-export BIN W SIGNAL OUT MIC SRC
+export BIN W SIGNAL OUT MIC SRC MON
 dbus-run-session -- bash -c '
   P="busctl --user"; I=dev.thanhnn.G14d1.Mic; O="dev.thanhnn.G14d /dev/thanhnn/G14d"
   get() { $P get-property $O $I "$1" | cut -d" " -f2-; }
@@ -45,6 +52,11 @@ dbus-run-session -- bash -c '
   $P set-property $O $I Engine s nope 2>&1 | head -1
   $P set-property $O $I Strength d 0.5; $P set-property $O $I Enabled b false; sleep 1; echo "after Enabled=false: active=$(get ActiveEngine) cpu%=$(get CpuPercent)"
   $P set-property $O $I Enabled b true; $P set-property $O $I Engine s auto
+  echo "--- monitor (to the private sink $MON)"; $P set-property $O $I Monitor b true; sleep 1
+  echo "Monitor = $(get Monitor)"; pw-link -l | grep -A3 "^$MIC:capture_MONO" | grep -c "input.$MIC.monitor" | sed "s/^/links from $MIC into the monitor: /"
+  pw-link -l | grep -A1 "^$MON:playback_FL" | head -2
+  $P call $O $I GetLevels | sed "s/^/levels with only the monitor listening: /"
+  $P set-property $O $I Monitor b false; sleep 0.5; echo "after Monitor=false, loopback nodes: $(pw-cli ls Node | grep -c "$MIC.monitor")"
   wait $PLAY; sleep 0.5; kill -INT $REC; wait $REC 2>/dev/null
   echo "late hops: $(get FallbackCount)"
   echo "--- idle (nothing recording) cpu% over 3 s"; get CpuPercent >/dev/null; sleep 3; echo "cpu%=$(get CpuPercent)"

@@ -285,7 +285,7 @@ impl App {
         if !self.popover {
             let levels = if self.page == Page::Microphone
                 && !self.demo
-                && matches!(&self.mic, Some(Ok(m)) if m.enabled)
+                && matches!(&self.mic, Some(Ok(m)) if m.enabled || m.monitor)
             {
                 time::every(std::time::Duration::from_millis(100)).map(|_| Message::MicLevelsTick)
             } else {

@@ -35,6 +35,10 @@ pub trait Mic {
     #[zbus(property)]
     fn set_input_device(&self, v: &str) -> zbus::Result<()>;
     #[zbus(property)]
+    fn monitor(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_monitor(&self, v: bool) -> zbus::Result<()>;
+    #[zbus(property)]
     fn active_engine(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn latency_ms(&self) -> zbus::Result<f64>;
@@ -97,6 +101,8 @@ pub struct MicState {
     pub npu_available: bool,
     pub fallback_count: u64,
     pub error: String,
+    /// G14 Mic is played to the default output ("listen live").
+    pub monitor: bool,
 }
 
 pub async fn load(conn: Connection) -> Result<MicState, Unavailable> {
@@ -124,6 +130,8 @@ pub async fn load(conn: Connection) -> Result<MicState, Unavailable> {
         npu_available: m.npu_available().await.map_err(f)?,
         fallback_count: m.fallback_count().await.map_err(f)?,
         error: m.last_error().await.map_err(f)?,
+        // newer than the first daemon API: off when missing
+        monitor: m.monitor().await.unwrap_or(false),
     })
 }
 
@@ -137,6 +145,7 @@ pub enum MicWrite {
     Engine(String),
     Strength(f64),
     InputDevice(String),
+    Monitor(bool),
 }
 
 pub async fn apply(conn: Connection, w: MicWrite) -> Result<(), String> {
@@ -146,6 +155,7 @@ pub async fn apply(conn: Connection, w: MicWrite) -> Result<(), String> {
         MicWrite::Engine(v) => m.set_engine(&v).await,
         MicWrite::Strength(v) => m.set_strength(v.clamp(0.0, 1.0)).await,
         MicWrite::InputDevice(v) => m.set_input_device(&v).await,
+        MicWrite::Monitor(v) => m.set_monitor(v).await,
     }
     .map_err(|e| format!("Microphone: {e}"))
 }
@@ -180,5 +190,6 @@ pub fn demo() -> MicState {
         npu_available: true,
         fallback_count: 2,
         error: String::new(),
+        monitor: true,
     }
 }

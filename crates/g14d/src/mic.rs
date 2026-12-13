@@ -8,13 +8,13 @@
 //! `$XDG_RUNTIME_DIR/g14d/mic/status` (`g14d_mic::status_text`).
 
 use crate::config::{self, MicSettings};
-use crate::speaker::{set_props, spawn, wait_gone};
+use crate::speaker::{die_with_parent, set_props, spawn, wait_gone};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use zbus::{fdo, interface};
@@ -250,6 +250,51 @@ impl Drop for MicChain {
     }
 }
 
+/// "Listen to yourself": G14 Mic played to the default output by a `pw-loopback` child, so the user hears what apps
+/// get (like EasyEffects' monitor). Never saved: through the speakers the mic picks itself up.
+pub struct Monitor {
+    child: Child,
+}
+
+impl Monitor {
+    /// `target`: a sink's node name, empty for the default output.
+    pub fn start(source: &str, target: &str) -> io::Result<Monitor> {
+        let name = format!("{source}.monitor");
+        let mut cmd = Command::new("pw-loopback");
+        cmd.args([
+            "-n",
+            &name,
+            "-c",
+            "1",
+            "-m",
+            "[ MONO ]",
+            "--capture-props",
+            &format!("{{ target.object = {} node.description = \"G14 Mic monitor\" }}", q(source)),
+            "--playback-props",
+            &format!("{{ node.description = \"G14 Mic monitor\" media.role = \"Communication\" node.name = {} }}", q(&format!("{name}.out"))),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        if !target.is_empty() {
+            cmd.args(["-P", target]);
+        }
+        die_with_parent(&mut cmd);
+        Ok(Monitor { child: cmd.spawn()? })
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Where the model and the NPU designs are (same rules as g14d_denoise::rt::Config::default_paths).
 fn data_paths() -> (PathBuf, PathBuf) {
     let data = std::env::var_os("XDG_DATA_HOME")
@@ -273,6 +318,9 @@ pub struct Mic {
     pub runtime_dir: PathBuf,
     pub state_path: PathBuf,
     pub last_error: String,
+    /// Wanted on (the monitor child restarts with the chain).
+    pub monitor_on: bool,
+    pub monitor: Option<Monitor>,
 }
 
 impl Mic {
@@ -284,6 +332,30 @@ impl Mic {
             runtime_dir,
             state_path,
             last_error: String::new(),
+            monitor_on: false,
+            monitor: None,
+        }
+    }
+
+    /// Start or stop the monitor to match `monitor_on` (and restart it if it died, or after the chain restarted).
+    pub fn ensure_monitor(&mut self) {
+        let running = self.chain.is_some();
+        if !self.monitor_on || !running {
+            self.monitor = None;
+            return;
+        }
+        if let Some(m) = &mut self.monitor
+            && m.is_running()
+        {
+            return;
+        }
+        match Monitor::start(&self.settings.node_name, &self.settings.monitor_target) {
+            Ok(m) => self.monitor = Some(m),
+            Err(e) => {
+                self.last_error = format!("cannot start the monitor (pw-loopback): {e}");
+                eprintln!("g14d: {}", self.last_error);
+                self.monitor_on = false;
+            }
         }
     }
 
@@ -295,6 +367,7 @@ impl Mic {
         if let Some(c) = &mut self.chain
             && c.is_running()
         {
+            self.ensure_monitor();
             return;
         }
         if self.chain.take().is_some() {
@@ -305,6 +378,8 @@ impl Mic {
                 eprintln!("g14d: mic filter-chain running ({})", self.settings.node_name);
                 self.chain = Some(c);
                 self.last_error.clear();
+                // a monitor of the old chain lost its source
+                self.monitor = None;
             }
             Err(e) => {
                 let msg = format!("cannot start the mic filter-chain: {e}");
@@ -372,12 +447,13 @@ impl MicIface {
 
     /// (PipeWire node name, description) of the capture sources that can be processed.
     fn input_devices(&self) -> fdo::Result<Vec<(String, String)>> {
-        let skip = self.lock().settings.node_name.clone();
+        // our own nodes (G14 Mic, test nodes) are not inputs
+        let skip = "g14d.";
         let out = Command::new("pw-cli")
             .args(["ls", "Node"])
             .output()
             .map_err(|e| fdo::Error::Failed(format!("pw-cli: {e}")))?;
-        Ok(parse_sources(&String::from_utf8_lossy(&out.stdout), &skip))
+        Ok(parse_sources(&String::from_utf8_lossy(&out.stdout), skip))
     }
 
     /// (before, after) suppression, dBFS, over the last 100 ms; -120 when silent or not recording.
@@ -448,8 +524,28 @@ impl MicIface {
         m.save("mic.input_device", &v).map_err(fdo::Error::Failed)?;
         m.chain = None;
         m.ensure_running();
+        m.ensure_monitor();
         if m.chain.is_none() && m.settings.run {
             return Err(fdo::Error::Failed(m.last_error.clone()));
+        }
+        Ok(())
+    }
+
+    /// Play G14 Mic to the default output, to hear yourself (as apps get you). Off at every daemon start; use
+    /// headphones (through the speakers the mic picks itself up).
+    #[zbus(property)]
+    fn monitor(&self) -> bool {
+        self.lock().monitor_on
+    }
+
+    #[zbus(property)]
+    fn set_monitor(&self, v: bool) -> fdo::Result<()> {
+        let mut m = self.lock();
+        m.monitor_on = v;
+        m.ensure_monitor();
+        if v && m.monitor.is_none() {
+            let e = if m.chain.is_none() { "G14 Mic is not running".to_string() } else { m.last_error.clone() };
+            return Err(fdo::Error::Failed(e));
         }
         Ok(())
     }

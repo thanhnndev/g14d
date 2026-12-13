@@ -181,6 +181,8 @@ pub struct MicSettings {
     pub description: String,
     /// The plugin (`mic.plugin`); default `libg14d_mic.so` looked for like the speaker plugin.
     pub plugin: PathBuf,
+    /// Where the monitor plays (`mic.monitor_target`, a sink's node name); empty: the default output.
+    pub monitor_target: String,
 }
 
 impl MicSettings {
@@ -198,6 +200,7 @@ impl MicSettings {
             plugin: get("mic.plugin")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| find_plugin(MIC_PLUGIN).join(MIC_PLUGIN)),
+            monitor_target: get("mic.monitor_target").unwrap_or_default(),
         })
     }
 }

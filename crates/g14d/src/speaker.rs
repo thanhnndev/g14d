@@ -110,6 +110,19 @@ impl FilterChain {
 /// Start `pipewire -c filter-chain.conf` with a private config dir `pw_dir` holding `conf` (as
 /// `filter-chain.conf.d/<conf_name>`), its output in `log`, and wait for the node `wait_for`. The child gets
 /// `PR_SET_PDEATHSIG`. Returns it and the node's id.
+/// Stop `cmd`'s child when the daemon dies (also on SIGKILL).
+pub(crate) fn die_with_parent(cmd: &mut Command) {
+    // SAFETY: prctl is async-signal-safe and only affects the child about to exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 pub(crate) fn spawn(
     pw_dir: &Path,
     conf_name: &str,
@@ -130,15 +143,7 @@ pub(crate) fn spawn(
         .stdin(Stdio::null())
         .stdout(log_file.try_clone()?)
         .stderr(log_file);
-    // SAFETY: prctl is async-signal-safe and only affects the child about to exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            if prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    die_with_parent(&mut cmd);
     let mut child = cmd.spawn()?;
 
     let deadline = Instant::now() + START_TIMEOUT;

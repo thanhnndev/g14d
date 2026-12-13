@@ -20,6 +20,7 @@ impl App {
         };
         column![
             self.mic_main(s),
+            self.mic_listen(s),
             engines(s),
             self.mic_status(s),
             ui::section(
@@ -31,7 +32,10 @@ impl App {
                     ),
                     ui::note("Changing the engine restarts processing: a short gap in the sound."),
                     ui::note(
-                        "DTLN works at 16 kHz and drops everything above 7.6 kHz: right for voice, wrong for instruments."
+                        "DPDFNet2 works on the full 48 kHz band, so music and instruments keep their highs; it is tuned for speech."
+                    ),
+                    ui::note(
+                        "The NPU is let go 3 s after the last app stops recording, so face unlock can use it."
                     ),
                 ]
                 .spacing(6),
@@ -102,6 +106,53 @@ impl App {
         };
         body = body.push(ui::fact("Microphone", input));
         ui::section("Noise suppression", Some(state), body)
+    }
+
+    /// Listen live (like EasyEffects' monitor): hear G14 Mic, and switch between cleaned and original while listening.
+    fn mic_listen<'a>(&'a self, s: &'a MicState) -> Element<'a, Message> {
+        let state = if s.monitor {
+            ui::status(true, "● Listening")
+        } else {
+            ui::status(false, "● Off")
+        };
+        let mut body = Column::new().spacing(10).push(
+            toggler(s.monitor)
+                .label("Hear yourself")
+                .text_size(13)
+                .on_toggle(|on| Message::MicWrite(MicWrite::Monitor(on))),
+        );
+        body = body.push(
+            text("Use headphones: through the laptop speakers the mic hears itself and it can howl.")
+                .size(12)
+                .color(ui::WARN),
+        );
+        if s.monitor {
+            body = body
+                .push(ui::label("Compare"))
+                .push(ui::choice(
+                    s.enabled,
+                    "Cleaned",
+                    "What apps get now".into(),
+                    Some(Message::MicWrite(MicWrite::Enabled(true))),
+                ))
+                .push(ui::choice(
+                    !s.enabled,
+                    "Original",
+                    "Noise suppression off (same delay, so the switch is fair)".into(),
+                    Some(Message::MicWrite(MicWrite::Enabled(false))),
+                ));
+            let (before, after) = self.mic_levels.unwrap_or((FLOOR_DB as f64, FLOOR_DB as f64));
+            body = body.push(meter("Mic", before)).push(meter("You hear", after));
+            body = body.push(ui::note(format!(
+                "You hear yourself about {:.0} ms late (processing plus the monitor); apps get the same sound.",
+                s.latency_ms.max(80.0) + 20.0
+            )));
+        } else {
+            body = body.push(ui::note(
+                "Plays the G14 Mic input to your output so you can hear what apps get, and compare it with the original.",
+            ));
+        }
+        ui::section("Listen live", Some(state), body)
     }
 
     fn mic_status<'a>(&'a self, s: &'a MicState) -> Element<'a, Message> {
@@ -186,7 +237,7 @@ fn engines(s: &MicState) -> Element<'_, Message> {
 fn meter<'a>(name: &'a str, db: f64) -> Element<'a, Message> {
     let v = (db as f32).clamp(FLOOR_DB, 0.0);
     row![
-        text(name).size(12).color(ui::MUTED).width(48),
+        text(name).size(12).color(ui::MUTED).width(64),
         progress_bar(FLOOR_DB..=0.0, v).girth(6),
         text(if db <= FLOOR_DB as f64 {
             "silent".to_string()
@@ -215,7 +266,7 @@ fn unavailable(why: &Unavailable) -> Element<'_, Message> {
             "● Not installed",
             vec![
                 "This g14d daemon has no microphone noise suppression yet.".into(),
-                "When it does, this page turns it on for every app through a \u{201c}G14 Mic\u{201d} input, runs it on the NPU when it can (about 2 % CPU) and shows what it costs.".into(),
+                "When it does, this page turns it on for every app through a \u{201c}G14 Mic\u{201d} input, runs it on the NPU when it can (about 5 % CPU) and shows what it costs.".into(),
             ],
         ),
         Unavailable::Denied(e) | Unavailable::Failed(e) => ("● Error", vec![e.clone()]),

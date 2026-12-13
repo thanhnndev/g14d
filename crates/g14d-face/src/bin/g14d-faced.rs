@@ -410,6 +410,10 @@ impl Face {
                 "warm_minutes".to_string(),
                 Value::from(s.warm_minutes).try_into().unwrap(),
             ),
+            (
+                "lock_screen".to_string(),
+                Value::from(s.lock_screen).try_into().unwrap(),
+            ),
         ])
     }
 
@@ -427,6 +431,7 @@ impl Face {
                 "threshold" => s.threshold = f64::try_from(v).map_err(|_| bad())?,
                 "timeout_ms" => s.timeout_ms = u32::try_from(v).map_err(|_| bad())?,
                 "warm_minutes" => s.warm_minutes = u32::try_from(v).map_err(|_| bad())?,
+                "lock_screen" => s.lock_screen = bool::try_from(v).map_err(|_| bad())?,
                 _ => return Err(fdo::Error::InvalidArgs(format!("unknown setting {k}"))),
             }
         }
@@ -496,6 +501,7 @@ fn main() {
             std::thread::park();
         }
     }
+    let watch_core = core.clone();
     let face = Face {
         core,
         user_mode,
@@ -508,7 +514,15 @@ fn main() {
         } else {
             zbus::connection::Builder::system()
         };
-        let _c = b.name(BUS_NAME).serve_at(PATH, face).build().await?;
+        let c = b.name(BUS_NAME).serve_at(PATH, face).build().await?;
+        // logind is on the system bus in both modes
+        let sys = if user_mode {
+            zbus::Connection::system().await?
+        } else {
+            c.clone()
+        };
+        let only_uid = user_mode.then(|| unsafe { libc::getuid() });
+        g14d_face::lockwatch::spawn(sys, watch_core, only_uid, |m| eprintln!("g14d-faced: {m}"));
         eprintln!(
             "g14d-faced: serving {BUS_NAME} on the {} bus",
             if user_mode { "session" } else { "system" }

@@ -43,4 +43,7 @@ chown -R root:root /var/lib/g14d/face/npu
 systemctl daemon-reload
 systemctl reload dbus 2>/dev/null || true
 systemctl enable --now g14d-face-root.socket g14d-face-user.socket
+# from boot, for the lock screen; restart so an update takes effect
+systemctl enable g14d-faced.service
+systemctl restart g14d-faced.service
 echo "installed. Open g14d settings → Face unlock, add your face, press Test recognition."

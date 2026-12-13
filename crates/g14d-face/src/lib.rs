@@ -2,6 +2,7 @@
 //! power-of-two quantisation that the NPU (mlir-aie kernels) computes, bit for bit.
 
 pub mod camera;
+pub mod lockwatch;
 pub mod npu;
 pub mod npu_flow;
 pub mod onnx;

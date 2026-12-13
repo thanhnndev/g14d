@@ -23,6 +23,8 @@ pub struct Settings {
     pub timeout_ms: u32,
     /// Keep the models loaded this long after the last attempt (0: unload at once).
     pub warm_minutes: u32,
+    /// Unlock the lock screen (logind `Unlock`) when the session's owner is seen after a key press, touch or resume.
+    pub lock_screen: bool,
 }
 
 impl Default for Settings {
@@ -31,6 +33,7 @@ impl Default for Settings {
             threshold: 0.5,
             timeout_ms: 2500,
             warm_minutes: 0,
+            lock_screen: true,
         }
     }
 }
@@ -122,6 +125,9 @@ impl Store {
             if let Some(v) = kv.get("warm_minutes").and_then(|v| v.parse().ok()) {
                 s.warm_minutes = v;
             }
+            if let Some(v) = kv.get("lock_screen").and_then(|v| v.parse().ok()) {
+                s.lock_screen = v;
+            }
         }
         if s.check().is_err() {
             Settings::default()
@@ -133,8 +139,8 @@ impl Store {
     pub fn save_settings(&self, s: &Settings) -> Result<(), String> {
         s.check()?;
         let text = format!(
-            "# written by g14d-faced\nthreshold = {}\ntimeout_ms = {}\nwarm_minutes = {}\n",
-            s.threshold, s.timeout_ms, s.warm_minutes
+            "# written by g14d-faced\nthreshold = {}\ntimeout_ms = {}\nwarm_minutes = {}\nlock_screen = {}\n",
+            s.threshold, s.timeout_ms, s.warm_minutes, s.lock_screen
         );
         write_private(&self.dir.join("settings"), text.as_bytes()).map_err(|e| e.to_string())
     }
@@ -242,6 +248,7 @@ mod tests {
             threshold: 0.6,
             timeout_ms: 3000,
             warm_minutes: 5,
+            lock_screen: false,
         };
         s.save_settings(&t).unwrap();
         assert_eq!(s.settings(), t);

@@ -4,7 +4,7 @@
 //! settings ask for a password through polkit.
 
 use iced::widget::{
-    Column, button, column, container, progress_bar, row, slider, text, text_input,
+    Column, button, column, container, progress_bar, row, slider, text, text_input, toggler,
 };
 use iced::{Border, Element, Fill, Font};
 
@@ -301,6 +301,22 @@ impl App {
                 })
             }
         };
+        let lock = v.lock_screen.map(|on| {
+            let v = v.clone();
+            column![
+                toggler(on)
+                    .label("Unlock the lock screen when it sees you")
+                    .text_size(13)
+                    .on_toggle(move |on| Message::FaceSettings(Settings {
+                        lock_screen: Some(on),
+                        ..v.clone()
+                    })),
+                ui::note(
+                    "While the screen is locked, a key press, a touch or opening the lid looks for your face. Locking does not unlock at once.",
+                ),
+            ]
+            .spacing(6)
+        });
         let body = column![
             column![
                 row![
@@ -347,6 +363,7 @@ impl App {
             .spacing(6),
             ui::note("These apply to every user and ask for an administrator password."),
         ]
+        .push(lock.map_or_else(|| column![], |l| l))
         .spacing(14);
         ui::section(
             "Recognition",

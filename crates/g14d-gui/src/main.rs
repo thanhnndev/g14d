@@ -173,6 +173,8 @@ enum Message {
     PamToggle(Target),
     Copy(String),
     FaceDraft(Settings),
+    /// Save at once (a toggle, not a slider).
+    FaceSettings(Settings),
     FaceDraftRelease,
     FaceAdvanced,
 }
@@ -573,6 +575,10 @@ impl App {
             }
             Message::Copy(s) => return iced::clipboard::write(s),
             Message::FaceDraft(s) => self.face_draft = Some(s),
+            Message::FaceSettings(s) => {
+                self.face_draft = Some(s.clone());
+                return self.face_call(FaceCall::Settings(s));
+            }
             Message::FaceDraftRelease => {
                 if let Some(s) = self.face_draft.clone() {
                     return self.face_call(FaceCall::Settings(s));

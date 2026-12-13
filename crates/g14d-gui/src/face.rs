@@ -19,7 +19,11 @@ fn on_session_bus() -> bool {
 
 /// The connection the face service is on.
 pub fn bus(b: &crate::dbus::Buses) -> Connection {
-    if on_session_bus() { b.session.clone() } else { b.system.clone() }
+    if on_session_bus() {
+        b.session.clone()
+    } else {
+        b.system.clone()
+    }
 }
 
 #[proxy(
@@ -59,6 +63,8 @@ pub struct Settings {
     pub threshold: f64,
     pub timeout_ms: u32,
     pub warm_minutes: u32,
+    /// Unlock the lock screen when it sees you; `None` when the service is too old to have the setting.
+    pub lock_screen: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +99,7 @@ pub async fn load(conn: Connection) -> Result<FaceState, Unavailable> {
         threshold: get(&s, "threshold").unwrap_or(0.5),
         timeout_ms: get(&s, "timeout_ms").unwrap_or(2500),
         warm_minutes: get(&s, "warm_minutes").unwrap_or(0),
+        lock_screen: get(&s, "lock_screen"),
     });
     Ok(FaceState {
         version: get(&status, "version").unwrap_or_default(),
@@ -157,11 +164,14 @@ pub async fn call(conn: Connection, c: FaceCall) -> Result<FaceReply, Unavailabl
             })
         }
         FaceCall::Settings(s) => {
-            let map = HashMap::from([
+            let mut map = HashMap::from([
                 ("threshold", Value::from(s.threshold)),
                 ("timeout_ms", Value::from(s.timeout_ms)),
                 ("warm_minutes", Value::from(s.warm_minutes)),
             ]);
+            if let Some(on) = s.lock_screen {
+                map.insert("lock_screen", Value::from(on));
+            }
             f.set_settings(map).await?;
             FaceReply::Done
         }
@@ -187,7 +197,11 @@ pub enum JobEvent {
 /// Signals of one enrollment job, in order. `Frame(h)` (the preview stream) is not read yet.
 pub async fn watch_job(job: String, mut emit: impl FnMut(JobEvent)) {
     let lost = |e: &dyn std::fmt::Display| JobEvent::Lost(e.to_string());
-    let conn = match if on_session_bus() { Connection::session().await } else { Connection::system().await } {
+    let conn = match if on_session_bus() {
+        Connection::session().await
+    } else {
+        Connection::system().await
+    } {
         Ok(c) => c,
         Err(e) => return emit(lost(&e)),
     };
@@ -342,6 +356,7 @@ pub fn demo() -> FaceState {
             threshold: 0.5,
             timeout_ms: 2500,
             warm_minutes: 0,
+            lock_screen: Some(true),
         }),
     }
 }

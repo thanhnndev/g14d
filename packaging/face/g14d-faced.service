@@ -1,4 +1,5 @@
-# g14d face unlock service (root). Started by its sockets (PAM) or by D-Bus (settings UI).
+# g14d face unlock service (root). Runs from boot so it can see the lock screen (logind LockedHint); also started by
+# its sockets (PAM) or by D-Bus (settings UI).
 [Unit]
 Description=g14d face unlock (IR camera, NPU)
 Documentation=https://github.com/thanhnndev/g14d/blob/main/docs/face-unlock.md
@@ -25,3 +26,8 @@ RestrictAddressFamilies=AF_UNIX
 DevicePolicy=closed
 DeviceAllow=char-video4linux rw
 DeviceAllow=char-accel rw
+# lock screen: notice a key press or touch while locked (events are counted, never kept)
+DeviceAllow=char-input r
+
+[Install]
+WantedBy=multi-user.target

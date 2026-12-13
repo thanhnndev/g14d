@@ -318,6 +318,118 @@ fn cmd_eval(a: &[String]) {
     }
 }
 
+/// VCTK-DEMAND test set (Valentini-Botinhao et al. 2017; 824 pairs, 48 kHz): every engine on the noisy files of
+/// the chosen noise types, scored against the clean file (SI-SDR, STOI) and blind (DNSMOS). Engine output is
+/// aligned by its declared latency (checked by `latency`). Means per engine and per SNR; WAVs of a few files to --out.
+fn cmd_vctk(a: &[String]) {
+    let dir = PathBuf::from(arg(a, "--dir").unwrap_or("data/vctk-demand"));
+    let noises: Vec<String> = arg(a, "--noise").unwrap_or("cafe").split(',').map(str::to_owned).collect();
+    let names: Vec<String> = arg(a, "--engines")
+        .unwrap_or("rnnoise,webrtc-ns-moderate,webrtc-ns-high,gtcrn,dtln,dtln-npu")
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let limit: usize = arg(a, "--limit").map_or(usize::MAX, |v| v.parse().unwrap());
+    let keep: usize = arg(a, "--keep").map_or(4, |v| v.parse().unwrap());
+    let out = arg(a, "--out").map(PathBuf::from);
+    let log = std::fs::read_to_string(dir.join("log_testset.txt")).expect("log_testset.txt");
+    let files: Vec<(String, String, f32)> = log
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() == 3 && noises.iter().any(|n| n == f[1])).then(|| (f[0].to_owned(), f[1].to_owned(), f[2].parse().unwrap()))
+        })
+        .take(limit)
+        .collect();
+    println!("{} files ({}), engines {:?}\n", files.len(), noises.join(","), names);
+    // rows: (engine, snr) -> sums of [si_sdr, stoi, sig, bak, ovrl, p808], count
+    let mut acc: std::collections::BTreeMap<(usize, i32), ([f64; 6], usize)> = Default::default();
+    let mut engines: Vec<_> = names.iter().map(|n| make(n).unwrap()).collect();
+    let mut scorers: Vec<dnsmos::Dnsmos> = (0..=names.len()).map(|_| dnsmos::Dnsmos::new()).collect();
+    let all: Vec<String> = std::iter::once("noisy".to_string()).chain(names.iter().cloned()).collect();
+    if let Some(o) = &out {
+        std::fs::create_dir_all(o).unwrap();
+    }
+    let t0 = Instant::now();
+    for (fi, (id, _noise, snr)) in files.iter().enumerate() {
+        let clean = load_mono48(dir.join("clean_testset_wav").join(format!("{id}.wav")).to_str().unwrap(), "0");
+        let noisy = load_mono48(dir.join("noisy_testset_wav").join(format!("{id}.wav")).to_str().unwrap(), "0");
+        let snr_k = (*snr * 10.0).round() as i32;
+        // Engines run in turn (fast); the scoring (STOI, DNSMOS) of the outputs runs in parallel, one thread each.
+        let ys: Vec<Vec<f32>> = (0..all.len())
+            .map(|ei| {
+                if ei == 0 {
+                    return noisy.clone();
+                }
+                let e = engines[ei - 1].as_mut();
+                e.reset();
+                let lat = e.latency_samples();
+                let mut padded = noisy.clone();
+                padded.extend(std::iter::repeat_n(0.0, lat + e.frame_len()));
+                let y = run_all(e, &padded);
+                y[lat..lat + clean.len()].to_vec()
+            })
+            .collect();
+        let scores: Vec<[f64; 6]> = std::thread::scope(|sc| {
+            let hs: Vec<_> = ys
+                .iter()
+                .zip(scorers.iter_mut())
+                .map(|(y, d)| {
+                    let clean = &clean;
+                    sc.spawn(move || {
+                        let m = d.score(y, RATE);
+                        [
+                            metrics::si_sdr(clean, y),
+                            metrics::stoi(clean, y, RATE).unwrap_or(f64::NAN),
+                            m.sig,
+                            m.bak,
+                            m.ovrl,
+                            m.p808,
+                        ]
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (ei, (name, (y, sc))) in all.iter().zip(ys.iter().zip(&scores)).enumerate() {
+            for key in [(ei, snr_k), (ei, i32::MAX)] {
+                let e = acc.entry(key).or_insert(([0.0; 6], 0));
+                for (s, v) in e.0.iter_mut().zip(sc) {
+                    *s += v;
+                }
+                e.1 += 1;
+            }
+            if let (Some(o), true) = (&out, fi < keep) {
+                wav::write_mono_f32(&o.join(format!("{id}_{name}.wav")), RATE, y).unwrap();
+                if ei == 0 {
+                    wav::write_mono_f32(&o.join(format!("{id}_clean.wav")), RATE, &clean).unwrap();
+                }
+            }
+        }
+        if fi % 20 == 19 {
+            eprintln!("{} / {} files, {:.0} s", fi + 1, files.len(), t0.elapsed().as_secs_f64());
+        }
+    }
+    println!("| SNR dB | engine | n | SI-SDR dB | STOI | DNSMOS SIG | BAK | OVRL | P.808 |");
+    println!("|---|---|---|---|---|---|---|---|---|");
+    let by_snr: std::collections::BTreeMap<(i32, usize), ([f64; 6], usize)> =
+        acc.iter().map(|(&(e, k), v)| ((k, e), *v)).collect();
+    for ((snr_k, ei), (s, n)) in by_snr {
+        let nn = n as f64;
+        let snr = if snr_k == i32::MAX { "all".to_string() } else { format!("{}", snr_k as f64 / 10.0) };
+        println!(
+            "| {snr} | {} | {n} | {:.2} | {:.3} | {:.2} | {:.2} | {:.2} | {:.2} |",
+            all[ei],
+            s[0] / nn,
+            s[1] / nn,
+            s[2] / nn,
+            s[3] / nn,
+            s[4] / nn,
+            s[5] / nn
+        );
+    }
+}
+
 #[repr(C)]
 struct Timespec {
     sec: i64,
@@ -490,6 +602,7 @@ fn main() {
         Some("run") => cmd_run(&a),
         Some("dtln-cmp") => cmd_dtln_cmp(&a),
         Some("pace") => cmd_pace(&a),
+        Some("vctk") => cmd_vctk(&a),
         Some("real") => cmd_real(&a),
         Some("dnsmos") => {
             let mut d = dnsmos::Dnsmos::new();

@@ -10,7 +10,7 @@ Rust with no Python anywhere.**
 - At run time: Rust → the shared `g14d-npu` crate (one XRT shim for mic and face, [npu-architecture.md](npu-architecture.md)) → the NPU. Per hop the CPU does the 512-point FFT, the overlap-add and a 7 KB in /
   6 KB out copy. The NPU does both stages: 4 LSTMs, the mask, the inverse DFT (folded into conv1), the layer norm, and the
   dense and conv layers.
-- **Output vs ONNX Runtime's DTLN: 48.4 dB SNR, DNSMOS identical** (SIG/BAK/OVRL 2.87/3.54/2.42 vs 2.86/3.55/2.42).
+- **Output vs ONNX Runtime's DTLN: 53.0 dB SNR (48.4 before `conv_even` rounding), DNSMOS identical** (SIG/BAK/OVRL 2.87/3.54/2.42 vs 2.86/3.55/2.42).
   Latency is the same, 32 ms end to end at 48 kHz.
 - **CPU, paced like a live stream (48 kHz frames every 10 ms, whole process): 1.2–1.9 % of one core, vs 6.5–7.1 %
   for DTLN on ONNX Runtime**, measured the same way. The NPU engine alone (without resampling) uses 0.77 %.
@@ -89,7 +89,7 @@ Design, one AIE core (`aie/dtln.cc`, ~300 lines of AIE API C++):
 
 | Measure (Performance profile, AC, NPU pmode default) | DTLN on NPU | DTLN on ONNX Runtime (CPU) |
 |---|---|---|
-| Output vs ORT DTLN, 20 s voiced + pink 5 dB | 48.4 dB SNR | — |
+| Output vs ORT DTLN, 20 s voiced + pink 5 dB | 53.0 dB SNR (48.4 before `conv_even`, [results](../bench/npu/results/2026-12-13-dtln-conv-even.md)) | — |
 | DNSMOS SIG / BAK / OVRL / P.808 (same input) | 2.87 / 3.54 / 2.42 / 2.58 | 2.86 / 3.55 / 2.42 / 2.58 |
 | Latency, 48 kHz in → out | 32.0 ms | 32.0 ms |
 | CPU, whole process, live-paced 10 ms frames (incl. 48↔16 kHz resampling) | **1.2–1.9 %** of one core | 6.5–7.1 % |

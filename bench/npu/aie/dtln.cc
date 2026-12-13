@@ -179,6 +179,7 @@ __attribute__((noinline)) static void post(int l) {
 extern "C" {
 
 void dtln_begin(float *in) {
+  ::aie::set_rounding(aie::rounding_mode::conv_even);
   for (int i = 0; i < 816; i++) xin[i] = in[i];
   for (int i = 0; i < 1024; i++) st[i] = in[816 + i];
   for (int i = 0; i < 576; i++) z[i] = (bfloat16)0.0f;
@@ -188,6 +189,7 @@ void dtln_begin(float *in) {
 }
 
 void dtln_chunk(bfloat16 *w) {
+  ::aie::set_rounding(aie::rounding_mode::conv_even);
   int seg = 0;
   while (seg < CH / 64) {
     const int k = L[layer].k;
@@ -213,6 +215,7 @@ void dtln_chunk(bfloat16 *w) {
 }
 
 void dtln_end(float *out) {
+  ::aie::set_rounding(aie::rounding_mode::conv_even);
   for (int i = 0; i < 512; i++) out[i] = g[i];
   for (int i = 0; i < 1024; i++) out[512 + i] = st[i];
 }

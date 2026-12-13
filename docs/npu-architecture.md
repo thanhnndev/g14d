@@ -47,7 +47,7 @@ while for conv1x1 bytes and words were both bit-exact here (2026-12-13), so the 
   reciprocal. Int8 conv kernels round half-up (`(sum + 2^(s-1)) >> s`), checked bit-exact.
 - **Core memory:** large cores need `stack_size` / data size attributes or aiecc refuses them (`mlir::core_attrs`).
 - **Mic result (mic branch, 2026-12-13):** whole DTLN in one dispatch per hop, built from Rust with Peano + aiecc, output
-  equal to ONNX Runtime within 48.4 dB SNR, same DNSMOS; live-paced CPU 1.2–1.9 % vs 6.5–7.1 % for ONNX Runtime on CPU.
+  equal to ONNX Runtime within 53.0 dB SNR, same DNSMOS; live-paced CPU 1.2–1.9 % vs 6.5–7.1 % for ONNX Runtime on CPU.
 
 ## Verified on this machine (2026-12-13)
 

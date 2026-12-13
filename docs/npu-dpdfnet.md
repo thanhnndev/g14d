@@ -109,7 +109,8 @@ default f32 → bf16 conversion is not round-to-nearest-even; without `aie::set_
 Library rules agreed with the coordinator (2026-12-13): every bf16 kernel sets `conv_even` rounding on entry;
 `ops::build` for chained designs passes `--expand-load-pdis --reconfig-teardown` by default (via
 `Toolchain::build_full_elf_with`; SFace 6.96 → 4.67 ms, bit-exact). To do when DTLN is next touched: rerun it with
-`conv_even` and report whether its 48.4 dB gap to ORT closes.
+`conv_even` and report whether its 48.4 dB gap to ORT closes. **Done: 53.0 dB vs ORT, 50.6 dB vs f32 = the bf16
+emulation ceiling** ([results](../bench/npu/results/2026-12-13-dtln-conv-even.md)).
 
 ### Step: embedding + decoder heads on the NPU (2026-12-13)
 

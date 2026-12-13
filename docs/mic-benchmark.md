@@ -168,7 +168,7 @@ DTLN now also runs whole on the NPU, from our own kernel, built and run from Rus
 
 - `dtln-rs`: DTLN in plain Rust f32 from the ONNX weights, no ONNX Runtime. It equals `dtln` (ORT) at 124 dB SNR. This is
   a reference, not a fast path (naive mat-vec, ~0.9× real time).
-- `dtln-npu`: the whole hop on the NPU. It differs from `dtln` by 48.4 dB SNR with the same DNSMOS and the same 32 ms latency.
+- `dtln-npu`: the whole hop on the NPU. It differs from `dtln` by 53.0 dB SNR (48.4 before `conv_even` rounding) with the same DNSMOS and the same 32 ms latency.
 - `dtln-cmp [--in x.wav]`: the three DTLN engines on one input (SNR vs ORT, DNSMOS).
 - `pace [--engines a,b]`: each engine live-paced (one 10 ms frame every 10 ms), CPU of the whole process:
 

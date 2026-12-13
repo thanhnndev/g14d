@@ -140,11 +140,43 @@ and dispatch the no-op kernel. Normal user, power mode default, 10 000 runs afte
 | p99 | 136–182 µs |
 | min / max | 60 µs / 556–897 µs |
 
-So the plumbing (Rust → XRT → amdxdna → NPU) works on Arch without the Ryzen AI SDK. The XRT C API only covers the
+So the plumbing (Rust → XRT → amdxdna → NPU) works on Arch without the Ryzen AI SDK (this nop test proves dispatch only; the conv layer below proves real compute). The XRT C API only covers the
 old xclbin/PL kernels (no `hw_context`), so a C++ shim (or the `cxx` crate) is required either way. For face unlock
 the ~60 ms context setup must happen once per service start, not per frame; per frame the dispatch floor is ~70 µs.
 
-What runs on the NPU is the open question: this proves dispatch, not a CNN.
+#### Measured: an int8 conv layer from Rust, built without Python (2026-12-13)
+
+mlir-aie 1.5.0 (`mlir_aie` cp314 wheel, 279 MB) and Peano (`llvm-aie` nightly `2026120415`, 155 MB) are installed in a
+build-only venv at `~/.local/share/g14d/npu/mlir-aie-venv` (outside the repo). Their tools are native binaries:
+`aiecc` (C++) compiles the design MLIR, Peano `clang++` compiles the core kernels. Python (IRON) is only one way to
+*write* the MLIR; it is not needed to build or run.
+
+[`bench/npu-xrt/designs/conv1x1`](../bench/npu-xrt/designs/conv1x1/): mlir-aie's `ml/conv2d` design (1×1 conv, int8,
+32×32, 64→64, one core, kernel `conv2dk1_i8`), built by [`build-design.sh`](../bench/npu-xrt/build-design.sh) with
+Python blocked (fake `python3` on `PATH` logs any call: none), run from Rust
+([`conv1x1.rs`](../bench/npu-xrt/conv1x1.rs) + C++ XRT shim [`aiert.cpp`](../bench/npu-xrt/aiert.cpp)) on Arch XRT 2.25:
+
+| Measure (3 runs × 1000) | Result |
+|---|---|
+| correctness vs Rust reference | **bit-exact** (65 536 outputs; rounding is half-up, `(sum + 2^(s−1)) >> s`, saturate) |
+| open + register xclbin + context + kernel + buffers | 155 ms first, then 58–59 ms |
+| first run | 430–480 µs |
+| per run incl. input sync to device and output sync back, p50 | 82–85 µs |
+| p99 | 109–126 µs |
+| throughput at p50 | ~50 GMAC/s on **one** of 32 cores |
+
+Two host details that cost a debugging round and matter for g14d's own host code:
+
+- mlir-aie 1.5.0 passes the **instruction stream size in bytes** as kernel argument 2 (its own runtime,
+  `aie/utils/hostruntime/xrtruntime/hostruntime.py`); the older `test.cpp` passes the word count, which here runs a
+  quarter of the stream.
+- Every buffer must be synced to the device once after allocation: zeroing an output buffer on the host and not
+  syncing it let dirty cache lines overwrite what the NPU wrote, so the first run returned garbage.
+
+For scale: SFace's 13 pointwise layers are 540 MMAC; at this single-core rate that is ~11 ms, and a design spread over
+more cores/columns should go well below that. This is an extrapolation, not a measurement.
+
+One conv layer runs; the next question is a whole network (SFace, layer list below).
 
 #### How a Rust program can run a CNN on the XDNA2 NPU (survey 2026-12-13)
 
@@ -274,13 +306,11 @@ quick reference for what NPU latency to expect, and that would cost installing a
 
 Concrete next steps for A (downloads need a yes):
 
-1. venv (Python 3.14 is supported by the wheel) with `mlir_aie` 1.5.0 (266 MB, from the GitHub release
-   `expanded_assets/v1.5.0`) + Peano (`llvm-aie`, size to check) — build-time only.
-2. Build and run one existing int8 design (`ml/conv2d` or `ml/mobilenet`) on this NPU through Arch XRT 2.25, from
-   Python first, then replay its `xclbin` + instructions from `bench/npu-xrt` in Rust. This settles "does an mlir-aie CNN
-   run natively here" before writing any kernel.
-3. SFace first (single output, pure conv chain): fold BN, quantise per-tensor power-of-two (Brevitas or Quark, IR
-   calibration frames), write the PReLU epilogue, map 27 layers; Gemm on CPU at first. Check embeddings against the fp32
+1. ☑ build-only venv with `mlir_aie` 1.5.0 (279 MB) + Peano (155 MB), 2026-12-13.
+2. ☑ one int8 conv layer built without Python and run bit-exact from Rust on Arch XRT 2.25 (measured above).
+3. SFace first (single output, pure conv chain): fold BN, quantise per-tensor power-of-two (calibrated on IR frames;
+   the quantiser can be our own Rust code, since the scheme is just power-of-two shifts), write the PReLU epilogue,
+   map 27 layers; generate the design MLIR from Rust instead of IRON Python; Gemm on CPU at first. Check embeddings against the fp32
    CPU model on the same frames (cosine distance).
 4. YuNet next (MaxPool, upsample, 12 heads → one buffer), or keep YuNet on the CPU if SFace on the NPU already meets
    the latency target: measure before deciding.

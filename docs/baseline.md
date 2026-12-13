@@ -98,6 +98,9 @@ to be measured (ROADMAP Phase 1a).
 From Rust (2026-12-13, [`bench/npu-xrt`](../bench/npu-xrt/): Rust → C++ shim → XRT 2.25 `xrt::ext::kernel`, same
 `nop.elf`): context setup 57–64 ms (180 ms first), dispatch p50 70–74 µs, p99 136–182 µs over 10 000 runs, 4 runs.
 Details in [face-unlock.md](face-unlock.md#measured-rust-reaches-the-npu-on-this-machine-2026-12-13).
+An mlir-aie int8 1×1 conv (32×32, 64→64, one core), built with `aiecc` + Peano and no Python, runs bit-exact from Rust:
+p50 82–85 µs per run including buffer syncs, ~50 GMAC/s on one core
+([face-unlock.md](face-unlock.md#measured-an-int8-conv-layer-from-rust-built-without-python-2026-12-13)).
 
 ONNX on the NPU: not run yet. Nothing on this machine provides the Vitis AI execution provider (Arch `onnxruntime-*`
 1.29 packages have CPU/CUDA/ROCm only; no Ryzen AI files installed). See ROADMAP Phase 1a.

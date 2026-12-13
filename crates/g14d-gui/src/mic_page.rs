@@ -142,9 +142,9 @@ impl App {
                     "not available"
                 }),
             ));
-        if s.active_engine == "npu-dtln" {
+        if s.active_engine != "off" {
             body = body.push(ui::fact(
-                "Late NPU steps done on the CPU",
+                "Late steps passed through unprocessed",
                 ui::value(s.fallback_count.to_string()),
             ));
         }

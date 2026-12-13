@@ -10,8 +10,8 @@ NAME=g14d-x86_64-linux
 OUT=dist/$NAME
 rm -rf "$OUT" "dist/$NAME.tar.gz" "dist/$NAME.tar.gz.sha256"
 mkdir -p "$OUT"/{bin,lib/ladspa,share/systemd/user,share/applications,share/noctalia/plugins,share/g14d/umbriel}
-for b in g14d g14 g14d-gui g14d-tray g14d-shell; do install -m755 "target/release/$b" "$OUT/bin/$b"; done
-install -m644 target/release/libg14d_dsp.so "$OUT/lib/ladspa/"
+for b in g14d g14 g14d-gui g14d-tray g14d-shell g14d-mic-setup; do install -m755 "target/release/$b" "$OUT/bin/$b"; done
+install -m644 target/release/libg14d_dsp.so target/release/libg14d_mic.so "$OUT/lib/ladspa/"
 install -m644 packaging/systemd/g14d.service packaging/systemd/g14d-tray.service "$OUT/share/systemd/user/"
 install -m644 packaging/desktop/dev.thanhnn.g14d.desktop "$OUT/share/applications/"
 cp -r packaging/noctalia/g14d "$OUT/share/noctalia/plugins/g14d"

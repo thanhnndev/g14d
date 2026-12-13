@@ -9,8 +9,8 @@ pkgdesc="ASUS ROG Zephyrus G14 (GA403WM) companion: speaker presets on PipeWire,
 arch=(x86_64)
 url="https://github.com/thanhnndev/g14d"
 license=(MIT)
-depends=(gcc-libs glibc pipewire wireplumber libpulse wayland libxkbcommon)
-makedepends=(cargo git)
+depends=(gcc-libs glibc pipewire wireplumber libpulse wayland libxkbcommon xrt-plugin-amdxdna)
+makedepends=(cargo git xrt)
 optdepends=(
   'asusctl: ASUS controls in the settings window and the panel (asusd)'
   'noctalia: the g14d bar panel'
@@ -49,10 +49,11 @@ check() {
 package() {
   cd "$_pkgname"
   local b
-  for b in g14d g14 g14d-gui g14d-tray g14d-shell; do
+  for b in g14d g14 g14d-gui g14d-tray g14d-shell g14d-mic-setup; do
     install -Dm755 "target/release/$b" "$pkgdir/usr/bin/$b"
   done
   install -Dm644 target/release/libg14d_dsp.so "$pkgdir/usr/lib/ladspa/libg14d_dsp.so"
+  install -Dm644 target/release/libg14d_mic.so "$pkgdir/usr/lib/ladspa/libg14d_mic.so"
   install -Dm644 packaging/systemd/g14d.service "$pkgdir/usr/lib/systemd/user/g14d.service"
   install -Dm644 packaging/systemd/g14d-tray.service "$pkgdir/usr/lib/systemd/user/g14d-tray.service"
   install -Dm644 packaging/desktop/dev.thanhnn.g14d.desktop "$pkgdir/usr/share/applications/dev.thanhnn.g14d.desktop"

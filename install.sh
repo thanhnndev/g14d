@@ -82,6 +82,7 @@ if [ ! -x "$HERE/bin/g14d" ]; then
 fi
 
 # Installing from a bundle ($HERE/bin, $HERE/lib, $HERE/share).
+[ -e /usr/lib/libxrt_coreutil.so.2 ] || echo "note: XRT (xrt-plugin-amdxdna) not found; G14 Mic needs it for the NPU"
 for cmd in pipewire wpctl pactl systemctl; do
   command -v $cmd >/dev/null || die "$cmd not found: install pipewire, wireplumber and pipewire-pulse first"
 done
@@ -96,6 +97,7 @@ put() { # put SRC DEST MODE: install a file and record it
 }
 for b in "$HERE"/bin/*; do put "$b" "$PREFIX/bin/$(basename "$b")" 755; done
 put "$HERE/lib/ladspa/libg14d_dsp.so" "$PREFIX/lib/ladspa/libg14d_dsp.so" 644
+put "$HERE/lib/ladspa/libg14d_mic.so" "$PREFIX/lib/ladspa/libg14d_mic.so" 644
 
 UNIT_DIR=$CONFIG_HOME/systemd/user
 for u in g14d g14d-tray; do
@@ -134,6 +136,12 @@ if [ "$SETUP" = 1 ]; then
   "$PREFIX/bin/g14" setup "${SETUP_ARGS[@]}"
 else
   say "files installed; run \`$PREFIX/bin/g14 setup\` to start g14d"
+fi
+# G14 Mic (noise suppression) needs the DPDFNet2 model; until it is there the source passes the mic through.
+if [ ! -f "$DATA_HOME/g14d/models/dpdfnet2_48khz_hr.onnx" ]; then
+  echo "note: for noise suppression on \"G14 Mic\", put dpdfnet2_48khz_hr.onnx (DPDFNet2, Apache-2.0) in $DATA_HOME/g14d/models/"
+elif [ ! -d "$DATA_HOME/g14d/npu/designs" ] && [ -x "$PREFIX/bin/g14d-mic-setup" ]; then
+  echo "note: run \`$PREFIX/bin/g14d-mic-setup\` once (about 3 min) to run noise suppression on the NPU instead of the CPU"
 fi
 if command -v umbriel >/dev/null && ! grep -qs 'thanhnn' "$CONFIG_HOME/umbriel/config.toml"; then
   echo "note: for the quick-settings popover on Umbriel, append $DATA_HOME/g14d/umbriel/g14d.toml to ~/.config/umbriel/config.toml"

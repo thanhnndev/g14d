@@ -23,7 +23,7 @@ pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$NU
   media.class=Audio/Sink audio.channels=2 audio.position=[FL FR] object.linger=true }" >/dev/null
 sleep 0.5; NULL_ID=$(id_of $NULL); echo "null sink id $NULL_ID"
 mkdir -p "$W/config" "$W/state" "$W/run"
-printf 'speaker.sink = %s\nspeaker.node_prefix = %s\nspeaker.description = g14d daemon test\n' $NULL $PREFIX > "$W/config/config"
+printf 'speaker.sink = %s\nspeaker.node_prefix = %s\nspeaker.description = g14d daemon test\nmic.enabled = false\n' $NULL $PREFIX > "$W/config/config"
 export G14D_CONFIG_DIR=$W/config G14D_STATE_DIR=$W/state G14D_RUNTIME_DIR=$W/run
 dbus-run-session -- bash -c '
   '"$BIN"'/g14d 2> "'"$W"'/daemon.log" & DPID=$!

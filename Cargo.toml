@@ -14,3 +14,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The denoiser runs paced in real time in its tests (and in a debug plugin): optimize it in dev builds too.
+[profile.dev.package.g14d-denoise]
+opt-level = 3

@@ -145,11 +145,9 @@ pub struct Dpdfnet {
 
 /// The parts of DPDFNet2 that run on the NPU.
 pub struct NpuParts {
-    pub mid: Option<crate::dpdf_npu::NpuMid>,
-    pub erb: Option<crate::dpdf_npu::NpuRnn>,
-    pub df: Option<crate::dpdf_npu::NpuRnn>,
-    pub enc: Option<crate::dpdf_npu::NpuEnc>,
-    pub dec: Option<crate::dpdf_npu::NpuDec>,
+    pub enc: crate::dpdf_npu::NpuEnc,
+    pub rnns: crate::dpdf_npu::NpuRnns,
+    pub mid_dec: crate::dpdf_npu::NpuMidDec,
 }
 
 impl Dpdfnet {
@@ -167,28 +165,17 @@ impl Dpdfnet {
         d
     }
     /// The structured model (bf16) with its embedding GRU and decoder heads on the NPU (`dpdf_npu`).
-    pub fn npu(model: &str, rnn: bool) -> Dpdfnet {
+    /// The whole network on the NPU (three dispatches per hop); host: features and the deep filter.
+    pub fn npu(model: &str) -> Dpdfnet {
         crate::dpdf::BF16_ACT.store(true, std::sync::atomic::Ordering::Relaxed);
-        crate::dpdf::BF16_STORE.store(rnn, std::sync::atomic::Ordering::Relaxed);
+        crate::dpdf::BF16_STORE.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut d = Self::structured(model, true);
         if let Backend::St(m, _, _, parts) = &mut d.s {
             let t = std::env::temp_dir();
-            // G14D_NPU_ONLY=erb: only the erb RNN design (debugging context switches)
-            let only_erb = std::env::var("G14D_NPU_ONLY").is_ok_and(|v| v == "erb");
-            let mid = (!only_erb).then(|| crate::dpdf_npu::NpuMid::open(m, &t.join("g14d-dpdf-mid")).expect("NPU DPDFNet2 stage"));
-            let (erb, df) = if only_erb {
-                (Some(crate::dpdf_npu::NpuRnn::open(&m.dprnn_erb, 40, &t.join("g14d-dpdf-rnn-erb")).expect("NPU erb RNN")), None)
-            } else if rnn {
-                (
-                    Some(crate::dpdf_npu::NpuRnn::open(&m.dprnn_erb, 40, &t.join("g14d-dpdf-rnn-erb")).expect("NPU erb RNN")),
-                    Some(crate::dpdf_npu::NpuRnn::open(&m.dprnn_df, 48, &t.join("g14d-dpdf-rnn-df")).expect("NPU df RNN")),
-                )
-            } else {
-                (None, None)
-            };
-            let enc = rnn.then(|| crate::dpdf_npu::NpuEnc::open(m, &t.join("g14d-dpdf-enc")).expect("NPU encoders"));
-            let dec = rnn.then(|| crate::dpdf_npu::NpuDec::open(m, &t.join("g14d-dpdf-dec")).expect("NPU decoder"));
-            *parts = Some(Box::new(NpuParts { mid, erb, df, enc, dec }));
+            let enc = crate::dpdf_npu::NpuEnc::open(m, &t.join("g14d-dpdf-enc")).expect("NPU encoders");
+            let rnns = crate::dpdf_npu::NpuRnns::open(m, &t.join("g14d-dpdf-rnns")).expect("NPU RNNs");
+            let mid_dec = crate::dpdf_npu::NpuMidDec::open(m, &t.join("g14d-dpdf-middec")).expect("NPU mid + decoder");
+            *parts = Some(Box::new(NpuParts { enc, rnns, mid_dec }));
         }
         d
     }
@@ -271,11 +258,10 @@ impl Denoiser for Dpdfnet {
             Backend::St(m, st, _, parts) => {
                 let hooks = match parts.as_deref_mut() {
                     Some(p) => crate::dpdf::Hooks {
-                        mid: p.mid.as_mut().map(|m| m as &mut dyn crate::dpdf::Mid),
-                        erb_rnn: p.erb.as_mut().map(|r| r as &mut dyn crate::dpdf::Rnn),
-                        df_rnn: p.df.as_mut().map(|r| r as &mut dyn crate::dpdf::Rnn),
-                        enc: p.enc.as_mut().map(|r| r as &mut dyn crate::dpdf::Enc),
-                        dec: p.dec.as_mut().map(|r| r as &mut dyn crate::dpdf::Dec),
+                        enc: Some(&mut p.enc),
+                        rnns: Some(&mut p.rnns),
+                        mid_dec: Some(&mut p.mid_dec),
+                        ..Default::default()
                     },
                     None => crate::dpdf::Hooks::default(),
                 };
@@ -295,8 +281,8 @@ impl Denoiser for Dpdfnet {
         if let Backend::St(_, st, init, parts) = &mut self.s {
             **st = (**init).clone();
             if let Some(p) = parts {
-                p.mid.iter_mut().for_each(|m| m.reset());
-                p.erb.iter_mut().chain(p.df.iter_mut()).for_each(|r| r.reset());
+                p.rnns.reset();
+                p.mid_dec.reset();
             }
         }
         self.state.copy_from_slice(&self.init);

@@ -188,3 +188,22 @@ Kernel speedups on the way: position-wise linear and the GRU-over-sequence input
 
 Next: fewer dispatches (merge designs; the limit is 16 shim MM2S channels for 25 weight streams), then CPU load and
 the g14d node / GUI wiring.
+
+### Step: three dispatches per hop (2026-12-13)
+
+`Design::combine` puts several designs side by side in one dispatch (FIFOs, workers and memtiles renumbered);
+`Design::connect` feeds a host input from another part's host output inside the device. Now: encoders (4 cores) →
+both RNN paths (12 cores) → mid stage + ERB decoder + convp (9 cores, the mid stage's `d` goes straight into the
+decoder through a memtile join).
+
+aiecc quirk: combining [mid, decoder] in that order fails with `objectfifo.pool ... segment 0 has no drainer` on a
+memtile join that compiles fine alone; [decoder, mid] builds. The combined builds take minutes (core placement).
+
+| check | result |
+|---|---|
+| engine vs ORT, p257_008 | 52.4 dB |
+| café quick check, 10 files | identical to f32 (SI-SDR 17.02, OVRL 3.07, P.808 3.52) |
+| dispatch p50 per hop | encoders 0.97, RNNs 2.38, mid+dec 2.74 ms = 6.1 ms (was 7.9 ms over 5 dispatches) |
+
+All 25 cores in one dispatch would need 25 weight streams against 16 shim MM2S channels; that needs weights
+distributed through memtiles or shared shim channels.

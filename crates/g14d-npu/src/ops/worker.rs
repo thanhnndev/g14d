@@ -325,6 +325,68 @@ pub struct HostLayout {
 }
 
 impl Design {
+    /// One design running `parts` side by side in one dispatch; returns it and each part's first FIFO index (a
+    /// part's FIFO `i` is `base + i` in the result). Workers and memory tiles are renumbered the same way.
+    pub fn combine(parts: Vec<Design>) -> (Design, Vec<usize>) {
+        let (mut fifos, mut links, mut workers, mut bases) = (vec![], vec![], vec![], vec![]);
+        let (mut arena, mut stack, mut mem_base) = (0, 0, 0);
+        for p in parts {
+            let (fb, wb) = (fifos.len(), workers.len());
+            let n_mem = p.fifos.iter().flat_map(|f| f.to.iter().chain([&f.from])).filter_map(|e| if let End::Mem(i) = e { Some(i + 1) } else { None }).max().unwrap_or(0);
+            let end = |e: End| match e {
+                End::Worker(k) => End::Worker(k + wb),
+                End::Mem(i) => End::Mem(i + mem_base),
+                h => h,
+            };
+            for f in &p.fifos {
+                fifos.push(Fifo { bytes: f.bytes, count: f.count, from: end(f.from), to: f.to.iter().map(|&e| end(e)).collect() });
+            }
+            for (srcs, dst) in &p.links {
+                links.push((srcs.iter().map(|i| i + fb).collect(), dst + fb));
+            }
+            for w in &p.workers {
+                let mut w = w.clone();
+                if w.arena == 0 {
+                    w.arena = p.arena;
+                }
+                for it in w.items.iter_mut() {
+                    match it {
+                        Item::In { fifo, .. } | Item::Out { fifo, .. } | Item::Bind { fifo, .. } | Item::Release { fifo, .. } => *fifo += fb,
+                        Item::Op { .. } => {}
+                    }
+                }
+                workers.push(w);
+            }
+            arena = arena.max(p.arena);
+            stack = stack.max(p.stack);
+            mem_base += n_mem;
+            bases.push(fb);
+        }
+        (Design { fifos, links, workers, arena, stack }, bases)
+    }
+
+    /// Feed host input FIFO `input` from host output FIFO `output` instead (same element size and count): `output`
+    /// goes to `input`'s consumers, `input` is removed (FIFOs after it move down by one).
+    pub fn connect(&mut self, output: usize, input: usize) {
+        let (o, i) = (&self.fifos[output], &self.fifos[input]);
+        assert!(o.to == [End::Host] && i.from == End::Host && o.bytes == i.bytes && o.count == i.count, "connect: {o:?} -> {i:?}");
+        self.fifos[output].to = self.fifos[input].to.clone();
+        self.fifos.remove(input);
+        let re = |f: usize| if f == input { if output > input { output - 1 } else { output } } else if f > input { f - 1 } else { f };
+        for (srcs, dst) in self.links.iter_mut() {
+            srcs.iter_mut().for_each(|f| *f = re(*f));
+            *dst = re(*dst);
+        }
+        for w in self.workers.iter_mut() {
+            for it in w.items.iter_mut() {
+                match it {
+                    Item::In { fifo, .. } | Item::Out { fifo, .. } | Item::Bind { fifo, .. } | Item::Release { fifo, .. } => *fifo = re(*fifo),
+                    Item::Op { .. } => {}
+                }
+            }
+        }
+    }
+
     pub fn host_layout(&self) -> HostLayout {
         let (mut ins, mut outs, mut weights, mut states) = (vec![], vec![], vec![], vec![]);
         let (mut ib, mut ob, mut wb) = (0, 0, 0);

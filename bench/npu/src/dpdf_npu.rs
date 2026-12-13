@@ -84,6 +84,7 @@ pub struct NpuMid {
     pub times: Vec<f64>,
 }
 
+#[allow(dead_code)] // single-design runs, kept for per-stage debugging
 impl NpuMid {
     pub fn open(m: &Model, dir: &Path) -> Result<NpuMid, String> {
         let d = design(m);
@@ -245,6 +246,7 @@ pub struct NpuRnn {
     pub times: Vec<f64>,
 }
 
+#[allow(dead_code)]
 impl NpuRnn {
     pub fn open(blocks: &[Dprnn; 2], w: usize, dir: &Path) -> Result<NpuRnn, String> {
         let d = rnn_design(blocks, w);
@@ -536,7 +538,7 @@ pub fn dec_design(m: &Model) -> Design {
     let row = 2 * 64; // bf16 row bytes
     let nst = 480 / MSTRIP;
     let fifos = vec![
-        Fifo { bytes: 4 * 64 * 40 + row * 40 + row * 80, count: 1, from: End::Host, to: vec![End::Worker(0)] }, // 0 [d f32 | e3 | e2]
+        Fifo { bytes: row * 40 + row * 80, count: 1, from: End::Host, to: vec![End::Mem(3)] }, // 0 [e3 | e2]
         Fifo { bytes: row * 80, count: 1, from: End::Worker(0), to: vec![End::Mem(0)] }, // 1 x1
         Fifo { bytes: row * 160, count: 1, from: End::Host, to: vec![End::Mem(0)] }, // 2 e1
         Fifo { bytes: row * 240 + HDR, count: 1, from: End::Mem(0), to: vec![End::Worker(1), End::Worker(2)] }, // 3 [x1 | e1]
@@ -549,23 +551,25 @@ pub fn dec_design(m: &Model) -> Design {
         Fifo { bytes: 4 * 480, count: 1, from: End::Worker(4), to: vec![End::Host] }, // 10 mask
         Fifo { bytes: row * 96, count: 5, from: End::Host, to: vec![End::Worker(5)] }, // 11 c0 frames
         Fifo { bytes: 4 * 16 * 96, count: 1, from: End::Worker(5), to: vec![End::Host] }, // 12 qp [96][16]
+        Fifo { bytes: 4 * 64 * 40, count: 1, from: End::Host, to: vec![End::Mem(3)] }, // 13 d f32 (the mid stage's)
+        Fifo { bytes: row * 120 + HDR + 4 * 64 * 40, count: 1, from: End::Mem(3), to: vec![End::Worker(0)] }, // 14 [e3 | e2 | d]
     ];
-    let links = vec![(vec![1, 2], 3), (vec![4, 5], 6), (vec![7, 8], 9)];
+    let links = vec![(vec![1, 2], 3), (vec![4, 5], 6), (vec![7, 8], 9), (vec![0, 13], 14)];
     let mut workers = vec![];
     // U0: d += skip0(e3); x0 = bf16(d); x1 = up0(x0) + skip1(e2)
     let mut b = Builder::default();
     let x0 = b.arena.alloc(row * 40);
     let u = b.arena.alloc(row * 20);
     let f = b.arena.alloc(4 * 64 * 20);
-    let (d, e3, e2) = (bound(0, 0), bound(0, 4 * 64 * 40), bound(0, 4 * 64 * 40 + row * 40));
-    b.w.items.push(Item::Bind { fifo: 0, slot: 0, produce: false });
+    let (e3, e2, d) = (bound(0, 0), bound(0, row * 40), bound(0, row * 120 + HDR));
+    b.w.items.push(Item::Bind { fifo: 14, slot: 0, produce: false });
     b.w.items.push(Item::Bind { fifo: 1, slot: 1, produce: true });
     skip_op(&mut b, &m.skips[0], e3, d, 40);
     b.ew_to(Ew::Copy, d, None, None, Some(x0), 64 * 40);
     for j in 0..4 {
         up_rows(&mut b, &m.ups[0], &m.skips[1], (x0, 0), 40, 20 * j as isize, 20, e2 + row * 20 * j, u, f, bound(1, row * 20 * j));
     }
-    b.w.items.push(Item::Release { fifo: 0, produce: false });
+    b.w.items.push(Item::Release { fifo: 14, produce: false });
     b.w.items.push(Item::Release { fifo: 1, produce: true });
     workers.push(b.finish());
     // U1a, U1b: x2 rows [80h, 80h + 80) = up1(x1) + skip2(e1)
@@ -668,6 +672,7 @@ pub struct NpuDec {
     pub times: Vec<f64>,
 }
 
+#[allow(dead_code)]
 impl NpuDec {
     pub fn open(m: &Model, dir: &Path) -> Result<NpuDec, String> {
         let d = dec_design(m);
@@ -691,20 +696,9 @@ impl NpuDec {
 
 impl Dec for NpuDec {
     fn run(&mut self, d: &[f32], e: &[Vec<f32>; 4], c0_hist: &[f32]) -> (Vec<f32>, Vec<f32>) {
-        {
-            // [d f32 | e3 bf16 | e2 bf16]
-            let buf = self.s.input(0, 0, &self.d);
-            buf[..HDR].fill(0);
-            let mut o = HDR;
-            for x in d {
-                buf[o..o + 4].copy_from_slice(&x.to_le_bytes());
-                o += 4;
-            }
-            for x in e[3].iter().chain(&e[2]) {
-                buf[o..o + 2].copy_from_slice(&bf16(*x).to_le_bytes());
-                o += 2;
-            }
-        }
+        self.put(13, 0, d, true);
+        let e32: Vec<f32> = e[3].iter().chain(&e[2]).copied().collect();
+        self.put(0, 0, &e32, false);
         self.put(2, 0, &e[1], false);
         for s in 0..480 / MSTRIP {
             let rows: Vec<f32> = (0..XROWS)
@@ -737,5 +731,142 @@ impl Drop for NpuDec {
             t.sort_by(|a, b| a.partial_cmp(b).unwrap());
             eprintln!("dpdf-npu decoder: {} hops, dispatch p50 {:.0} µs, p99 {:.0} µs", t.len(), t[t.len() / 2], t[t.len() * 99 / 100]);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Combined designs (one dispatch each): both RNN paths side by side; mid stage + ERB decoder + convp with the mid
+// stage's d fed straight into the decoder.
+
+use crate::dpdf::{MidDec, Rnns};
+
+fn open_session(d: &Design, dir: &Path) -> Result<Session, String> {
+    let tc = Toolchain::discover()?;
+    let (x, i) = d.build(dir, &tc)?;
+    Session::open(d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))
+}
+
+fn put_bf16(s: &mut Session, d: &Design, fifo: usize, k: usize, v: &[f32], reset: bool) {
+    let buf = s.input(fifo, k, d);
+    buf[..HDR].fill(0);
+    buf[0] = u8::from(reset);
+    for (i, x) in v.iter().enumerate() {
+        buf[HDR + 2 * i..HDR + 2 * i + 2].copy_from_slice(&bf16(*x).to_le_bytes());
+    }
+}
+
+fn report(name: &str, t: &[f64]) {
+    let mut t = t.to_vec();
+    if t.len() > 10 {
+        t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("dpdf-npu {name}: {} hops, dispatch p50 {:.0} µs, p99 {:.0} µs", t.len(), t[t.len() / 2], t[t.len() * 99 / 100]);
+    }
+}
+
+pub struct NpuRnns {
+    d: Design,
+    s: Session,
+    io: [(usize, usize); 2], // (input, output) FIFO of the erb and df paths
+    reset: bool,
+    pub times: Vec<f64>,
+}
+
+impl NpuRnns {
+    pub fn open(m: &Model, dir: &Path) -> Result<NpuRnns, String> {
+        let (a, b) = (rnn_design(&m.dprnn_erb, 40), rnn_design(&m.dprnn_df, 48));
+        let (na, nb) = (a.fifos.len(), b.fifos.len());
+        let (d, base) = Design::combine(vec![a, b]);
+        let s = open_session(&d, dir)?;
+        Ok(NpuRnns { d, s, io: [(0, na - 1), (base[1], base[1] + nb - 1)], reset: true, times: vec![] })
+    }
+    pub fn reset(&mut self) {
+        self.reset = true;
+        self.s.reset_state();
+    }
+}
+
+impl Rnns for NpuRnns {
+    fn run(&mut self, xe: &mut [f32], xd: &mut [f32]) {
+        let r = self.reset;
+        self.reset = false;
+        put_bf16(&mut self.s, &self.d, self.io[0].0, 0, xe, r);
+        put_bf16(&mut self.s, &self.d, self.io[1].0, 0, xd, r);
+        let t = std::time::Instant::now();
+        self.s.run(1000).expect("NPU dispatch");
+        self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        for (x, (_, out)) in [xe, xd].into_iter().zip(self.io) {
+            let n = x.len();
+            x.copy_from_slice(&get_bf16(self.s.output(out, &self.d), n));
+        }
+    }
+}
+
+impl Drop for NpuRnns {
+    fn drop(&mut self) {
+        report("rnns", &self.times);
+    }
+}
+
+pub struct NpuMidDec {
+    d: Design,
+    s: Session,
+    mid: usize, // the mid stage's first FIFO
+    reset: bool,
+    pub times: Vec<f64>,
+}
+
+impl NpuMidDec {
+    pub fn open(m: &Model, dir: &Path) -> Result<NpuMidDec, String> {
+        let (mut d, base) = Design::combine(vec![dec_design(m), design(m)]);
+        d.connect(base[1] + 2, 13); // the mid stage's d (W1 -> host) into the decoder's d input
+        let s = open_session(&d, dir)?;
+        Ok(NpuMidDec { d, s, mid: base[1] - 1, reset: true, times: vec![] })
+    }
+    pub fn reset(&mut self) {
+        self.reset = true;
+        self.s.reset_state();
+    }
+}
+
+impl MidDec for NpuMidDec {
+    fn run(&mut self, xe: &[f32], xd: &[f32], e: &[Vec<f32>; 4], c0_hist: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        // decoder FIFOs below 13 keep their index; the mid stage's sit one lower (FIFO 13 was removed)
+        let (r, b, mid) = (self.reset, 0, self.mid);
+        self.reset = false;
+        let (d, s) = (&self.d, &mut self.s);
+        put_bf16(s, d, mid, 0, xe, r);
+        put_bf16(s, d, mid, 1, xd, r);
+        let e32: Vec<f32> = e[3].iter().chain(&e[2]).copied().collect();
+        put_bf16(s, d, b, 0, &e32, false);
+        put_bf16(s, d, b + 2, 0, &e[1], false);
+        for st in 0..480 / MSTRIP {
+            let rows: Vec<f32> = (0..XROWS)
+                .flat_map(|r| {
+                    let p = (MSTRIP * st + r) as isize - 1;
+                    (0..64).map(move |c| if (0..480).contains(&p) { e[0][p as usize * 64 + c] } else { 0.0 })
+                })
+                .collect();
+            put_bf16(s, d, b + 8, st, &rows, false);
+        }
+        for t in 0..5 {
+            put_bf16(s, d, b + 11, t, &c0_hist[t * 96 * 64..(t + 1) * 96 * 64], false);
+        }
+        let t = std::time::Instant::now();
+        s.run(1000).expect("NPU dispatch");
+        self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        let f32s = |o: &[u8]| -> Vec<f32> { o.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect() };
+        let c = f32s(s.output(mid + 3, d));
+        let coefs = (0..960).map(|i| c[(i / 60) * 64 + i % 60]).collect();
+        let mut mask = f32s(s.output(b + 10, d));
+        mask.push(mask[478]);
+        let q = f32s(s.output(b + 12, d));
+        let qp = (0..96 * 10).map(|i| q[(i / 10) * 16 + i % 10]).collect();
+        (coefs, mask, qp)
+    }
+}
+
+impl Drop for NpuMidDec {
+    fn drop(&mut self) {
+        report("mid+dec", &self.times);
     }
 }

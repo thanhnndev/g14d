@@ -314,11 +314,22 @@ pub trait Enc {
 pub trait Dec {
     fn run(&mut self, d: &[f32], e: &[Vec<f32>; 4], c0_hist: &[f32]) -> (Vec<f32>, Vec<f32>);
 }
+/// Both dual-path RNN paths at once (in place).
+pub trait Rnns {
+    fn run(&mut self, xe: &mut [f32], xd: &mut [f32]);
+}
+/// The embedding + decoder heads, the ERB decoder and convp at once: (xe, xd, [e0..e3], c0 history) → (coefs [960],
+/// mask [NB], qp [96][10]).
+pub trait MidDec {
+    fn run(&mut self, xe: &[f32], xd: &[f32], e: &[Vec<f32>; 4], c0_hist: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>);
+}
 /// Stages run elsewhere (the NPU) instead of on the CPU.
 #[derive(Default)]
 pub struct Hooks<'a> {
     pub enc: Option<&'a mut dyn Enc>,
     pub dec: Option<&'a mut dyn Dec>,
+    pub rnns: Option<&'a mut dyn Rnns>,
+    pub mid_dec: Option<&'a mut dyn MidDec>,
     pub mid: Option<&'a mut dyn Mid>,
     pub erb_rnn: Option<&'a mut dyn Rnn>,
     pub df_rnn: Option<&'a mut dyn Rnn>,
@@ -618,57 +629,66 @@ impl Model {
             }
         };
         let mut xe = e3.clone();
-        match hooks.erb_rnn {
-            Some(r) => {
-                let x0 = xe.clone();
-                r.run(&mut xe);
-                // G14D_DEBUG_RNN: also run the CPU blocks (on their own state) and print the gap per hop
-                if std::env::var_os("G14D_DEBUG_RNN").is_some() {
-                    let mut xc = x0;
-                    for (b, blk) in self.dprnn_erb.iter().enumerate() {
-                        blk.run(&mut xc, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C]);
-                    }
-                    let e = xc.iter().zip(&xe).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-                    let m = xc.iter().fold(0f32, |m, v| m.max(v.abs()));
-                    eprintln!("erb rnn: max |npu - cpu| {e:.3e} (max |cpu| {m:.3}); cpu[0..4] {:?} npu[0..4] {:?}", &xc[..4], &xe[..4]);
-                }
-            }
-            None => {
-                for (b, blk) in self.dprnn_erb.iter().enumerate() {
-                    blk.run(&mut xe, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C]);
-                }
-            }
-        }
-
         let mut xd = xd_enc;
-        match hooks.df_rnn {
-            Some(r) => r.run(&mut xd),
-            None => {
-                for (b, blk) in self.dprnn_df.iter().enumerate() {
-                    blk.run(&mut xd, W_DF, &mut st.h_df[b * W_DF * C..(b + 1) * W_DF * C]);
+        if let Some(r) = hooks.rnns {
+            r.run(&mut xe, &mut xd);
+        } else {
+            match hooks.erb_rnn {
+                Some(r) => {
+                    let x0 = xe.clone();
+                    r.run(&mut xe);
+                    // G14D_DEBUG_RNN: also run the CPU blocks (on their own state) and print the gap per hop
+                    if std::env::var_os("G14D_DEBUG_RNN").is_some() {
+                        let mut xc = x0;
+                        for (b, blk) in self.dprnn_erb.iter().enumerate() {
+                            blk.run(&mut xc, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C]);
+                        }
+                        let e = xc.iter().zip(&xe).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        let m = xc.iter().fold(0f32, |m, v| m.max(v.abs()));
+                        eprintln!("erb rnn: max |npu - cpu| {e:.3e} (max |cpu| {m:.3}); cpu[0..4] {:?} npu[0..4] {:?}", &xc[..4], &xe[..4]);
+                    }
+                }
+                None => {
+                    for (b, blk) in self.dprnn_erb.iter().enumerate() {
+                        blk.run(&mut xe, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C]);
+                    }
+                }
+            }
+
+            match hooks.df_rnn {
+                Some(r) => r.run(&mut xd),
+                None => {
+                    for (b, blk) in self.dprnn_df.iter().enumerate() {
+                        blk.run(&mut xd, W_DF, &mut st.h_df[b * W_DF * C..(b + 1) * W_DF * C]);
+                    }
                 }
             }
         }
 
-        // ---- embedding + decoder heads (on the NPU when `mid` is given) ----
-        let (d, mut coefs) = match hooks.mid {
-            Some(m) => m.run(&xe, &xd),
-            None => self.mid_cpu(st, &xe, &xd),
-        };
         st.convp_buf.copy_within(NDF * C.., 0);
         st.convp_buf[4 * NDF * C..].copy_from_slice(&c0);
         let e = [e0, e1, e2, e3];
-        let (mask, qp) = match hooks.dec {
-            Some(dec) => {
-                let r = dec.run(&d, &e, &st.convp_buf);
-                if std::env::var_os("G14D_DEBUG_DEC").is_some() {
-                    let (cm, cq) = (self.dec_cpu(d.clone(), &e), self.convp_cpu(&st.convp_buf));
-                    let gap = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-                    eprintln!("dec: max |npu - cpu| mask {:.2e}, convp {:.2e} (max {:.2})", gap(&r.0, &cm), gap(&r.1, &cq), cq.iter().fold(0f32, |m, v| m.max(v.abs())));
+        let (mut coefs, mask, qp) = if let Some(md) = hooks.mid_dec {
+            md.run(&xe, &xd, &e, &st.convp_buf)
+        } else {
+            // ---- embedding + decoder heads (on the NPU when `mid` is given) ----
+            let (d, coefs) = match hooks.mid {
+                Some(m) => m.run(&xe, &xd),
+                None => self.mid_cpu(st, &xe, &xd),
+            };
+            let (mask, qp) = match hooks.dec {
+                Some(dec) => {
+                    let r = dec.run(&d, &e, &st.convp_buf);
+                    if std::env::var_os("G14D_DEBUG_DEC").is_some() {
+                        let (cm, cq) = (self.dec_cpu(d.clone(), &e), self.convp_cpu(&st.convp_buf));
+                        let gap = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                        eprintln!("dec: max |npu - cpu| mask {:.2e}, convp {:.2e} (max {:.2})", gap(&r.0, &cm), gap(&r.1, &cq), cq.iter().fold(0f32, |m, v| m.max(v.abs())));
+                    }
+                    r
                 }
-                r
-            }
-            None => (self.dec_cpu(d, &e), self.convp_cpu(&st.convp_buf)),
+                None => (self.dec_cpu(d, &e), self.convp_cpu(&st.convp_buf)),
+            };
+                (coefs, mask, qp)
         };
         for (a, b) in coefs.iter_mut().zip(&qp) {
             *a += b;

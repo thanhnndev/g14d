@@ -62,6 +62,14 @@ Gỡ: `~/.local/share/g14d/install.sh --uninstall` trả lại đầu ra mặc �
 
 - [zephyrus-g14-linux-migration](https://github.com/thanhnndev/zephyrus-g14-linux-migration): số đo Dolby (19 trạng thái) và nghiên cứu migration.
 
+## Ủng hộ
+
+Nếu g14d có ích cho bạn, bạn có thể ủng hộ dự án:
+
+- MoMo: **0346542636**
+- [GitHub Sponsors](https://github.com/sponsors/thanhnndev) (không mất phí với tài khoản cá nhân)
+- [Ko-fi](https://ko-fi.com/thanhnndev)
+
 ## License
 
 MIT. Không liên kết với ASUS, Dolby Laboratories, AMD hay Cirrus Logic.

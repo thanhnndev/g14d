@@ -105,6 +105,14 @@ the services and deletes the installed files (your settings in `~/.config/g14d` 
 
 Releases are built by GitHub Actions when a `v*` tag is pushed (`.github/workflows/release.yml`).
 
+## Support
+
+If g14d is useful to you, you can support its development:
+
+- [GitHub Sponsors](https://github.com/sponsors/thanhnndev) (no fee for personal sponsors)
+- [Ko-fi](https://ko-fi.com/thanhnndev)
+- MoMo (Vietnam): **0346542636**
+
 ## License
 
 MIT. Not affiliated with ASUS, Dolby Laboratories, AMD or Cirrus Logic. Dolby, Dolby Atmos and Dolby Vision are trademarks of

@@ -339,7 +339,7 @@ impl App {
                 Task::perform(mic::load(b.session.clone()), Message::MicLoaded)
             }
             Reload::Face if !self.demo => {
-                Task::perform(face::load(b.system.clone()), Message::FaceLoaded)
+                Task::perform(face::load(face::bus(b)), Message::FaceLoaded)
             }
             Reload::Mic | Reload::Face => Task::none(),
         }
@@ -613,7 +613,7 @@ impl App {
             self.face_test = None;
         }
         match &self.buses {
-            Some(b) => Task::perform(face::call(b.system.clone(), c), Message::FaceReplied),
+            Some(b) => Task::perform(face::call(face::bus(b), c), Message::FaceReplied),
             None => Task::none(),
         }
     }

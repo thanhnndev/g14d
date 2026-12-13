@@ -1,0 +1,12 @@
+[Unit]
+Description=g14d face unlock: PAM socket for user callers (lock screen); answers for the caller's own uid only
+
+[Socket]
+ListenStream=/run/g14d-face/user.sock
+SocketMode=0666
+DirectoryMode=0755
+FileDescriptorName=user
+Service=g14d-faced.service
+
+[Install]
+WantedBy=sockets.target

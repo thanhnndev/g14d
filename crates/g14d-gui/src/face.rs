@@ -12,6 +12,16 @@ use crate::dbus::Unavailable;
 
 pub const SERVICE: &str = "dev.thanhnn.G14d.Face";
 
+/// The service runs on the system bus; `G14D_FACE_BUS=session` talks to a test instance (`g14d-faced --user`).
+fn on_session_bus() -> bool {
+    std::env::var("G14D_FACE_BUS").is_ok_and(|v| v == "session")
+}
+
+/// The connection the face service is on.
+pub fn bus(b: &crate::dbus::Buses) -> Connection {
+    if on_session_bus() { b.session.clone() } else { b.system.clone() }
+}
+
 #[proxy(
     interface = "dev.thanhnn.G14d1.Face",
     default_service = "dev.thanhnn.G14d.Face",
@@ -177,7 +187,7 @@ pub enum JobEvent {
 /// Signals of one enrollment job, in order. `Frame(h)` (the preview stream) is not read yet.
 pub async fn watch_job(job: String, mut emit: impl FnMut(JobEvent)) {
     let lost = |e: &dyn std::fmt::Display| JobEvent::Lost(e.to_string());
-    let conn = match Connection::system().await {
+    let conn = match if on_session_bus() { Connection::session().await } else { Connection::system().await } {
         Ok(c) => c,
         Err(e) => return emit(lost(&e)),
     };

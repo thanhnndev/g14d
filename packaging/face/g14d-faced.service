@@ -1,0 +1,27 @@
+# g14d face unlock service (root). Started by its sockets (PAM) or by D-Bus (settings UI).
+[Unit]
+Description=g14d face unlock (IR camera, NPU)
+Documentation=https://github.com/thanhnndev/g14d/blob/main/docs/face-unlock.md
+
+[Service]
+Type=dbus
+BusName=dev.thanhnn.G14d.Face
+ExecStart=/usr/bin/g14d-faced
+Sockets=g14d-face-root.socket g14d-face-user.socket
+StateDirectory=g14d/face
+StateDirectoryMode=0700
+Environment=G14D_FACE_MODELS=/usr/share/g14d/face/models
+# XRT pins buffers
+LimitMEMLOCK=infinity
+# sandbox: the camera, the NPU, and nothing else of the system
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+DeviceAllow=char-accel rw

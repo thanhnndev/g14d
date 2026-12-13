@@ -256,6 +256,52 @@ pub fn primary<'a, M: Clone + 'a>(name: &'a str, msg: M) -> Element<'a, M> {
         .into()
 }
 
+/// A striped meter: 22 slanted segments, the first `value` (0–1) of them red, and a white tick at `mark` (0–1).
+pub fn stripes<'a, M: 'a>(value: f32, mark: Option<f32>) -> Element<'a, M> {
+    Canvas::new(Stripes { value, mark }).width(Fill).height(22).into()
+}
+
+struct Stripes {
+    value: f32,
+    mark: Option<f32>,
+}
+
+impl<M> canvas::Program<M> for Stripes {
+    type State = ();
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut pen = canvas::Frame::new(renderer, bounds.size());
+        let (w, n, gap, skew, y0, h) = (bounds.width, 22usize, 4.0f32, 5.0f32, 5.0f32, 12.0f32);
+        let seg = (w - skew - gap * (n as f32 - 1.0)) / n as f32;
+        let filled = (self.value.clamp(0.0, 1.0) * n as f32).round() as usize;
+        for i in 0..n {
+            let x = i as f32 * (seg + gap);
+            let p = Path::new(|b| {
+                b.move_to(Point::new(x + skew, y0));
+                b.line_to(Point::new(x + skew + seg, y0));
+                b.line_to(Point::new(x + seg, y0 + h));
+                b.line_to(Point::new(x, y0 + h));
+                b.close();
+            });
+            pen.fill(&p, if i < filled { ACCENT } else { RAISED });
+        }
+        if let Some(m) = self.mark {
+            let t = m.clamp(0.0, 1.0) * (w - skew) + skew / 2.0;
+            pen.stroke(
+                &Path::line(Point::new(t, 0.0), Point::new(t, bounds.height)),
+                Stroke::default().with_color(TEXT).with_width(2.0),
+            );
+        }
+        vec![pen.into_geometry()]
+    }
+}
+
 /// A 1 px divider line.
 pub fn rule<'a, M: 'a>() -> Element<'a, M> {
     container(iced::widget::space::horizontal())

@@ -232,7 +232,7 @@ impl App {
                     .push(ui::note("Test once, or check the camera, to see how well your face matches."));
             }
         }
-        side = side.push(stripes(reading.as_ref().map_or(0.0, |r| r.0), needs)).push(row![
+        side = side.push(ui::stripes(reading.as_ref().map_or(0.0, |r| r.0) as f32, Some(needs as f32))).push(row![
             ui::note("0"),
             space::horizontal(),
             text(format!("needs {needs:.2}")).size(12),
@@ -581,43 +581,6 @@ fn short_date(unix: u64) -> String {
     let name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
         [m.parse::<usize>().unwrap_or(1).clamp(1, 12) - 1];
     format!("{day} {name}")
-}
-
-/// A striped 0–1 meter of `score`, with a white tick where `threshold` is.
-fn stripes<'a>(score: f64, threshold: f64) -> Element<'a, Message> {
-    Canvas::new(Stripes { score, threshold }).width(Fill).height(22).into()
-}
-
-struct Stripes {
-    score: f64,
-    threshold: f64,
-}
-
-impl<M> canvas::Program<M> for Stripes {
-    type State = ();
-    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
-        let mut pen = Pen::new(renderer, bounds.size());
-        let (w, n, gap, skew, y0, h) = (bounds.width, 22usize, 4.0f32, 5.0f32, 5.0f32, 12.0f32);
-        let seg = (w - skew - gap * (n as f32 - 1.0)) / n as f32;
-        let filled = (self.score.clamp(0.0, 1.0) * n as f64).round() as usize;
-        for i in 0..n {
-            let x = i as f32 * (seg + gap);
-            let p = Path::new(|b| {
-                b.move_to(Point::new(x + skew, y0));
-                b.line_to(Point::new(x + skew + seg, y0));
-                b.line_to(Point::new(x + seg, y0 + h));
-                b.line_to(Point::new(x, y0 + h));
-                b.close();
-            });
-            pen.fill(&p, if i < filled { ui::ACCENT } else { ui::RAISED });
-        }
-        let t = (self.threshold.clamp(0.0, 1.0) as f32) * (w - skew) + skew / 2.0;
-        pen.stroke(
-            &Path::line(Point::new(t, 0.0), Point::new(t, bounds.height)),
-            Stroke::default().with_color(ui::TEXT).with_width(2.0),
-        );
-        vec![pen.into_geometry()]
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -1,0 +1,58 @@
+# g14d face unlock: the service, the PAM module, the keyring tool and their system files, built from this checkout.
+#
+#   cd packaging/face && makepkg -si
+#
+# Replaces install.sh for the files it installs. Not included: the NPU designs (built per machine from your own
+# face by `g14d-face-setup`; see g14d-face.install), and any PAM line (yours to add, never edited by the package).
+# Needs the NPU stack (xrt + xrt-plugin-amdxdna) at build time for the NPU path; without it the service uses the CPU.
+
+pkgname=g14d-face
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Face unlock for the ROG Zephyrus G14 (IR camera, NPU): service, PAM module, GNOME keyring tool'
+arch=('x86_64')
+url='https://github.com/thanhnndev/g14d'
+license=('MIT' 'Apache-2.0')
+depends=('glibc' 'gcc-libs' 'pam' 'systemd' 'polkit' 'dbus' 'xrt')
+optdepends=('gnome-keyring: face login that also opens the login keyring'
+            'greetd: face login at the greeter')
+makedepends=('cargo')
+install=g14d-face.install
+options=('!lto' '!debug')
+# The two ONNX models (OpenCV Zoo, Git LFS). YuNet MIT, SFace Apache-2.0.
+source=("face_detection_yunet_2026may.onnx::https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2026may.onnx"
+        "face_recognition_sface_2021dec.onnx::https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx")
+noextract=('face_detection_yunet_2026may.onnx' 'face_recognition_sface_2021dec.onnx')
+sha256sums=('ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0'
+            '0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79')
+
+_root() { realpath "$startdir/../.."; }
+
+build() {
+  cd "$(_root)"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --frozen --release -p g14d-face --features xrt \
+    --bin g14d-faced --bin g14d-face-keyring --bin g14d-face-setup
+  cargo build --frozen --profile pam -p pam-g14face
+}
+
+check() {
+  cd "$(_root)"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --frozen -p pam-g14face
+  cargo test --frozen -p g14d-face --lib
+}
+
+package() {
+  local r p t
+  r="$(_root)"; p="$r/packaging/face"; t="$srcdir/target"
+  install -Dm755 "$t/release/g14d-faced" "$t/release/g14d-face-keyring" "$t/release/g14d-face-setup" -t "$pkgdir/usr/bin/"
+  install -Dm755 "$t/pam/libpam_g14face.so" "$pkgdir/usr/lib/security/pam_g14face.so"
+  install -Dm644 "$p/g14d-faced.service" "$p/g14d-face-root.socket" "$p/g14d-face-user.socket" -t "$pkgdir/usr/lib/systemd/system/"
+  install -Dm644 "$p/dev.thanhnn.G14d.Face.conf" -t "$pkgdir/usr/share/dbus-1/system.d/"
+  install -Dm644 "$p/dev.thanhnn.G14d.Face.service" -t "$pkgdir/usr/share/dbus-1/system-services/"
+  install -Dm644 "$p/dev.thanhnn.g14d.face.policy" -t "$pkgdir/usr/share/polkit-1/actions/"
+  install -Dm644 "$srcdir/face_detection_yunet_2026may.onnx" "$srcdir/face_recognition_sface_2021dec.onnx" -t "$pkgdir/usr/share/g14d/face/models/"
+  install -Dm644 "$p/greetd.pam" "$pkgdir/usr/share/g14d/face/greetd.pam"
+  install -Dm644 "$r/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

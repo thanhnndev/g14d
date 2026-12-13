@@ -868,7 +868,9 @@ dependencies = [
 name = "g14"
 version = "0.0.1"
 dependencies = [
+ "futures-lite",
  "g14d-core",
+ "serde",
  "zbus",
 ]
 

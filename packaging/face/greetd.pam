@@ -1,0 +1,19 @@
+#%PAM-1.0
+# /etc/pam.d/greetd with face login (g14d). Copy over the original yourself (keep a backup):
+#   sudo cp /etc/pam.d/greetd /etc/pam.d/greetd.bak && sudo cp packaging/face/greetd.pam /etc/pam.d/greetd
+#
+# - face first, silently (the greeter answers the first PAM message with the typed password); a match skips the
+#   password substack. No face within the timeout → the password as before.
+# - `keyring` then swaps the password for the login keyring's TPM-sealed one (after `g14d-face-keyring setup`), so
+#   pam_gnome_keyring unlocks the keyring after a face login and after a password login. Without setup it changes
+#   nothing.
+
+auth       required     pam_securetty.so
+auth       requisite    pam_nologin.so
+auth       [success=1 default=ignore]  pam_g14face.so quiet
+auth       substack     system-local-login
+auth       optional     pam_g14face.so keyring
+auth       optional     pam_gnome_keyring.so
+account    include      system-local-login
+session    include      system-local-login
+session    optional     pam_gnome_keyring.so auto_start

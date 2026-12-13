@@ -14,7 +14,10 @@ if [ "${1:-}" = uninstall ]; then
         echo "remove the pam_g14face.so lines from the files above first"; exit 1
     fi
     systemctl disable --now g14d-face-root.socket g14d-face-user.socket g14d-faced.service 2>/dev/null || true
-    rm -f /usr/bin/g14d-faced /usr/lib/security/pam_g14face.so \
+    if ls /var/lib/g14d/face/*.keyring.cred >/dev/null 2>&1; then
+        echo "a login keyring is on face login: run g14d-face-keyring restore as that user first"; exit 1
+    fi
+    rm -f /usr/bin/g14d-faced /usr/bin/g14d-face-keyring /usr/lib/security/pam_g14face.so \
         /usr/lib/systemd/system/g14d-faced.service /usr/lib/systemd/system/g14d-face-root.socket \
         /usr/lib/systemd/system/g14d-face-user.socket /usr/share/dbus-1/system.d/dev.thanhnn.G14d.Face.conf \
         /usr/share/dbus-1/system-services/dev.thanhnn.G14d.Face.service /usr/share/polkit-1/actions/dev.thanhnn.g14d.face.policy
@@ -23,12 +26,13 @@ if [ "${1:-}" = uninstall ]; then
     echo "face unlock removed (enrolled faces deleted)"; exit 0
 fi
 
-for f in target/release/g14d-faced target/pam/libpam_g14face.so "$user_home/.local/share/g14d/face/npu/runtime.bin" \
+for f in target/release/g14d-faced target/release/g14d-face-keyring target/pam/libpam_g14face.so "$user_home/.local/share/g14d/face/npu/runtime.bin" \
     "$user_home/.local/share/g14d/face/models/face_detection_yunet_2026may.onnx" \
     "$user_home/.local/share/g14d/face/models/face_recognition_sface_2021dec.onnx"; do
     [ -e "$f" ] || { echo "missing $f (see the build steps at the top of this file)"; exit 1; }
 done
 install -Dm755 target/release/g14d-faced /usr/bin/g14d-faced
+install -Dm755 target/release/g14d-face-keyring /usr/bin/g14d-face-keyring
 install -Dm755 target/pam/libpam_g14face.so /usr/lib/security/pam_g14face.so
 install -Dm644 $p/g14d-faced.service $p/g14d-face-root.socket $p/g14d-face-user.socket -t /usr/lib/systemd/system/
 install -Dm644 $p/dev.thanhnn.G14d.Face.conf -t /usr/share/dbus-1/system.d/

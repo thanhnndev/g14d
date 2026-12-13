@@ -442,8 +442,8 @@ Shared pieces:
   frame difference, several frames); measured in 7c, not just described.
 - ☑ Enrollment path the service owns (D-Bus, used by the GUI page and `g14 face enroll|list|test|rename|remove|status`) (D-Bus `dev.thanhnn.G14d.Face`, polkit `enroll-self`), used by `g14 face enroll`
   and the GUI page.
-- ◐ Install / uninstall (`packaging/face/`: `install.sh`, and a PKGBUILD `g14d-face` that builds and passes its
-  checks, not yet installed with pacman; removal warns about PAM lines and a face-login keyring; PAM files are
+- ◐ Install / uninstall (`packaging/face/`: `install.sh`, and a PKGBUILD `g14d-face` that builds, passes its
+  checks and is installed with pacman on this machine since 2026-12-13 (31 files, `pacman -Qk` clean); removal warns about PAM lines and a face-login keyring; PAM files are
   never edited, so there is nothing to restore): `.so` to `/usr/lib/security/pam_g14face.so` (root 0755), units, `/var/lib/g14d/face`;
   packaged (PKGBUILD) so nothing is copied by hand. Uninstall restores the user's original PAM files. The user runs
   every step that needs root.

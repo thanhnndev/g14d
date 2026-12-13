@@ -1,5 +1,8 @@
 # Face unlock: install files
 
+Preferred: the pacman package, `cd packaging/face && makepkg -si` (see [PKGBUILD](PKGBUILD)); it installs the same
+files as `install.sh` below and prints the remaining steps.
+
 Nothing here is installed by g14d itself. Build as the user first (the PAM module needs its own profile, which
 unwinds panics instead of aborting the program that called PAM):
 

@@ -197,7 +197,15 @@ impl App {
             let open = self.pam_open == Some(t);
             body = body.push(
                 row![
-                    text(t.name()).size(13).width(Fill),
+                    column![
+                        text(t.name()).size(13),
+                        ui::note(
+                            t.active_file()
+                                .unwrap_or_else(|| format!("no PAM file for {}", t.service()))
+                        ),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
                     ui::status(on, if on { "On" } else { "Off" }),
                     ui::link(
                         if open {
@@ -218,7 +226,7 @@ impl App {
                     format!(
                         "# Remove the line with {} from {}",
                         g14d_gui::face::MODULE,
-                        t.file()
+                        t.active_file().unwrap_or_else(|| t.file())
                     )
                 } else {
                     t.instructions()

@@ -245,33 +245,54 @@ impl Target {
         }
     }
 
-    pub fn file(self) -> &'static str {
+    /// PAM service name.
+    pub fn service(self) -> &'static str {
         match self {
-            Self::Sudo => "/etc/pam.d/sudo",
-            Self::Polkit => "/etc/pam.d/polkit-1",
-            // Noctalia's lock screen authenticates through the `login` service (to confirm with the face session).
-            Self::LockScreen => "/etc/pam.d/login",
-            Self::Greeter => "/etc/pam.d/greetd",
+            Self::Sudo => "sudo",
+            Self::Polkit => "polkit-1",
+            // noctalia-pam-helper (5.7) knows only the `login` service.
+            Self::LockScreen => "login",
+            Self::Greeter => "greetd",
         }
     }
 
+    /// Where the user's change goes: /etc/pam.d, which overrides /usr/lib/pam.d.
+    pub fn file(self) -> String {
+        format!("/etc/pam.d/{}", self.service())
+    }
+
+    /// The file Linux-PAM reads for this service: /etc/pam.d first, then /usr/lib/pam.d.
+    pub fn active_file(self) -> Option<String> {
+        [self.file(), format!("/usr/lib/pam.d/{}", self.service())]
+            .into_iter()
+            .find(|f| std::path::Path::new(f).exists())
+    }
+
     pub fn installed(self) -> bool {
-        std::fs::read_to_string(self.file()).is_ok_and(|s| {
-            s.lines()
-                .any(|l| !l.trim_start().starts_with('#') && l.contains(MODULE))
-        })
+        self.active_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .is_some_and(|s| {
+                s.lines()
+                    .any(|l| !l.trim_start().starts_with('#') && l.contains(MODULE))
+            })
     }
 
     /// What the user runs as root, ready to paste.
     pub fn instructions(self) -> String {
         match self {
-            Self::Sudo | Self::LockScreen => format!(
+            Self::Sudo => format!(
                 "# Put this line above the first `auth` line of {}:\n{LINE}",
                 self.file()
             ),
+            Self::LockScreen => format!(
+                "# Put this line above the first `auth` line of {} itself, not in system-local-login\n\
+                 # (that one is shared with TTY logins and greetd):\n{LINE}",
+                self.file()
+            ),
             Self::Polkit => format!(
-                "sudo cp /usr/lib/pam.d/polkit-1 /etc/pam.d/polkit-1\n\
-                 # then put this line above the first `auth` line of /etc/pam.d/polkit-1:\n{LINE}"
+                "# /etc/pam.d/polkit-1 overrides /usr/lib/pam.d/polkit-1 once it exists.\n\
+                 sudo cp /usr/lib/pam.d/polkit-1 /etc/pam.d/polkit-1\n\
+                 # then put this line above its first `auth` line:\n{LINE}"
             ),
             Self::Greeter => "# /etc/pam.d/greetd: face skips the password stack but still unlocks the keyring.\n\
                  #%PAM-1.0\n\

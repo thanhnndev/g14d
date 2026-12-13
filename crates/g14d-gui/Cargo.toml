@@ -13,6 +13,8 @@ description = "g14d settings window: ASUS controls through asusd, audio through 
 iced = { version = "0.14", default-features = false, features = [
     "tiny-skia",
     "canvas",
+    # Raw RGBA frames only (the face preview): no decoders.
+    "image-without-codecs",
     "smol",
     "wayland",
     "x11",

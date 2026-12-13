@@ -12,6 +12,20 @@ use crate::dbus::Unavailable;
 
 pub const SERVICE: &str = "dev.thanhnn.G14d.Face";
 
+/// The service runs on the system bus; `G14D_FACE_BUS=session` talks to a test instance (`g14d-faced --user`).
+fn on_session_bus() -> bool {
+    std::env::var("G14D_FACE_BUS").is_ok_and(|v| v == "session")
+}
+
+/// The connection the face service is on.
+pub fn bus(b: &crate::dbus::Buses) -> Connection {
+    if on_session_bus() {
+        b.session.clone()
+    } else {
+        b.system.clone()
+    }
+}
+
 #[proxy(
     interface = "dev.thanhnn.G14d1.Face",
     default_service = "dev.thanhnn.G14d.Face",
@@ -24,6 +38,10 @@ pub trait Face {
     #[zbus(allow_interactive_auth)]
     fn start_enroll(&self, name: &str) -> zbus::Result<zbus::OwnedObjectPath>;
     fn cancel_enroll(&self, job: &zbus::ObjectPath<'_>) -> zbus::Result<()>;
+    /// A job that only shows the camera and the live match, saving nothing (asked of the face session, may be
+    /// missing: UnknownMethod).
+    #[zbus(allow_interactive_auth)]
+    fn start_preview(&self, timeout_ms: u32) -> zbus::Result<zbus::OwnedObjectPath>;
     #[zbus(allow_interactive_auth)]
     fn rename_model(&self, id: &str, name: &str) -> zbus::Result<()>;
     #[zbus(allow_interactive_auth)]
@@ -49,6 +67,8 @@ pub struct Settings {
     pub threshold: f64,
     pub timeout_ms: u32,
     pub warm_minutes: u32,
+    /// Unlock the lock screen when it sees you; `None` when the service is too old to have the setting.
+    pub lock_screen: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +77,8 @@ pub struct FaceState {
     pub camera: bool,
     pub npu: bool,
     pub models_ok: bool,
+    /// Recognizer loaded now ("npu", "cpu"…); empty when it loads on first use.
+    pub backend: String,
     pub models: Vec<Model>,
     pub settings: Option<Settings>,
 }
@@ -83,12 +105,14 @@ pub async fn load(conn: Connection) -> Result<FaceState, Unavailable> {
         threshold: get(&s, "threshold").unwrap_or(0.5),
         timeout_ms: get(&s, "timeout_ms").unwrap_or(2500),
         warm_minutes: get(&s, "warm_minutes").unwrap_or(0),
+        lock_screen: get(&s, "lock_screen"),
     });
     Ok(FaceState {
         version: get(&status, "version").unwrap_or_default(),
         camera: get(&status, "camera").unwrap_or(false),
         npu: get(&status, "npu").unwrap_or(false),
         models_ok: get(&status, "models_ok").unwrap_or(false),
+        backend: get(&status, "backend").unwrap_or_default(),
         models,
         settings,
     })
@@ -105,6 +129,7 @@ pub struct TestResult {
 #[derive(Debug, Clone)]
 pub enum FaceCall {
     StartEnroll(String),
+    Preview(u32),
     Cancel(String),
     Rename(String, String),
     Remove(String),
@@ -123,6 +148,7 @@ pub async fn call(conn: Connection, c: FaceCall) -> Result<FaceReply, Unavailabl
     let f = FaceProxy::new(&conn).await?;
     Ok(match c {
         FaceCall::StartEnroll(name) => FaceReply::Job(f.start_enroll(&name).await?.to_string()),
+        FaceCall::Preview(ms) => FaceReply::Job(f.start_preview(ms).await?.to_string()),
         FaceCall::Cancel(job) => {
             let path = zbus::ObjectPath::try_from(job.as_str())
                 .map_err(|e| Unavailable::Failed(e.to_string()))?;
@@ -147,11 +173,14 @@ pub async fn call(conn: Connection, c: FaceCall) -> Result<FaceReply, Unavailabl
             })
         }
         FaceCall::Settings(s) => {
-            let map = HashMap::from([
+            let mut map = HashMap::from([
                 ("threshold", Value::from(s.threshold)),
                 ("timeout_ms", Value::from(s.timeout_ms)),
                 ("warm_minutes", Value::from(s.warm_minutes)),
             ]);
+            if let Some(on) = s.lock_screen {
+                map.insert("lock_screen", Value::from(on));
+            }
             f.set_settings(map).await?;
             FaceReply::Done
         }
@@ -166,6 +195,8 @@ pub enum JobEvent {
         needed: u32,
         hint: String,
     },
+    /// One camera picture: 8-bit grey, the face box in its pixels, the best match score (`None`: not computed).
+    Frame(Frame),
     Done {
         ok: bool,
         model: String,
@@ -174,14 +205,40 @@ pub enum JobEvent {
     Lost(String),
 }
 
-/// Signals of one enrollment job, in order. `Frame(h)` (the preview stream) is not read yet.
-pub async fn watch_job(job: String, mut emit: impl FnMut(JobEvent)) {
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub grey: Vec<u8>,
+    /// x, y, width, height.
+    pub face: Option<[u32; 4]>,
+    pub score: Option<f64>,
+}
+
+impl Frame {
+    /// RGBA for the image widget.
+    pub fn rgba(&self) -> Vec<u8> {
+        self.grey.iter().flat_map(|&g| [g, g, g, 255]).collect()
+    }
+}
+
+/// Signals of one enrollment or preview job, in order. `conn` must be the connection that started the job.
+pub async fn watch_job(conn: Connection, job: String, mut emit: impl FnMut(JobEvent)) {
     let lost = |e: &dyn std::fmt::Display| JobEvent::Lost(e.to_string());
-    let conn = match Connection::system().await {
-        Ok(c) => c,
+    // The service sends a job's signals only to the connection that started it, from its unique name.
+    let owner = async {
+        let name = zbus::names::BusName::from_static_str(SERVICE)?;
+        let owner = zbus::fdo::DBusProxy::new(&conn)
+            .await?
+            .get_name_owner(name)
+            .await?;
+        zbus::Result::Ok(owner.to_string())
+    };
+    let owner = match owner.await {
+        Ok(o) => o,
         Err(e) => return emit(lost(&e)),
     };
-    let rule = format!("type='signal',sender='{SERVICE}',path='{job}'");
+    let rule = format!("type='signal',sender='{owner}',path='{job}'");
     let stream = match MessageStream::for_match_rule(rule.as_str(), &conn, None).await {
         Ok(s) => s,
         Err(e) => return emit(lost(&e)),
@@ -208,6 +265,21 @@ pub async fn watch_job(job: String, mut emit: impl FnMut(JobEvent)) {
                         needed,
                         hint,
                     });
+                }
+            }
+            Some("Frame") => {
+                type Body = (u32, u32, Vec<u8>, (u32, u32, u32, u32), f64);
+                if let Ok((width, height, grey, (x, y, w, h), score)) =
+                    msg.body().deserialize::<Body>()
+                    && grey.len() == (width * height) as usize
+                {
+                    emit(JobEvent::Frame(Frame {
+                        width,
+                        height,
+                        grey,
+                        face: (w > 0 && h > 0).then_some([x, y, w, h]),
+                        score: (score >= 0.0).then_some(score),
+                    }));
                 }
             }
             Some("Done") => {
@@ -316,6 +388,7 @@ pub fn demo() -> FaceState {
         camera: true,
         npu: true,
         models_ok: true,
+        backend: "npu".into(),
         models: vec![
             Model {
                 id: "a1".into(),
@@ -332,6 +405,33 @@ pub fn demo() -> FaceState {
             threshold: 0.5,
             timeout_ms: 2500,
             warm_minutes: 0,
+            lock_screen: Some(true),
         }),
+    }
+}
+
+/// A made-up camera picture for screenshots: a lit oval on a dark background.
+pub fn demo_frame() -> Frame {
+    let (width, height) = (320u32, 200u32);
+    let grey = (0..height)
+        .flat_map(|y| {
+            (0..width).map(move |x| {
+                let dx = (x as f32 - 160.0) / 52.0;
+                let dy = (y as f32 - 96.0) / 68.0;
+                let d = dx * dx + dy * dy;
+                if d < 1.0 {
+                    (200.0 - 90.0 * d) as u8
+                } else {
+                    (30 + (y / 8) as u8).min(60)
+                }
+            })
+        })
+        .collect();
+    Frame {
+        width,
+        height,
+        grey,
+        face: Some([104, 24, 112, 144]),
+        score: Some(0.74),
     }
 }

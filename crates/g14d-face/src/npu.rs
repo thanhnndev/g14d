@@ -1129,9 +1129,12 @@ pub fn mlir(p: &Plan) -> String {
     mlir_grouped(p, 1)
 }
 
-/// Shared kernel sources (`crates/g14d-npu/kernels`).
-pub fn kernel_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../g14d-npu/kernels")
+/// The int8 kernel sources, written from the copies embedded in `g14d_npu::ops::int8` into `<dir>/src` (an
+/// installed setup binary must not depend on the source tree it was built from).
+pub fn kernel_dir(dir: &Path) -> Result<PathBuf, String> {
+    let src = dir.join("src");
+    g14d_npu::ops::int8::write_kernel_sources(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+    Ok(src)
 }
 
 /// Write the design into `dir`, compile each layer's kernel with Peano and the module with `aiecc` → `dir/design.elf`.
@@ -1155,6 +1158,8 @@ pub fn build_grouped(
         None => mlir_grouped(p, group),
     };
     std::fs::write(dir.join("design.mlir"), text).map_err(|e| e.to_string())?;
+    let kdir = kernel_dir(dir)?;
+    let kdir = &kdir;
     std::thread::scope(|s| {
         let jobs: Vec<_> = p
             .layers
@@ -1169,7 +1174,7 @@ pub fn build_grouped(
                         extra.extend(more.split_whitespace().map(String::from));
                     }
                     tc.compile_kernel(
-                        &kernel_dir().join(src),
+                        &kdir.join(src),
                         &dir.join(format!("{}.o", l.symbol(i))),
                         &extra,
                     )

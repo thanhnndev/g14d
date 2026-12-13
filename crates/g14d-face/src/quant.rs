@@ -32,19 +32,7 @@ pub struct Options {
     pub clip_fraction: f64,
 }
 
-pub fn rshift_round(v: i64, sh: i32) -> i64 {
-    if sh > 0 {
-        (v + (1i64 << (sh - 1))) >> sh
-    } else {
-        v << (-sh)
-    }
-}
-
-#[inline]
-pub fn requant(acc: i32, mp: i16, mn: i16, shift: i32) -> i8 {
-    let m = if acc >= 0 { mp } else { mn } as i64;
-    rshift_round(acc as i64 * m, shift).clamp(-128, 127) as i8
-}
+pub use g14d_npu::ops::int8::{requant, rshift_round};
 
 #[derive(Debug, Clone)]
 pub struct QSFace {

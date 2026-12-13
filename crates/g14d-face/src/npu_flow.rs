@@ -572,6 +572,8 @@ pub fn build(
 ) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("design.mlir"), mlir(q, yp, opt)?).map_err(|e| e.to_string())?;
+    let kdir = crate::npu::kernel_dir(dir)?;
+    let kdir = &kdir;
     std::thread::scope(|s| {
         let jobs: Vec<_> = yp
             .plan
@@ -586,7 +588,7 @@ pub fn build(
                         extra.extend(more.split_whitespace().map(String::from));
                     }
                     tc.compile_kernel(
-                        &crate::npu::kernel_dir().join(src),
+                        &kdir.join(src),
                         &dir.join(format!("{}.o", l.symbol(i))),
                         &extra,
                     )

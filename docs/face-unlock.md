@@ -418,6 +418,15 @@ Bit-exact on every test image. The split costs ~0.4 ms per frame; no dispatch is
 measured: 0–7 / 8–13 / 14–19 / 20–26 = 2.0–2.9, 1.0, 0.9, 1.0 ms; 0–13 / 14–26 = 3.0, 1.9 ms. Not measured yet:
 the mic's late-hop count while a face attempt runs during a call.
 
+**int8 ops in the shared library (2026-12-13).** `g14d_npu::ops::int8` now holds the integer references of the four
+face ops (pointwise + PReLU, depthwise 3×3 + PReLU stride 1/2, 2×2 max-pool, up-add) and their kernel sources,
+embedded in the binary; the face builds write them into the build directory instead of reading the source tree (the
+packaged `g14d-face-setup` used to depend on the checkout it was built from). `quant` and `qyunet` call these
+references. Rechecked on the NPU after the move: SFace whole and in three parts, YuNet per-layer and the dataflow
+design: all bit-exact, same timings (4.71 / 1.2+1.9+1.9 / 2.1 / 0.69 ms p50). The bf16 kernel list and its build
+keys are unchanged (`ops-check gru/lin/chain/gbatch` as before). The int8 ops do not use `ops::worker`: their
+activations (up to 112×112×64) stay in DDR between layers, which the core-resident worker model does not cover.
+
 #### How a Rust program can run a CNN on the XDNA2 NPU (survey 2026-12-13)
 
 | Path | Strix on Linux | Licence | From Rust | CNN end to end? | Verdict |

@@ -13,7 +13,7 @@
 //! Requantisation is the SFace scheme: acc·m (m = mp for acc ≥ 0, mn for acc < 0; ReLU is mn = 0, linear is
 //! mn = mp), rounding shift S per layer, saturate to int8. `UpAdd` is sat8((a·ma + b·mb + 2^(S−1)) >> S).
 
-use crate::quant::{requant, rshift_round};
+use g14d_npu::ops::int8;
 use crate::yunet::{Face, Op, T, YConv, YuNet};
 
 /// Channels of the im2col input of layer 0 (9 taps + 7 zero).
@@ -426,85 +426,23 @@ pub fn im2col(grey: &[f32], h: usize, w: usize) -> QT {
 }
 
 fn pw_i8(q: &QStep, x: &QT, cout: usize, cin: usize) -> QT {
+    let r = int8::Requant { b: q.b.clone(), mp: q.mp.clone(), mn: q.mn.clone(), shift: q.shift };
     let n = x.h * x.w;
-    let mut d = vec![0i8; cout * n];
-    let mut acc = vec![0i32; n];
-    for o in 0..cout {
-        acc.fill(q.b[o]);
-        for i in 0..cin {
-            let w = q.w[o * cin + i] as i32;
-            if w == 0 {
-                continue;
-            }
-            for (a, b) in acc.iter_mut().zip(&x.d[i * n..(i + 1) * n]) {
-                *a += w * *b as i32;
-            }
-        }
-        for (y, &a) in d[o * n..(o + 1) * n].iter_mut().zip(&acc) {
-            *y = requant(a, q.mp[o], q.mn[o], q.shift);
-        }
-    }
-    QT {
-        c: cout,
-        h: x.h,
-        w: x.w,
-        d,
-    }
+    QT { c: cout, h: x.h, w: x.w, d: int8::pw(&x.d[..cin * n], cin, n, &q.w[..cout * cin], &r) }
 }
 
 fn dw_i8(q: &QStep, x: &QT, c: &YConv) -> QT {
     assert!(c.k == 3 && c.pad == 1 && c.groups == c.cin && c.stride == 1);
-    let (h, w) = (x.h, x.w);
-    let mut d = vec![0i8; c.cout * h * w];
-    for o in 0..c.cout {
-        let xc = &x.d[o * h * w..(o + 1) * h * w];
-        for y in 0..h {
-            for xx in 0..w {
-                let mut acc = q.b[o];
-                for t in 0..9 {
-                    let (iy, ix) = (
-                        y as isize + (t / 3) as isize - 1,
-                        xx as isize + (t % 3) as isize - 1,
-                    );
-                    if iy >= 0 && ix >= 0 && iy < h as isize && ix < w as isize {
-                        acc += q.w[o * 9 + t] as i32 * xc[iy as usize * w + ix as usize] as i32;
-                    }
-                }
-                d[(o * h + y) * w + xx] = requant(acc, q.mp[o], q.mn[o], q.shift);
-            }
-        }
-    }
-    QT { c: c.cout, h, w, d }
+    let r = int8::Requant { b: q.b.clone(), mp: q.mp.clone(), mn: q.mn.clone(), shift: q.shift };
+    QT { c: c.cout, h: x.h, w: x.w, d: int8::dw3x3(&x.d, c.cout, x.h, x.w, 1, &q.w, &r) }
 }
 
 fn maxpool_i8(x: &QT) -> QT {
-    let (h, w) = (x.h / 2, x.w / 2);
-    let mut d = vec![0i8; x.c * h * w];
-    for c in 0..x.c {
-        for y in 0..h {
-            for xx in 0..w {
-                let p = |dy: usize, dx: usize| x.d[(c * x.h + 2 * y + dy) * x.w + 2 * xx + dx];
-                d[(c * h + y) * w + xx] = p(0, 0).max(p(0, 1)).max(p(1, 0)).max(p(1, 1));
-            }
-        }
-    }
-    QT { c: x.c, h, w, d }
+    QT { c: x.c, h: x.h / 2, w: x.w / 2, d: int8::maxpool2(&x.d, x.c, x.h, x.w) }
 }
 
 fn upadd_i8(q: &QStep, low: &QT, high: &QT) -> QT {
     let (c, h, w) = (high.c, high.h, high.w);
     assert_eq!((low.c, low.h * 2, low.w * 2), (c, h, w));
-    let mut d = vec![0i8; c * h * w];
-    for ch in 0..c {
-        for y in 0..h {
-            for x in 0..w {
-                let a = low.d[(ch * low.h + y / 2) * low.w + x / 2] as i64;
-                let b = high.d[(ch * h + y) * w + x] as i64;
-                d[(ch * h + y) * w + x] =
-                    rshift_round(a * q.mp[ch] as i64 + b * q.mn[ch] as i64, q.shift)
-                        .clamp(-128, 127) as i8;
-            }
-        }
-    }
-    QT { c, h, w, d }
+    QT { c, h, w, d: int8::upadd(&low.d, &high.d, c, h, w, &q.mp, &q.mn, q.shift) }
 }

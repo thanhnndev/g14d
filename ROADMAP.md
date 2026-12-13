@@ -54,9 +54,11 @@ Goal: choose the noise-suppression engine from data, not opinion. Raw (unprocess
   Blocked on downloads: no ONNX Runtime with the Vitis AI EP exists on this machine (Arch `onnxruntime-*` 1.29 has
   CPU/CUDA/ROCm only); it ships only in AMD's Ryzen AI SDK (`ryzen_ai-1.9.0.tgz`, built for XRT 2.26 and Python 3.12,
   while Arch has XRT 2.25 and Python 3.14). Plan and download questions: [docs/npu-onnx.md](docs/npu-onnx.md).
-- ☐ If the native route fails, try the same model in an Ubuntu 24.04 container (distrobox) to separate "NPU can't do it"
-  from "Arch packaging can't do it".
-- ☐ Measure per-inference dispatch latency (p50 / p99) for an empty and a tiny model. This sets the floor for any NPU denoiser.
+- ☑ ~~Container fallback~~ dropped 2026-12-13 (user): **native only**. If the SDK does not load on Arch, use the open
+  mlir-aie / IRON + Peano route, whose runtime is just Arch's XRT (Rust → XRT dispatch already measured,
+  [bench/npu-xrt](bench/npu-xrt/)).
+- ◐ Measure per-inference dispatch latency (p50 / p99) for an empty and a tiny model. Empty kernel from Rust: p50 ~70 µs,
+  p99 136–182 µs ([baseline](docs/baseline.md#npu)); tiny model still to do. This sets the floor for any NPU denoiser.
 
 ### 1b. Candidates
 

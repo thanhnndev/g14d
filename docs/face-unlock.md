@@ -168,17 +168,27 @@ Known problems on the main path:
   on the CPU.
 - No published Linux latency for a small CNN on the Strix NPU anywhere; we have to measure it.
 
-Plan, in order (each download needs a yes, list in [npu-onnx.md](npu-onnx.md)):
+Plan (decided with the user 2026-12-13: **native on the host only, no container at runtime** — a container would add a
+second XRT userspace and image, the opposite of using the machine's resources fully). Each download needs a yes.
 
-1. **SDK in an Ubuntu 24.04 container** with `/dev/accel/accel0` passed through and AMD's XRT 2.26 userspace inside:
-   quantise SFace (and YuNet) with Quark on IR frames, compile with the Vitis AI EP, dump EP-context models, and
-   measure there first (Python is fine for this step). This answers "does SFace run fully on the NPU and how fast",
-   independent of Arch.
-2. **Rust in the same container**: `ort` (`vitis`, `load-dynamic`, `api-NN` matching the SDK's ORT) loading the SDK's
-   `libonnxruntime.so` and the EP-context model; compare p50/p99 and embeddings with CPU.
-3. **On the host**: try the SDK runtime libraries against Arch's XRT (likely to fail, see above); if they fail, the
-   g14d face service runs inside a minimal container/`systemd-nspawn` image with AMD's XRT, or we take the mlir-aie
-   route, which the measurement above shows already works on the host.
+| | A. mlir-aie / IRON + Peano (open) | B. ONNX Runtime + Vitis AI EP (Ryzen AI SDK) |
+|---|---|---|
+| Runtime on the host | Arch XRT 2.25 + amdxdna plugin (already installed) + our C++ shim + the built `xclbin` / instruction stream. **Proven to dispatch** (measurement above) | SDK's `libonnxruntime.so` + Vitis AI EP libraries built for Ubuntu 24.04 (Boost 1.74, XRT 2.26 under `/opt/xilinx/xrt`); unknown whether they load on Arch's XRT 2.25 / Boost |
+| Resident cost | smallest: no ONNX Runtime, no compiler at runtime | ONNX Runtime + EP libraries in the service |
+| Build tools | `mlir_aie` wheel, cp311–cp314 `manylinux_2_35` (fits Arch's Python 3.14), 266 MB, plus Peano (`llvm-aie` wheel, size not stated), in a venv, build time only. No Ryzen AI SDK needed for AIE2P with Peano ([mlir-aie README](https://github.com/Xilinx/mlir-aie)) | SDK + Quark (Python 3.12), compile happens at first session creation (minutes; EP-context dump avoids recompiling) |
+| Model work | port SFace (MobileFaceNet) and YuNet layer by layer as IRON designs; repo already has MobileNet V3 int8 and YOLO26n running fully on the NPU to start from | none: quantise + compile the ONNX files we already have |
+| Risks | weeks of work; bit-exactness checked against CPU | AMD binaries may not run on Arch at all; multi-output bug; recompile on every XRT/SDK upgrade |
+
+Order:
+
+1. **B, cheap check first:** download the SDK (`ryzen_ai-1.9.0.tgz`, the user fetches it if AMD asks for a login), unpack
+   it in a scratch folder without running its installer, and list the EP libraries' `NEEDED` sonames and XRT symbols
+   against Arch's XRT 2.25 / Boost. If they resolve, try SFace through `ort` (`vitis`, `load-dynamic`) natively.
+2. **A in parallel / if B fails:** install `mlir_aie` + Peano wheels in a venv, build and run one of its ML examples
+   natively on this NPU through Arch's XRT, then start porting SFace. The runtime pieces (XRT shim, `bench/npu-xrt`)
+   are the same as in the measurement above.
+3. Pick A or B from measured numbers (per-frame p50/p99, cold start, embedding drift vs CPU, resident memory), not
+   from this table.
 
 ### Howdy (design reference, not code)
 

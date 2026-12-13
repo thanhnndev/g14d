@@ -4,8 +4,9 @@
 //! Renderer: tiny-skia (software) only, so the window never loads a GPU driver and never wakes the NVIDIA GPU.
 //!
 //! Development aids (environment): `G14D_GUI_PAGE=<page name>` opens that page, `G14D_GUI_SCREENSHOT=<file.ppm>` saves
-//! the window as rendered once, 2 s after start, `G14D_GUI_DEMO=1` (or `enroll`) shows sample microphone and face
-//! unlock state, for those pages before their services exist.
+//! the window as rendered once, 2 s after start (`G14D_GUI_SHOT_DELAY=<s>` for later), `G14D_GUI_DEMO=1` (or
+//! `name`, `enroll`, `check`, `keyring`, `keyring-lost`, `keyring-off`) shows sample microphone and face unlock state, `G14D_GUI_FACE_CHECK=1` starts a camera
+//! check against the real face service.
 
 use g14d_gui::dbus;
 mod face_page;
@@ -163,6 +164,10 @@ enum Message {
     FaceReplied(Result<FaceReply, Unavailable>),
     FaceJob(JobEvent),
     EnrollOpen,
+    /// Open a camera check (live picture and match, nothing saved).
+    FacePreview,
+    /// Once a second while a face job runs, to move the clock.
+    FaceTick,
     EnrollName(String),
     EnrollCancel,
     RenameStart(String, String),
@@ -177,6 +182,7 @@ enum Message {
     FaceSettings(Settings),
     FaceDraftRelease,
     FaceAdvanced,
+    Keyring(face_page::KeyringMsg),
 }
 
 struct App {
@@ -203,6 +209,9 @@ struct App {
     face: Option<Result<FaceState, Unavailable>>,
     face_testing: bool,
     face_test: Option<Result<TestResult, String>>,
+    /// Successful tests this run, oldest first.
+    face_history: Vec<TestResult>,
+    keyring: face_page::Keyring,
     enroll: Option<face_page::Enroll>,
     face_rename: Option<(String, String)>,
     face_remove: Option<String>,
@@ -210,6 +219,19 @@ struct App {
     face_advanced: bool,
     pam: HashMap<Target, bool>,
     pam_open: Option<Target>,
+}
+
+/// A face job to watch; the connection that started it comes along (the service sends only to it).
+#[derive(Clone)]
+struct JobKey {
+    job: String,
+    conn: zbus::Connection,
+}
+
+impl std::hash::Hash for JobKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.job.hash(state);
+    }
 }
 
 impl App {
@@ -255,20 +277,57 @@ impl App {
                         elapsed_ms: 420,
                     })
                 }),
-                enroll: (demo.as_deref() == Some("enroll")).then(|| face_page::Enroll {
-                    name: "Glasses".into(),
-                    job: Some("/dev/thanhnn/G14d/Face/Jobs/1".into()),
-                    captured: 4,
-                    needed: 8,
-                    hint: "Move a little closer".into(),
+                face_history: Vec::new(),
+                keyring: face_page::Keyring {
+                    step: match demo.as_deref() {
+                        Some("keyring") => face_page::KeyringStep::Key(
+                            "q7Vd0dPpY1m3Xk2mJb6H5sL9tR4wZcA8eN1uGfOiK3o=".into(),
+                        ),
+                        Some("keyring-lost") => face_page::KeyringStep::OnlyCopy(
+                            "q7Vd0dPpY1m3Xk2mJb6H5sL9tR4wZcA8eN1uGfOiK3o=".into(),
+                        ),
+                        Some("keyring-off") => face_page::KeyringStep::Disable {
+                            password: "secret".into(),
+                            again: String::new(),
+                        },
+                        _ => face_page::KeyringStep::Idle,
+                    },
                     error: None,
-                }),
+                    pam_open: false,
+                },
+                enroll: match demo.as_deref() {
+                    Some("enroll") => Some(face_page::Enroll {
+                        name: "Glasses".into(),
+                        job: Some("/dev/thanhnn/G14d/Face/Jobs/1".into()),
+                        started: Some(std::time::Instant::now()),
+                        captured: 4,
+                        needed: 10,
+                        hint: "Turn your head a little".into(),
+                        frame: Some(face_page::Shown::new(&face::demo_frame())),
+                        frames: 31,
+                        ..Default::default()
+                    }),
+                    Some("check") => Some(face_page::Enroll {
+                        preview: true,
+                        job: Some("/dev/thanhnn/G14d/Face/Jobs/2".into()),
+                        started: Some(std::time::Instant::now()),
+                        frame: Some(face_page::Shown::new(&face::demo_frame())),
+                        frames: 42,
+                        hint: "Matches \u{201c}Glasses\u{201d}".into(),
+                        ..Default::default()
+                    }),
+                    Some("name") => Some(face_page::Enroll {
+                        name: face_page::first_free_name(Some(&face::demo())),
+                        ..Default::default()
+                    }),
+                    _ => None,
+                },
                 face_rename: None,
                 face_remove: None,
                 face_draft: None,
-                face_advanced: demo.is_some(),
+                face_advanced: demo.as_deref() == Some("1"),
                 pam: read_pam(),
-                pam_open: demo.is_some().then_some(Target::Sudo),
+                pam_open: (demo.as_deref() == Some("1")).then_some(Target::Sudo),
             },
             Task::perform(dbus::connect(), Message::Connected),
         )
@@ -280,7 +339,11 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let shot = if self.screenshot.is_some() {
-            time::every(std::time::Duration::from_secs(2)).map(|_| Message::TakeScreenshot)
+            let delay = std::env::var("G14D_GUI_SHOT_DELAY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+            time::every(std::time::Duration::from_secs(delay)).map(|_| Message::TakeScreenshot)
         } else {
             Subscription::none()
         };
@@ -293,20 +356,34 @@ impl App {
             } else {
                 Subscription::none()
             };
-            let job = match self.enroll.as_ref().and_then(|e| e.job.clone()) {
-                Some(job) if !self.demo => Subscription::run_with(job, |job| {
-                    let job = job.clone();
-                    iced::stream::channel(16, async move |mut tx| {
-                        face::watch_job(job, |e| {
-                            let _ = tx.try_send(e);
+            let job = match (
+                self.enroll.as_ref().and_then(|e| e.job.clone()),
+                &self.buses,
+            ) {
+                (Some(job), Some(b)) if !self.demo => Subscription::run_with(
+                    JobKey {
+                        job,
+                        conn: face::bus(b),
+                    },
+                    |k| {
+                        let k = k.clone();
+                        iced::stream::channel(64, async move |mut tx| {
+                            face::watch_job(k.conn, k.job, |e| {
+                                let _ = tx.try_send(e);
+                            })
+                            .await;
                         })
-                        .await;
-                    })
-                })
+                    },
+                )
                 .map(Message::FaceJob),
                 _ => Subscription::none(),
             };
-            return Subscription::batch([shot, levels, job]);
+            let tick = if self.enroll.as_ref().is_some_and(|e| e.job.is_some()) {
+                time::every(std::time::Duration::from_secs(1)).map(|_| Message::FaceTick)
+            } else {
+                Subscription::none()
+            };
+            return Subscription::batch([shot, levels, job, tick]);
         }
         // The popover goes away when focus leaves it or on Escape, like a menu.
         let unfocus = window::events()
@@ -360,11 +437,17 @@ impl App {
         match message {
             Message::Connected(Ok(b)) => {
                 self.buses = Some(b);
+                let check = if std::env::var_os("G14D_GUI_FACE_CHECK").is_some() {
+                    self.update(Message::FacePreview)
+                } else {
+                    Task::none()
+                };
                 return Task::batch([
                     self.reload(Reload::Asus),
                     self.reload(Reload::Speaker),
                     self.reload(Reload::Mic),
                     self.reload(Reload::Face),
+                    check,
                 ]);
             }
             Message::Connected(Err(e)) => self.error = Some(format!("D-Bus: {e}")),
@@ -491,15 +574,33 @@ impl App {
                     Ok(FaceReply::Job(job)) => {
                         if let Some(e) = &mut self.enroll {
                             e.job = Some(job);
+                            e.started = Some(std::time::Instant::now());
+                            e.finished = false;
                             e.error = None;
                         }
                     }
-                    Ok(FaceReply::Test(t)) => self.face_test = Some(Ok(t)),
+                    Ok(FaceReply::Test(t)) => {
+                        self.face_history.push(t.clone());
+                        if self.face_history.len() > 5 {
+                            self.face_history.remove(0);
+                        }
+                        self.face_test = Some(Ok(t));
+                    }
                     Ok(FaceReply::Done) => {
                         self.face_rename = None;
                         self.face_remove = None;
                         self.face_draft = None;
                         return self.reload(Reload::Face);
+                    }
+                    Err(Unavailable::NotInstalled)
+                        if self.enroll.as_ref().is_some_and(|e| e.preview) =>
+                    {
+                        if let Some(e) = &mut self.enroll {
+                            e.finished = true;
+                            e.error = Some(
+                                "This g14d-faced has no camera check yet: it needs a newer version.".into(),
+                            );
+                        }
                     }
                     Err(e) => {
                         let msg = format!("Face unlock: {e}");
@@ -520,6 +621,23 @@ impl App {
                         e.captured = captured;
                         e.needed = needed;
                         e.hint = hint;
+                    }
+                }
+                JobEvent::Frame(f) => {
+                    if let Some(e) = &mut self.enroll {
+                        e.frame = Some(face_page::Shown::new(&f));
+                        e.frames += 1;
+                    }
+                }
+                JobEvent::Done { ok, error, .. }
+                    if self.enroll.as_ref().is_some_and(|e| e.preview) =>
+                {
+                    if let Some(e) = &mut self.enroll {
+                        e.job = None;
+                        e.finished = true;
+                        if !ok && !error.is_empty() && error != "cancelled" {
+                            e.error = Some(error);
+                        }
                     }
                 }
                 JobEvent::Done { ok, error, .. } => {
@@ -543,7 +661,23 @@ impl App {
                     }
                 }
             },
-            Message::EnrollOpen => self.enroll = Some(face_page::Enroll::default()),
+            Message::EnrollOpen => {
+                self.enroll = Some(face_page::Enroll {
+                    name: face_page::first_free_name(
+                        self.face.as_ref().and_then(|f| f.as_ref().ok()),
+                    ),
+                    ..Default::default()
+                });
+            }
+            Message::FacePreview => {
+                self.enroll = Some(face_page::Enroll {
+                    preview: true,
+                    started: Some(std::time::Instant::now()),
+                    ..Default::default()
+                });
+                return self.face_call(FaceCall::Preview(face_page::PREVIEW_MS));
+            }
+            Message::FaceTick => {}
             Message::EnrollName(n) => {
                 if let Some(e) = &mut self.enroll {
                     e.name = n;
@@ -585,6 +719,7 @@ impl App {
                 }
             }
             Message::FaceAdvanced => self.face_advanced = !self.face_advanced,
+            Message::Keyring(m) => return self.keyring_update(m),
             Message::TakeScreenshot => {
                 return window::latest()
                     .and_then(window::screenshot)

@@ -3,4 +3,5 @@
 pub mod audio;
 pub mod dbus;
 pub mod face;
+pub mod keyring;
 pub mod mic;

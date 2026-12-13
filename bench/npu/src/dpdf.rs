@@ -16,6 +16,12 @@ const H: usize = 256;
 /// When set, every matmul/conv activation operand is rounded to bf16 (weights are rounded separately, by the
 /// caller's choice of graph): emulates bf16 × bf16 → f32-accumulate MACs on the NPU.
 pub static BF16_ACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When set, the dual-path RNN's residual stream and its inter-frame GRU state are stored as bf16.
+pub static BF16_STORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[inline]
+fn qs(x: f32) -> f32 {
+    if BF16_STORE.load(std::sync::atomic::Ordering::Relaxed) { crate::onnx_run::bf16_round(x) } else { x }
+}
 #[inline]
 fn q(x: f32) -> f32 {
     if BF16_ACT.load(std::sync::atomic::Ordering::Relaxed) { crate::onnx_run::bf16_round(x) } else { x }
@@ -141,16 +147,17 @@ impl Dprnn {
             }
             layer_norm(&mut o, &self.ln_intra.0, &self.ln_intra.1);
             for j in 0..64 {
-                x[p * 64 + j] += o[j];
+                x[p * 64 + j] = qs(x[p * 64 + j] + o[j]);
             }
         }
         for p in 0..w {
             let hp = &mut h[p * 64..(p + 1) * 64];
             self.inter.step(&x[p * 64..(p + 1) * 64], hp);
+            hp.iter_mut().for_each(|v| *v = qs(*v));
             let mut o: Vec<f32> = (0..64).map(|j| self.fc_inter_b[j] + (0..64).map(|i| self.fc_inter_w[j * 64 + i] * q(hp[i])).sum::<f32>()).collect();
             layer_norm(&mut o, &self.ln_inter.0, &self.ln_inter.1);
             for j in 0..64 {
-                x[p * 64 + j] += o[j];
+                x[p * 64 + j] = qs(x[p * 64 + j] + o[j]);
             }
         }
     }

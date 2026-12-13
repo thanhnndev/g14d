@@ -37,6 +37,24 @@ __attribute__((noinline)) static V vmul(V a, V b) {
   r = aie::mac(r, a0, b0);
   return r.to_vector<float>();
 }
+// f32 x f32 with operands split in two bf16 terms (16 significant bits each, relative error ~1e-5): half the work
+// of vmul; enough for gate activations, not for long accumulations.
+static inline void split2(V x, BV &x0, BV &x1) {
+  const BV one = aie::broadcast<bfloat16, 16>((bfloat16)1.0f);
+  aie::accum<accfloat, 16> r(x);
+  x0 = r.to_vector<bfloat16>();
+  r = aie::msc(r, x0, one);
+  x1 = r.to_vector<bfloat16>();
+}
+static inline V vmulf(V a, V b) {
+  BV a0, a1, b0, b1;
+  split2(a, a0, a1);
+  split2(b, b0, b1);
+  aie::accum<accfloat, 16> r = aie::mul(a1, b0);
+  r = aie::mac(r, a0, b1);
+  r = aie::mac(r, a0, b0);
+  return r.to_vector<float>();
+}
 static inline V vadd(V a, V b) {
   aie::accum<accfloat, 16> r(a);
   return aie::add(r, b).to_vector<float>();
@@ -78,4 +96,26 @@ __attribute__((noinline)) static V tanh16(V x) {
   return vmul(p, r);
 }
 __attribute__((noinline)) static V sig16(V x) { return vadd(vs(0.5f), vmul(vs(0.5f), tanh16(vmul(vs(0.5f), x)))); }
+// tanh / sigmoid to ~1e-5 relative: same approximation with the two-term multiply. Multiplying by 0.5 is exact.
+__attribute__((noinline)) static V tanh16f(V x) {
+  x = aie::max(aie::min(x, vs(7.90531110763549805f)), vs(-7.90531110763549805f));
+  V x2 = vmulf(x, x);
+  V p = vs(-2.76076847742355e-16f);
+  p = vadd(vmulf(p, x2), vs(2.00018790482477e-13f));
+  p = vadd(vmulf(p, x2), vs(-8.60467152213735e-11f));
+  p = vadd(vmulf(p, x2), vs(5.12229709037114e-08f));
+  p = vadd(vmulf(p, x2), vs(1.48572235717979e-05f));
+  p = vadd(vmulf(p, x2), vs(6.37261928875436e-04f));
+  p = vadd(vmulf(p, x2), vs(4.89352455891786e-03f));
+  p = vmulf(p, x);
+  V q = vs(1.19825839466702e-06f);
+  q = vadd(vmulf(q, x2), vs(1.18534705686654e-04f));
+  q = vadd(vmulf(q, x2), vs(2.26843463243900e-03f));
+  q = vadd(vmulf(q, x2), vs(4.89352518554385e-03f));
+  V r = tof(aie::inv(tobf(q)));
+  r = vmulf(r, vsub(vs(2.0f), vmulf(q, r)));
+  r = vmulf(r, vsub(vs(2.0f), vmulf(q, r)));
+  return vmulf(p, r);
+}
+__attribute__((noinline)) static V sig16f(V x) { return vadd(vs(0.5f), vmulf(vs(0.5f), tanh16f(vmulf(vs(0.5f), x)))); }
 } // namespace g14d

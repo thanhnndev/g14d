@@ -74,7 +74,7 @@ pub fn design(m: &Model) -> Design {
     let (w2, a2) = b.finish();
     eprintln!("dpdf-npu mid arenas: {a0} {a1} {a2}");
     let arena = a0.max(a1).max(a2).div_ceil(1024) * 1024;
-    Design { fifos, workers: vec![w0, w1, w2], arena, stack: 5632 }
+    Design { links: vec![], fifos, workers: vec![w0, w1, w2], arena, stack: 5632 }
 }
 
 pub struct NpuMid {

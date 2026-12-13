@@ -14,6 +14,14 @@ pub const HDR: usize = 64;
 pub enum End {
     Host,
     Worker(usize),
+    /// A memory tile; FIFOs into it are joined into one FIFO out of it by a [`Design::links`] entry.
+    Mem(usize),
+}
+
+/// Offset argument referring to byte `off` of the payload of the FIFO element bound to `slot` (see `Item::Bind`).
+pub fn bound(slot: usize, off: usize) -> usize {
+    assert!(slot < 16 && off < 1 << 20);
+    ((slot + 1) << 20) | off
 }
 
 /// A FIFO of `bytes` payload (+ the header) from one producer to one or more consumers.
@@ -32,6 +40,10 @@ pub enum Item {
     In { fifo: usize, off: usize },
     /// Write header + arena[off..off + payload) into FIFO `fifo`.
     Out { fifo: usize, off: usize },
+    /// Acquire an element of `fifo` (as consumer, or as producer if `produce`) and bind it to arena slot `slot`, so
+    /// ops address it in place through [`bound`]. Pair with `Release`.
+    Bind { fifo: usize, slot: usize, produce: bool },
+    Release { fifo: usize, produce: bool },
     /// `begin(arena, args…)`, then `chunks` × `chunk(arena, w, ctx)`.
     Op { kernel: Kernel, args: Vec<i64>, chunks: usize, ctx: usize },
 }
@@ -42,6 +54,7 @@ pub enum Kernel {
     Linear,
     /// Element-wise (no weights): add / tanh / relu.
     Ew,
+    GruSeq,
 }
 impl Kernel {
     fn file(self) -> &'static str {
@@ -49,6 +62,7 @@ impl Kernel {
             Kernel::Gru => "gru_bf16.cc",
             Kernel::Linear => "linear_bf16.cc",
             Kernel::Ew => "ew_bf16.cc",
+            Kernel::GruSeq => "gru_seq_bf16.cc",
         }
     }
     fn obj(self) -> &'static str {
@@ -56,6 +70,7 @@ impl Kernel {
             Kernel::Gru => "gru_bf16.o",
             Kernel::Linear => "linear_bf16.o",
             Kernel::Ew => "ew_bf16.o",
+            Kernel::GruSeq => "gru_seq_bf16.o",
         }
     }
     fn sym(self) -> &'static str {
@@ -63,6 +78,7 @@ impl Kernel {
             Kernel::Gru => "g14d_gru",
             Kernel::Linear => "g14d_lin",
             Kernel::Ew => "g14d_ew",
+            Kernel::GruSeq => "g14d_gseq",
         }
     }
     fn n_args(self) -> usize {
@@ -70,6 +86,7 @@ impl Kernel {
             Kernel::Gru => 9,
             Kernel::Linear => 8,
             Kernel::Ew => 6,
+            Kernel::GruSeq => 10,
         }
     }
 }
@@ -86,7 +103,7 @@ pub struct Worker {
 pub struct Arena(pub usize);
 impl Default for Arena {
     fn default() -> Self {
-        Arena(HDR)
+        Arena(2 * HDR)
     }
 }
 impl Arena {
@@ -166,6 +183,14 @@ impl Builder {
         self.w.items.push(Item::Op { kernel: Kernel::Ew, args: vec![op as i64, x0 as i64, o(x1), o(y), o(yb), n as i64], chunks: 0, ctx: 0 });
         (y, yb)
     }
+    /// One GRU direction over a sequence: x, y may be bound references. Returns nothing (y is the output).
+    pub fn gru_seq(&mut self, g: &super::gru_seq::GruSeq, x: usize, y: usize) {
+        let ctx = self.arena.alloc(super::gru_seq::GruSeq::CTX);
+        let (r, gx, bias) = (self.tmp(3, super::gru_seq::GruSeq::R_BYTES), self.tmp(4, g.gx_bytes()), self.tmp(5, super::gru_seq::GruSeq::BIAS_BYTES));
+        let s = g.stream(CH);
+        self.w.items.push(Item::Op { kernel: Kernel::GruSeq, args: g.begin_args(ctx, x, y, r, gx, bias), chunks: s.len() / CH, ctx });
+        self.w.stream.extend(s);
+    }
     pub fn finish(self) -> (Worker, usize) {
         (self.w, self.arena.0)
     }
@@ -174,6 +199,8 @@ impl Builder {
 #[derive(Debug, Clone, Default)]
 pub struct Design {
     pub fifos: Vec<Fifo>,
+    /// Memory-tile joins: the source FIFOs' elements (each header + payload) concatenated into the target FIFO's.
+    pub links: Vec<(Vec<usize>, usize)>,
     pub workers: Vec<Worker>,
     /// Arena bytes (the same on every core).
     pub arena: usize,
@@ -232,7 +259,9 @@ impl Design {
                 if let Item::Op { kernel, .. } = it
                     && !v.iter().any(|(_, o, _)| o == kernel.obj())
                 {
-                    v.push((kernel.file().into(), kernel.obj().into(), vec![]));
+                    // G14D_OPS_DEFINES: extra -D flags for the op kernels (e.g. -DPROFILE), for experiments
+                    let defs = std::env::var("G14D_OPS_DEFINES").map(|d| d.split_whitespace().map(String::from).collect()).unwrap_or_default();
+                    v.push((kernel.file().into(), kernel.obj().into(), defs));
                 }
             }
         }
@@ -259,14 +288,30 @@ impl Design {
             shims += 1;
             s
         };
+        let n_mem = self.fifos.iter().flat_map(|f| f.to.iter().chain([&f.from])).filter_map(|e| if let End::Mem(i) = e { Some(i + 1) } else { None }).max().unwrap_or(0);
+        for i in 0..n_mem {
+            let _ = writeln!(m, "    %mem{i} = aie.logical_tile<MemTile>(?, ?)");
+        }
         let tile = |e: End, m: &mut String, shim: &mut dyn FnMut(&mut String) -> String| match e {
             End::Host => shim(m),
             End::Worker(k) => format!("%core{k}"),
+            End::Mem(i) => format!("%mem{i}"),
         };
         for (i, f) in self.fifos.iter().enumerate() {
             let from = tile(f.from, &mut m, &mut shim);
             let to: Vec<String> = f.to.iter().map(|&e| tile(e, &mut m, &mut shim)).collect();
             let _ = writeln!(m, "    aie.objectfifo @f{i}({from}, {{{}}}, 1 : i32) : !aie.objectfifo<{}>", to.join(", "), el(i));
+        }
+        for (srcs, dst) in &self.links {
+            let names: Vec<String> = srcs.iter().map(|i| format!("@f{i}")).collect();
+            let mut offs = vec![];
+            let mut o = 0;
+            for &i in srcs {
+                offs.push(o.to_string());
+                o += HDR + self.fifos[i].bytes;
+            }
+            assert_eq!(o, HDR + self.fifos[*dst].bytes, "join size");
+            let _ = writeln!(m, "    aie.objectfifo.link [{}] -> [@f{dst}] ([{}] [])", names.join(", "), offs.join(", "));
         }
         for (k, w) in self.workers.iter().enumerate() {
             if !w.stream.is_empty() {
@@ -292,7 +337,7 @@ impl Design {
             let _ = writeln!(m, "    func.func private @{}_chunk({ar}, {wt}, i32) attributes {{link_with = \"{}\"}}", k.sym(), k.obj());
         }
         for i in 0..self.fifos.len() {
-            for d in ["in", "out"] {
+            for d in ["in", "out", "bind"] {
                 let _ = writeln!(m, "    func.func private @g14d_io_f{i}_{d}({ar}, {}, i32, i32) attributes {{link_with = \"io_f{i}.o\"}}", el(i));
             }
         }
@@ -314,6 +359,17 @@ impl Design {
                         let e = el(*fifo);
                         let _ = writeln!(m, "        %b{j} = aie.objectfifo.acquire @f{fifo}({mode}, 1) : {e}");
                         let _ = writeln!(m, "        func.call @g14d_io_f{fifo}_{d}(%arena{k}, %b{j}, {a}, {b}) : ({ar}, {e}, i32, i32) -> ()");
+                        let _ = writeln!(m, "        aie.objectfifo.release @f{fifo}({mode}, 1)");
+                    }
+                    Item::Bind { fifo, slot, produce } => {
+                        let mode = if *produce { "Produce" } else { "Consume" };
+                        let (a, b) = (cst(&mut m, *slot as i64), cst(&mut m, if *produce { 2 } else { 1 }));
+                        let e = el(*fifo);
+                        let _ = writeln!(m, "        %b{j} = aie.objectfifo.acquire @f{fifo}({mode}, 1) : {e}");
+                        let _ = writeln!(m, "        func.call @g14d_io_f{fifo}_bind(%arena{k}, %b{j}, {a}, {b}) : ({ar}, {e}, i32, i32) -> ()");
+                    }
+                    Item::Release { fifo, produce } => {
+                        let mode = if *produce { "Produce" } else { "Consume" };
                         let _ = writeln!(m, "        aie.objectfifo.release @f{fifo}({mode}, 1)");
                     }
                     Item::Op { kernel, args, chunks, ctx } => {

@@ -76,8 +76,8 @@ pub fn engine_name(id: &str) -> &str {
 pub fn engine_cost(id: &str) -> Option<&'static str> {
     Some(match id {
         "auto" => "the NPU when its designs are built, otherwise the CPU",
-        "npu-dpdfnet2" => "adds ~70 ms · ~6 % CPU · full band",
-        "cpu-dpdfnet2" => "adds ~70 ms · ~22 % CPU · full band",
+        "npu-dpdfnet2" => "adds ~80 ms · ~6 % CPU · full band",
+        "cpu-dpdfnet2" => "adds ~80 ms · ~22 % CPU · full band",
         _ => return None,
     })
 }

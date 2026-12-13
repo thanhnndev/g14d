@@ -223,8 +223,8 @@ mic (or InputDevice) ──passive capture──▶ filter-chain child of g14d �
 - **Designs at install time.** `g14d-mic-setup` builds the three designs with aiecc + Peano (about 150 s) and runs one
   hop. The plugin never compiles: no designs means the CPU.
 - **Real time.** `rt::Threaded`: the audio callback copies samples into lock-free rings and back; the worker runs the
-  model. Added latency = model latency (2400) + HOP + max(quantum, HOP): 70 ms at a 256 quantum, 81 ms at 1024,
-  103 ms at 2048. A hop that is not back in time is replaced by the delayed input (counted as `FallbackCount`); an NPU
+  model. Added latency = model latency (2400) + HOP + max(quantum, HOP) + `SLACK` (one hop): 80 ms at a 256
+  quantum, 91 ms at 1024, 113 ms at 2048. A hop that is not back in time is replaced by the delayed input (counted as `FallbackCount`); an NPU
   dispatch error switches to the CPU for good (`LastError` says why).
 - **Plugin.** Mono, 48 kHz (other rates pass through). Controls `Enabled`, `Engine` (0 auto, 1 NPU, 2 CPU), `Strength`
   (wet/dry). A non-RT thread writes a status file every 100 ms (`$G14D_MIC_STATUS`).
@@ -268,7 +268,11 @@ Little is gained for now: the two large designs still take 7 of the 8 columns, b
 from a shim. Packing them tighter would mean sharing weight streams through a memory tile. The cap changes the MLIR, so
 it changes the cache keys: designs built before it are not found, and `g14d-mic-setup` has to run again.
 
-Found while testing: **on battery** (performance profile), the threaded NPU path misses about one hop per second at a
-1024-sample block (`threaded_npu_keeps_up`: 3–13 late hops in 5 s, the same with the commit before these changes),
-while dispatch p50/p99 stay as on AC. Not explained yet. The likely suspect is the worker's wake-up latency (park/unpark)
-on battery.
+Found while testing: **on battery** (performance profile), the threaded NPU path missed about one hop per second at a
+1024-sample block (3–13 late hops in 5 s; the commit before this one did the same). Per-hop time on battery, with hops
+coming as PipeWire delivers them (`examples/npu-pace.rs`): p50 6.77 ms, p99 8.14 ms, max 17 ms (a few hops per thousand
+take 13–17 ms). A 1024-sample callback completes two or three hops at once, and they were due within one callback
+period (21.3 ms). Three hops at ~6.8 ms left about 1 ms of margin, so one slow hop made the next one late. **Fix:**
+`rt::SLACK`, one more hop (10 ms) for the worker. With it there are 0 late hops on battery in all `rt` tests, and the
+output matches the offline model exactly. Through PipeWire the recording equals the one made on AC, shifted by
+480 samples. The cost is +10 ms latency.

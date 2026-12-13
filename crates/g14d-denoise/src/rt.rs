@@ -2,8 +2,8 @@
 //! runs on its own worker thread (on the NPU, or on the CPU as the fallback).
 //!
 //! Timing. Hop k is handed to the worker in the callback that completes it; its output is played `extra` samples
-//! later than the model alone would (`extra` = one hop + max(callback size, one hop)), so the worker always has at
-//! least one callback period, and at least one hop, to deliver it. A hop that is not back in time is replaced by the
+//! later than the model alone would (`extra` = one hop + max(callback size, one hop) + [`SLACK`]), so the worker always
+//! has at least one callback period plus `SLACK`, and at least two hops, to deliver it. A hop that is not back in time is replaced by the
 //! input, delayed to line up exactly (counted in [`Status::late_hops`]); the model keeps its state either way, so
 //! the next hops are processed again. While disabled, starting or after an error, the output is that same delayed
 //! input: the node keeps one fixed latency, so switching never jumps in time.
@@ -254,7 +254,12 @@ pub struct Threaded {
 }
 
 /// Maximum callback size the dry delay line is sized for; a larger block restarts with that size.
-const DRY_MAX: usize = LATENCY + 2 * HOP + 8192;
+const DRY_MAX: usize = LATENCY + 2 * HOP + SLACK + 8192;
+
+/// Extra time the worker gets beyond one callback period. Without it a 1024-sample callback (two or three hops at
+/// once, due within 21.3 ms) left the NPU path (~6.8 ms per hop on battery) a margin of ~1 ms, and one slow hop
+/// (13–17 ms, a few per thousand on battery) made it late: about one late hop per second on battery.
+pub const SLACK: usize = HOP;
 
 impl Threaded {
     pub fn new(cfg: Config) -> Threaded {
@@ -289,7 +294,7 @@ impl Threaded {
             wet_seq: None,
             out_pos: 0,
             in_pos: 0,
-            extra: 2 * HOP,
+            extra: 2 * HOP + SLACK,
             max_block: 0,
             epoch: 0,
         }
@@ -306,7 +311,7 @@ impl Threaded {
 
     /// Total latency in samples (model + the worker's slack) for blocks of at most `block` samples.
     pub fn latency_for(block: usize) -> usize {
-        LATENCY + HOP + block.max(HOP)
+        LATENCY + HOP + block.max(HOP) + SLACK
     }
 
     pub fn latency(&self) -> usize {
@@ -315,7 +320,7 @@ impl Threaded {
 
     fn restart(&mut self, block: usize) {
         self.max_block = block;
-        self.extra = HOP + block.max(HOP);
+        self.extra = HOP + block.max(HOP) + SLACK;
         self.acc_n = 0;
         self.epoch += 1;
         self.seq_in = self.epoch << 40;
@@ -333,7 +338,7 @@ impl Threaded {
             return;
         }
         if n > self.max_block {
-            if n + LATENCY + 2 * HOP > DRY_MAX {
+            if n + LATENCY + 2 * HOP + SLACK > DRY_MAX {
                 // larger than anything PipeWire uses; pass through rather than resize on this thread
                 output[..n].copy_from_slice(&input[..n]);
                 return;

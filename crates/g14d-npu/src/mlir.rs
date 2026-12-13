@@ -36,6 +36,17 @@ pub fn memref(n: usize, ty: &str) -> String {
     format!("memref<{n}x{ty}>")
 }
 
+/// Attribute dictionary for an `aie.core` op, e.g. `core_attrs(&[("stack_size", 8192)])` →
+/// `{stack_size = 8192 : i32}`, written after the core's region. aiecc rejects a core whose stack or data does not
+/// fit the defaults, so cores with large state (DTLN) set these.
+pub fn core_attrs(attrs: &[(&str, i64)]) -> String {
+    let v: Vec<String> = attrs
+        .iter()
+        .map(|(k, n)| format!("{k} = {n} : i32"))
+        .collect();
+    format!("{{{}}}", v.join(", "))
+}
+
 /// One `aie.device` per stage, chained by an entry device whose runtime sequence configures and runs each stage in
 /// order: the whole pipeline is one dispatch of one full ELF (`aiecc --get-full-elf`). This is how SFace runs its 27
 /// layers; DTLN's stages use the same shape.
@@ -95,6 +106,18 @@ mod tests {
             assert!(s[1] <= 1023 && s[2] <= 1023 && s[3] <= 1024);
             assert_eq!(st, [0, s[2] * s[3], s[3], 1]);
         }
+    }
+
+    #[test]
+    fn core_attrs_text() {
+        assert_eq!(
+            core_attrs(&[("stack_size", 8192)]),
+            "{stack_size = 8192 : i32}"
+        );
+        assert_eq!(
+            core_attrs(&[("a", 1), ("b", 2)]),
+            "{a = 1 : i32, b = 2 : i32}"
+        );
     }
 
     #[test]

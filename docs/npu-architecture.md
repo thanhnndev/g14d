@@ -32,8 +32,22 @@ and two identical 1.5 GB toolchain installs. This note is the contract both foll
 | Runtime worker | to add to `g14d-npu` | one thread owns a `Design`; requests with a deadline; on miss or error the caller uses the CPU reference (mic runs one hop late; face falls back to CPU) |
 
 Lessons from the research branches are built into the host so no consumer can forget them: every buffer is zeroed
-and synced to the device at allocation (dirty host cache lines otherwise overwrite NPU output on the first run), and the
-instruction-stream size argument is in bytes (words runs a quarter of the stream).
+and synced to the device at allocation (dirty host cache lines otherwise overwrite NPU output on the first run), runs
+and buffers drop before the device, and a `Run` is set up once and reused per dispatch. The instruction-stream size
+is passed in bytes, as mlir-aie 1.5.0's own runtime does; the face branch saw words run only a quarter of the stream,
+while for conv1x1 bytes and words were both bit-exact here (2026-12-13), so the failure depends on the design.
+
+## Things both sides learned (keep them)
+
+- **CPU cost:** XRT `run.wait()` blocks, it does not spin (mic: ~61 µs of CPU per hop in total). Measure CPU time with
+  `clock_gettime(CLOCK_THREAD_CPUTIME_ID / CLOCK_PROCESS_CPUTIME_ID)`, not `/proc/thread-self/schedstat` (lags for a
+  running thread; gave a false 6.7 %).
+- **AIE2P precision:** `aie::mul` on float vectors rounds through bf16, and `aie::tanh` returns bf16 (identity for
+  |x| ≤ 0.5). The mic LSTM needed an exact f32 multiply (3×bf16 split, 6 MACs) and a rational tanh with a Newton
+  reciprocal. Int8 conv kernels round half-up (`(sum + 2^(s-1)) >> s`), checked bit-exact.
+- **Core memory:** large cores need `stack_size` / data size attributes or aiecc refuses them (`mlir::core_attrs`).
+- **Mic result (mic branch, 2026-12-13):** whole DTLN in one dispatch per hop, built from Rust with Peano + aiecc, output
+  equal to ONNX Runtime within 48.4 dB SNR, same DNSMOS; live-paced CPU 1.2–1.9 % vs 6.5–7.1 % for ONNX Runtime on CPU.
 
 ## Verified on this machine (2026-12-13)
 

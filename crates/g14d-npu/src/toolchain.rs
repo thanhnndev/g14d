@@ -80,12 +80,13 @@ impl Toolchain {
         v
     }
 
-    /// Compile one kernel source to `out` (object file) with extra `-D` defines.
-    pub fn compile_kernel(&self, src: &Path, out: &Path, defines: &[String]) -> Result<(), String> {
+    /// Compile one kernel source to `out` (object file): [`Self::kernel_flags`] (target aie2p, the IRON flag set)
+    /// plus `extra` (any `-D` / `-I` / `-O` flags; later flags win).
+    pub fn compile_kernel(&self, src: &Path, out: &Path, extra: &[String]) -> Result<(), String> {
         let st = self
             .guarded(&self.clang())
             .args(self.kernel_flags())
-            .args(defines)
+            .args(extra)
             .arg("-c")
             .arg(src)
             .arg("-o")

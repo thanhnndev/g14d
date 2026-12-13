@@ -77,6 +77,9 @@ fn ok(rc: i32) -> Result<()> {
 pub const COMPLETED: i32 = 4;
 
 /// Device 0 with a hardware context and one kernel.
+///
+/// Drop every [`Run`] and [`Bo`] made from an `Npu` before the `Npu` itself (the mic branch saw failures otherwise);
+/// [`Design`] does this for you.
 pub struct Npu(*mut RawNpu);
 // XRT objects may be used from another thread as long as one thread uses them at a time; a worker owns its Npu.
 unsafe impl Send for Npu {}
@@ -214,10 +217,11 @@ enum Packaging {
 
 /// A loaded design with its data buffers. Load once (tens of ms), dispatch many times (tens of µs).
 pub struct Design {
-    npu: Npu,
-    pack: Packaging,
-    bufs: Vec<Bo>,
+    // Fields drop in declaration order: run, buffers and the instruction buffer must go before the device.
     run: Option<Run>,
+    bufs: Vec<Bo>,
+    pack: Packaging,
+    npu: Npu,
 }
 
 impl Design {

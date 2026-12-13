@@ -634,6 +634,33 @@ g14d-faced.service   (root, systemd system service, socket-activated)
 - Timeout ~2.5 s from the PAM call (≈ 0.26 s camera start + ~17 lit frames at 7.5/s). A PAM_TEXT_INFO
   ("Looking for your face…") is sent first.
 
+### Built and measured: g14d-faced end to end, as the user (2026-12-13)
+
+What exists now:
+- `g14d-face-setup`: 10 s capture, calibration and both NPU designs in 48 s.
+- `g14d-faced`: D-Bus API and PAM sockets; `--user` runs it on the session bus without root.
+- `pam_g14face.so`: on branch `claude/face-pam-b37732`, not merged yet.
+- `packaging/face/`: systemd, D-Bus and polkit files, with root install steps in its README.
+- The GUI: `G14D_FACE_BUS=session` points it at a `--user` instance.
+
+Measured with `g14d-faced --user`, the user at the machine, indoors:
+
+| Step | Result |
+|---|---|
+| NPU vs fp32 CPU, 70 frames (setup check) | face found on 70/70 by both; embedding cosine min 0.912, median 0.976; NPU p50 8.9 ms per frame |
+| Load the NPU recognizer | 362 ms cold, 50–90 ms after |
+| Enroll (10 frames) | about 1.5 s |
+| `Test` over D-Bus | match, 0.86–0.90, 372–398 ms (982 ms cold) |
+| PAM socket (`socat`) | MATCH, 0.76–0.87, 364–389 ms; another user, garbage and an unknown user refused |
+| Real Linux-PAM → module → service (`pam_start_confdir`, `auth sufficient`) | PAM_SUCCESS, "Looking for your face…" shown, 347–701 ms; with PAM_RHOST the module is skipped |
+| GUI Face unlock page | shows camera found, NPU, models installed, the enrolled face |
+
+Not measured yet:
+- False accepts: there are no other people's faces to test against, so the default threshold 0.5 is not
+  validated. The scores of the right person reached 0.67–0.90.
+- Lighting, glasses, and a printed photo against the lit-by-emitter check.
+- The installed system service (it needs root to install).
+
 ### PAM socket protocol (v1, 2026-12-13)
 
 Between `pam_g14face.so` and `g14d-faced`. Plain text lines ending in `\n`, UTF-8, at most 512 bytes each. One

@@ -400,6 +400,24 @@ the firmware's PDI load and reset, not the size of the configuration. (An `expan
   with the real kernel and not with `KERNEL_NOP`; still open.
 - YuNet `2026may` was checked on the NPU dataflow design as well: bit-exact, 0.59 ms (it has the same weights).
 
+**SFace in short dispatches, to share the NPU with the mic (2026-12-13).** The mic denoiser uses ~6.1 ms of NPU in
+every 10 ms hop during a call, and hardware contexts take turns per dispatch, so one 4.7 ms SFace dispatch can make a
+mic hop late. SFace now runs as three layer ranges (`runtime::SFACE_PARTS`), each its own design and hardware
+context, chained through host memory (the output buffer of one copied into the input of the next). Measured with
+`examples/sface-parts-check` against a whole-network build from the same frames and calibration, 3 × 300 runs:
+
+| Design | dispatch p50 | p99 |
+|---|---|---|
+| layers 0–26 in one dispatch | 4.69–4.78 ms | 4.84–5.47 ms |
+| layers 0–3 | 1.20–1.23 ms | 1.27–1.54 ms |
+| layers 4–13 | 1.90–1.93 ms | 1.96–2.52 ms |
+| layers 14–26 | 1.94–1.96 ms | 2.05–2.31 ms |
+| one frame, 3 dispatches + 2 copies | 5.07–5.15 ms | 5.26–5.89 ms |
+
+Bit-exact on every test image. The split costs ~0.4 ms per frame; no dispatch is longer than ~2 ms. Other cuts
+measured: 0–7 / 8–13 / 14–19 / 20–26 = 2.0–2.9, 1.0, 0.9, 1.0 ms; 0–13 / 14–26 = 3.0, 1.9 ms. Not measured yet:
+the mic's late-hop count while a face attempt runs during a call.
+
 #### How a Rust program can run a CNN on the XDNA2 NPU (survey 2026-12-13)
 
 | Path | Strix on Linux | Licence | From Rust | CNN end to end? | Verdict |

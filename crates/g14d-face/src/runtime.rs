@@ -2,7 +2,9 @@
 //! [`setup`]) or on the CPU (fp32 reference, the fallback). Also the artifact files that [`setup`] writes.
 //!
 //! Artifact directory (`/var/lib/g14d/face/npu`, or `~/.local/share/g14d/face/npu` for a user-level test):
-//! - `yunet/`, `sface/`: `design.elf`, `params.bin`, `sizes.txt` (in params out scratch byte sizes)
+//! - `yunet/`, `sface/0` … `sface/2`: `design.elf`, `params.bin`, `sizes.txt` (in params out scratch byte sizes).
+//!   SFace runs as [`SFACE_PARTS`] layer ranges, one short dispatch each, so it never holds the NPU for long while the
+//!   mic denoiser shares it (an older install with one `sface/design.elf` still loads).
 //! - `runtime.bin`: what the host side needs to read the NPU outputs (head scales, SFace last scale + Gemm)
 //!
 //! The int8 scales come from calibration on IR frames of this camera, taken during setup and not stored.
@@ -19,6 +21,10 @@ pub const MIN_SCORE: f32 = 0.6;
 pub const YUNET_ONNX: &str = "face_detection_yunet_2026may.onnx";
 pub const SFACE_ONNX: &str = "face_recognition_sface_2021dec.onnx";
 const MAGIC: &[u8; 12] = b"G14FACEART1\n";
+
+/// SFace layer ranges, one dispatch each: 1.1, 1.7 and 1.9 ms p50 (one dispatch of all 27 layers: 4.7 ms), measured
+/// 2026-12-13, bit-exact (docs/face-unlock.md).
+pub const SFACE_PARTS: [usize; 4] = [0, 4, 14, 27];
 
 pub struct Head {
     pub c: usize,
@@ -208,7 +214,11 @@ pub fn setup(
             clip_fraction: 1e-4,
         },
     );
-    let sp = npu::plan(&qs, 0, qs.layers.len())?;
+    assert_eq!(SFACE_PARTS[3], qs.layers.len());
+    let parts: Vec<npu::Plan> = SFACE_PARTS
+        .windows(2)
+        .map(|r| npu::plan(&qs, r[0], r[1]))
+        .collect::<Result<_, _>>()?;
 
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let (yd, sd) = (out.join("yunet"), out.join("sface"));
@@ -221,11 +231,24 @@ pub fn setup(
     std::fs::create_dir_all(&yd).map_err(|e| e.to_string())?;
     npu_flow::build(&qy, &yp, &opt, &yd, tc)?;
     write_design(&yd, &yp.plan)?;
-    log("building the SFace design (about 30 s)");
-    npu::build(&sp, &sd, tc)?;
-    write_design(&sd, &sp)?;
+    log("building the SFace designs (about 40 s)");
+    let _ = std::fs::remove_dir_all(&sd);
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .map(|(k, p)| {
+                let d = sd.join(k.to_string());
+                s.spawn(move || {
+                    npu::build(p, &d, tc)?;
+                    write_design(&d, p)
+                })
+            })
+            .collect();
+        jobs.into_iter().try_for_each(|j| j.join().unwrap())
+    })?;
 
-    let last = sp.layers.last().unwrap();
+    let last = parts.last().unwrap().layers.last().unwrap();
     let meta = Meta {
         yunet_in: (ph, pw),
         heads: qy
@@ -249,7 +272,8 @@ pub fn setup(
     };
     std::fs::write(out.join("runtime.bin"), meta.to_bytes()).map_err(|e| e.to_string())?;
     // intermediate build files: keep only what the service loads
-    for d in [&yd, &sd] {
+    let sparts: Vec<PathBuf> = (0..parts.len()).map(|k| sd.join(k.to_string())).collect();
+    for d in std::iter::once(&yd).chain(&sparts) {
         for e in std::fs::read_dir(d).map_err(|e| e.to_string())?.flatten() {
             let n = e.file_name();
             if !["design.elf", "params.bin", "sizes.txt"].contains(&n.to_string_lossy().as_ref()) {
@@ -350,10 +374,25 @@ mod npu_engine {
         Ok(d)
     }
 
+    fn open_sface(dir: &Path) -> Result<Vec<Design>, String> {
+        if dir.join("design.elf").is_file() {
+            return Ok(vec![open(dir)?]);
+        }
+        let mut v = Vec::new();
+        while dir.join(v.len().to_string()).join("design.elf").is_file() {
+            v.push(open(&dir.join(v.len().to_string()))?);
+        }
+        if v.is_empty() {
+            return Err(format!("{}: no SFace design", dir.display()));
+        }
+        Ok(v)
+    }
+
     /// Both int8 designs on the NPU (about 6 ms per frame), Gemm and alignment on the CPU.
     pub struct Npu {
         y: Design,
-        s: Design,
+        /// SFace parts, run one after another; the output of one is the input of the next.
+        s: Vec<Design>,
         meta: Meta,
         first_y: bool,
         first_s: bool,
@@ -370,7 +409,7 @@ mod npu_engine {
             )?;
             Ok(Npu {
                 y: open(&dir.join("yunet"))?,
-                s: open(&dir.join("sface"))?,
+                s: open_sface(&dir.join("sface"))?,
                 meta,
                 first_y: true,
                 first_s: true,
@@ -440,15 +479,23 @@ mod npu_engine {
             };
             let crop = yunet::align(lit, W, H, &face);
             let xs = npu::im2col(&crop);
-            for (d, s) in self.s.buffer_mut(0).iter_mut().zip(&xs) {
+            for (d, s) in self.s[0].buffer_mut(0).iter_mut().zip(&xs) {
                 *d = *s as u8;
             }
-            self.s
-                .dispatch(if self.first_s { IN | PRM } else { IN }, OUT, 2000)
-                .map_err(|e| format!("SFace dispatch: {e:?}"))?;
+            let sync = if self.first_s { IN | PRM } else { IN };
+            for k in 0..self.s.len() {
+                if k > 0 {
+                    let (a, b) = self.s.split_at_mut(k);
+                    let n = b[0].buffer(0).len();
+                    b[0].buffer_mut(0).copy_from_slice(&a[k - 1].buffer(2)[..n]);
+                }
+                self.s[k]
+                    .dispatch(sync, OUT, 2000)
+                    .map_err(|e| format!("SFace dispatch {k}: {e:?}"))?;
+            }
             self.first_s = false;
             let (c, h, w) = self.meta.last;
-            let lastb: Vec<i8> = self.s.buffer(2)[..h * c * npu::wp(w)]
+            let lastb: Vec<i8> = self.s.last().unwrap().buffer(2)[..h * c * npu::wp(w)]
                 .iter()
                 .map(|&v| v as i8)
                 .collect();

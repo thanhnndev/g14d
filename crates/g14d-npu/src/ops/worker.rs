@@ -146,10 +146,10 @@ impl Design {
         let mut v: Vec<(String, String, Vec<String>)> = Vec::new();
         for w in &self.workers {
             for it in &w.items {
-                if let Item::Op { kernel, .. } = it {
-                    if !v.iter().any(|(_, o, _)| o == kernel.obj()) {
-                        v.push((kernel.file().into(), kernel.obj().into(), vec![]));
-                    }
+                if let Item::Op { kernel, .. } = it
+                    && !v.iter().any(|(_, o, _)| o == kernel.obj())
+                {
+                    v.push((kernel.file().into(), kernel.obj().into(), vec![]));
                 }
             }
         }
@@ -196,10 +196,10 @@ impl Design {
         let mut kinds: Vec<Kernel> = vec![];
         for w in &self.workers {
             for it in &w.items {
-                if let Item::Op { kernel, .. } = it {
-                    if !kinds.contains(kernel) {
-                        kinds.push(*kernel);
-                    }
+                if let Item::Op { kernel, .. } = it
+                    && !kinds.contains(kernel)
+                {
+                    kinds.push(*kernel);
                 }
             }
         }

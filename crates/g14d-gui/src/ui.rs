@@ -197,3 +197,58 @@ pub fn secondary<'a, M: Clone + 'a>(name: &'a str, msg: M) -> Element<'a, M> {
 pub fn status<'a, M: 'a>(ok: bool, s: impl text::IntoFragment<'a>) -> Element<'a, M> {
     text(s).size(12).color(if ok { OK } else { BAD }).into()
 }
+
+/// Selectable row (radio-like): a dot, a title and a muted detail line. Without a message it is shown disabled.
+pub fn choice<'a, M: Clone + 'a>(
+    on: bool,
+    title: &'a str,
+    detail: String,
+    msg: Option<M>,
+) -> Element<'a, M> {
+    let enabled = msg.is_some();
+    let dot = text(if on { "●" } else { "○" })
+        .size(14)
+        .color(if on { ACCENT } else { MUTED });
+    let words = column![
+        text(title)
+            .size(13)
+            .color(if enabled { TEXT } else { MUTED }),
+        note(detail),
+    ]
+    .spacing(2);
+    let mut b = button(row![dot, words].spacing(10).align_y(iced::Center))
+        .width(Fill)
+        .padding([8, 10])
+        .style(move |_, status| {
+            let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: (on || hover).then_some(Background::Color(RAISED)),
+                text_color: TEXT,
+                border: Border {
+                    radius: 8.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
+        });
+    if let Some(m) = msg {
+        b = b.on_press(m);
+    }
+    b.into()
+}
+
+/// One "name ............ value" line.
+pub fn fact<'a, M: 'a>(name: &'a str, value: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    row![
+        text(name).size(13).color(MUTED),
+        iced::widget::space::horizontal(),
+        value.into()
+    ]
+    .align_y(iced::Center)
+    .into()
+}
+
+/// Plain value text for [`fact`].
+pub fn value<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    text(s).size(13)
+}

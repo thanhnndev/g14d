@@ -4,12 +4,23 @@
 //! Renderer: tiny-skia (software) only, so the window never loads a GPU driver and never wakes the NVIDIA GPU.
 //!
 //! Development aids (environment): `G14D_GUI_PAGE=<page name>` opens that page, `G14D_GUI_SCREENSHOT=<file.ppm>` saves
-//! the window as rendered once, 2 s after start.
+//! the window as rendered once, 2 s after start, `G14D_GUI_DEMO=1` (or `enroll`) shows sample microphone and face
+//! unlock state, for those pages before their services exist.
 
 use g14d_gui::dbus;
+mod face_page;
 mod fan;
+mod mic_page;
 mod popover;
 mod ui;
+
+use std::collections::HashMap;
+
+use g14d_gui::dbus::Unavailable;
+use g14d_gui::face::{
+    self, FaceCall, FaceReply, FaceState, JobEvent, Settings, Target, TestResult,
+};
+use g14d_gui::mic::{self, MicState, MicWrite};
 
 use dbus::{Asus, Buses, FanCurve, Power, Profile, SpeakerState, Write};
 use iced::widget::{
@@ -72,17 +83,21 @@ enum Page {
     Battery,
     Lighting,
     Audio,
+    Microphone,
+    FaceUnlock,
     Display,
     General,
 }
 
 impl Page {
-    const ALL: [Page; 7] = [
+    const ALL: [Page; 9] = [
         Page::Performance,
         Page::Gpu,
         Page::Battery,
         Page::Lighting,
         Page::Audio,
+        Page::Microphone,
+        Page::FaceUnlock,
         Page::Display,
         Page::General,
     ];
@@ -94,6 +109,8 @@ impl Page {
             Page::Battery => "Battery",
             Page::Lighting => "Lighting",
             Page::Audio => "Audio",
+            Page::Microphone => "Microphone",
+            Page::FaceUnlock => "Face unlock",
             Page::Display => "Display",
             Page::General => "General",
         }
@@ -106,6 +123,8 @@ enum Reload {
     Asus,
     Curves,
     Speaker,
+    Mic,
+    Face,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +151,30 @@ enum Message {
     Screenshot(window::Screenshot),
     OpenSettings,
     Close,
+    MicLoaded(Result<MicState, Unavailable>),
+    MicWrite(MicWrite),
+    MicWritten(Result<(), String>),
+    MicStrengthDrag(f64),
+    MicStrengthRelease,
+    MicLevelsTick,
+    MicLevels(Option<(f64, f64)>),
+    FaceLoaded(Result<FaceState, Unavailable>),
+    FaceCall(FaceCall),
+    FaceReplied(Result<FaceReply, Unavailable>),
+    FaceJob(JobEvent),
+    EnrollOpen,
+    EnrollName(String),
+    EnrollCancel,
+    RenameStart(String, String),
+    RenameText(String),
+    RenameCommit,
+    RenameCancel,
+    RemoveAsk(String),
+    PamToggle(Target),
+    Copy(String),
+    FaceDraft(Settings),
+    FaceDraftRelease,
+    FaceAdvanced,
 }
 
 struct App {
@@ -150,10 +193,26 @@ struct App {
     error: Option<String>,
     screenshot: Option<std::path::PathBuf>,
     popover: bool,
+    /// Sample state instead of the services (`G14D_GUI_DEMO`).
+    demo: bool,
+    mic: Option<Result<MicState, Unavailable>>,
+    mic_strength: Option<f64>,
+    mic_levels: Option<(f64, f64)>,
+    face: Option<Result<FaceState, Unavailable>>,
+    face_testing: bool,
+    face_test: Option<Result<TestResult, String>>,
+    enroll: Option<face_page::Enroll>,
+    face_rename: Option<(String, String)>,
+    face_remove: Option<String>,
+    face_draft: Option<Settings>,
+    face_advanced: bool,
+    pam: HashMap<Target, bool>,
+    pam_open: Option<Target>,
 }
 
 impl App {
     fn new() -> (Self, Task<Message>) {
+        let demo = std::env::var("G14D_GUI_DEMO").ok().filter(|v| !v.is_empty());
         (
             Self {
                 page: std::env::var("G14D_GUI_PAGE")
@@ -178,6 +237,34 @@ impl App {
                 error: None,
                 screenshot: std::env::var_os("G14D_GUI_SCREENSHOT").map(Into::into),
                 popover: is_popover(),
+                demo: demo.is_some(),
+                mic: demo.is_some().then(|| Ok(mic::demo())),
+                mic_strength: None,
+                mic_levels: demo.is_some().then_some((-18.0, -24.0)),
+                face: demo.is_some().then(|| Ok(face::demo())),
+                face_testing: false,
+                face_test: demo.is_some().then(|| {
+                    Ok(TestResult {
+                        matched: true,
+                        score: 0.71,
+                        model: "b2".into(),
+                        elapsed_ms: 420,
+                    })
+                }),
+                enroll: (demo.as_deref() == Some("enroll")).then(|| face_page::Enroll {
+                    name: "Glasses".into(),
+                    job: Some("/dev/thanhnn/G14d/Face/Jobs/1".into()),
+                    captured: 4,
+                    needed: 8,
+                    hint: "Move a little closer".into(),
+                    error: None,
+                }),
+                face_rename: None,
+                face_remove: None,
+                face_draft: None,
+                face_advanced: demo.is_some(),
+                pam: read_pam(),
+                pam_open: demo.is_some().then_some(Target::Sudo),
             },
             Task::perform(dbus::connect(), Message::Connected),
         )
@@ -194,7 +281,28 @@ impl App {
             Subscription::none()
         };
         if !self.popover {
-            return shot;
+            let levels = if self.page == Page::Microphone
+                && !self.demo
+                && matches!(&self.mic, Some(Ok(m)) if m.enabled)
+            {
+                time::every(std::time::Duration::from_millis(100)).map(|_| Message::MicLevelsTick)
+            } else {
+                Subscription::none()
+            };
+            let job = match self.enroll.as_ref().and_then(|e| e.job.clone()) {
+                Some(job) if !self.demo => Subscription::run_with(job, |job| {
+                    let job = job.clone();
+                    iced::stream::channel(16, async move |mut tx| {
+                        face::watch_job(job, |e| {
+                            let _ = tx.try_send(e);
+                        })
+                        .await;
+                    })
+                })
+                .map(Message::FaceJob),
+                _ => Subscription::none(),
+            };
+            return Subscription::batch([shot, levels, job]);
         }
         // The popover goes away when focus leaves it or on Escape, like a menu.
         let unfocus = window::events()
@@ -225,6 +333,13 @@ impl App {
                 dbus::load_speaker(b.session.clone()),
                 Message::SpeakerLoaded,
             ),
+            Reload::Mic if !self.demo => {
+                Task::perform(mic::load(b.session.clone()), Message::MicLoaded)
+            }
+            Reload::Face if !self.demo => {
+                Task::perform(face::load(b.system.clone()), Message::FaceLoaded)
+            }
+            Reload::Mic | Reload::Face => Task::none(),
         }
     }
 
@@ -241,7 +356,12 @@ impl App {
         match message {
             Message::Connected(Ok(b)) => {
                 self.buses = Some(b);
-                return Task::batch([self.reload(Reload::Asus), self.reload(Reload::Speaker)]);
+                return Task::batch([
+                    self.reload(Reload::Asus),
+                    self.reload(Reload::Speaker),
+                    self.reload(Reload::Mic),
+                    self.reload(Reload::Face),
+                ]);
             }
             Message::Connected(Err(e)) => self.error = Some(format!("D-Bus: {e}")),
             Message::AsusLoaded(Ok(a)) => {
@@ -268,8 +388,14 @@ impl App {
             Message::Nav(p) => {
                 self.page = p;
                 self.power = dbus::read_power();
-                if p == Page::Audio {
-                    return self.reload(Reload::Speaker);
+                match p {
+                    Page::Audio => return self.reload(Reload::Speaker),
+                    Page::Microphone => return self.reload(Reload::Mic),
+                    Page::FaceUnlock => {
+                        self.pam = read_pam();
+                        return self.reload(Reload::Face);
+                    }
+                    _ => {}
                 }
             }
             Message::Write(w, then) => return self.write(w, then),
@@ -327,6 +453,130 @@ impl App {
                 return iced::exit();
             }
             Message::Close => return iced::exit(),
+            Message::MicLoaded(r) => self.mic = Some(r),
+            Message::MicWrite(w) => {
+                if let Some(b) = &self.buses
+                    && !self.demo
+                {
+                    return Task::perform(mic::apply(b.session.clone(), w), Message::MicWritten);
+                }
+            }
+            Message::MicWritten(r) => {
+                if let Err(e) = r {
+                    self.error = Some(e);
+                }
+                return self.reload(Reload::Mic);
+            }
+            Message::MicStrengthDrag(v) => self.mic_strength = Some(v),
+            Message::MicStrengthRelease => {
+                if let Some(v) = self.mic_strength.take() {
+                    return self.update(Message::MicWrite(MicWrite::Strength(v)));
+                }
+            }
+            Message::MicLevelsTick => {
+                if let Some(b) = &self.buses {
+                    return Task::perform(mic::levels(b.session.clone()), Message::MicLevels);
+                }
+            }
+            Message::MicLevels(l) => self.mic_levels = l,
+            Message::FaceLoaded(r) => self.face = Some(r),
+            Message::FaceCall(c) => return self.face_call(c),
+            Message::FaceReplied(r) => {
+                self.face_testing = false;
+                match r {
+                    Ok(FaceReply::Job(job)) => {
+                        if let Some(e) = &mut self.enroll {
+                            e.job = Some(job);
+                            e.error = None;
+                        }
+                    }
+                    Ok(FaceReply::Test(t)) => self.face_test = Some(Ok(t)),
+                    Ok(FaceReply::Done) => {
+                        self.face_rename = None;
+                        self.face_remove = None;
+                        self.face_draft = None;
+                        return self.reload(Reload::Face);
+                    }
+                    Err(e) => {
+                        let msg = format!("Face unlock: {e}");
+                        match &mut self.enroll {
+                            Some(en) => en.error = Some(msg),
+                            None => self.error = Some(msg),
+                        }
+                    }
+                }
+            }
+            Message::FaceJob(ev) => match ev {
+                JobEvent::Progress {
+                    captured,
+                    needed,
+                    hint,
+                } => {
+                    if let Some(e) = &mut self.enroll {
+                        e.captured = captured;
+                        e.needed = needed;
+                        e.hint = hint;
+                    }
+                }
+                JobEvent::Done { ok, error, .. } => {
+                    if ok {
+                        self.enroll = None;
+                        return self.reload(Reload::Face);
+                    }
+                    if let Some(e) = &mut self.enroll {
+                        e.job = None;
+                        e.error = Some(if error.is_empty() {
+                            "Adding the face did not finish.".into()
+                        } else {
+                            error
+                        });
+                    }
+                }
+                JobEvent::Lost(why) => {
+                    if let Some(e) = &mut self.enroll {
+                        e.job = None;
+                        e.error = Some(format!("Lost the face service: {why}"));
+                    }
+                }
+            },
+            Message::EnrollOpen => self.enroll = Some(face_page::Enroll::default()),
+            Message::EnrollName(n) => {
+                if let Some(e) = &mut self.enroll {
+                    e.name = n;
+                }
+            }
+            Message::EnrollCancel => {
+                if let Some(job) = self.enroll.take().and_then(|e| e.job) {
+                    return self.face_call(FaceCall::Cancel(job));
+                }
+            }
+            Message::RenameStart(id, name) => self.face_rename = Some((id, name)),
+            Message::RenameText(t) => {
+                if let Some((_, name)) = &mut self.face_rename {
+                    *name = t;
+                }
+            }
+            Message::RenameCommit => {
+                if let Some((id, name)) = self.face_rename.clone()
+                    && !name.trim().is_empty()
+                {
+                    return self.face_call(FaceCall::Rename(id, name.trim().to_string()));
+                }
+            }
+            Message::RenameCancel => self.face_rename = None,
+            Message::RemoveAsk(id) => self.face_remove = Some(id),
+            Message::PamToggle(t) => {
+                self.pam = read_pam();
+                self.pam_open = (self.pam_open != Some(t)).then_some(t);
+            }
+            Message::Copy(s) => return iced::clipboard::write(s),
+            Message::FaceDraft(s) => self.face_draft = Some(s),
+            Message::FaceDraftRelease => {
+                if let Some(s) = self.face_draft.clone() {
+                    return self.face_call(FaceCall::Settings(s));
+                }
+            }
+            Message::FaceAdvanced => self.face_advanced = !self.face_advanced,
             Message::TakeScreenshot => {
                 return window::latest()
                     .and_then(window::screenshot)
@@ -350,6 +600,20 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    fn face_call(&mut self, c: FaceCall) -> Task<Message> {
+        if self.demo {
+            return Task::none();
+        }
+        if matches!(c, FaceCall::Test(_)) {
+            self.face_testing = true;
+            self.face_test = None;
+        }
+        match &self.buses {
+            Some(b) => Task::perform(face::call(b.system.clone(), c), Message::FaceReplied),
+            None => Task::none(),
+        }
     }
 
     fn aura(&self) -> Option<&dbus::Aura> {
@@ -390,6 +654,8 @@ impl App {
 
         let body: Element<'_, Message> = match (&self.asus, self.page) {
             (_, Page::Audio) => self.audio(),
+            (_, Page::Microphone) => self.microphone(),
+            (_, Page::FaceUnlock) => self.face_unlock(),
             (Some(a), Page::Performance) => self.performance(a),
             (Some(a), Page::Gpu) => gpu(a),
             (Some(a), Page::Battery) => self.battery(a),
@@ -729,13 +995,7 @@ impl App {
         if !s.error.is_empty() {
             body = body.push(text(s.error.as_str()).size(13).color(ui::BAD));
         }
-        let speakers = ui::section("Speakers", Some(status), body);
-        let mic = ui::section(
-            "Microphone",
-            None,
-            ui::note("Noise suppression arrives once the engine is chosen (CPU or NPU)."),
-        );
-        column![speakers, mic].spacing(12).into()
+        ui::section("Speakers", Some(status), body)
     }
 }
 
@@ -965,4 +1225,11 @@ fn capitalise(s: &str) -> String {
     c.next()
         .map(|f| f.to_uppercase().chain(c).collect())
         .unwrap_or_default()
+}
+
+fn read_pam() -> HashMap<Target, bool> {
+    Target::ALL
+        .into_iter()
+        .map(|t| (t, t.installed()))
+        .collect()
 }

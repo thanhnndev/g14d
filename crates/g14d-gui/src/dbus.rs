@@ -245,6 +245,49 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Why a g14d service could not be read: the pages show each case differently.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Unavailable {
+    /// Nobody owns the bus name: the daemon or service is not running (or not installed at all).
+    NotRunning,
+    /// The service runs but does not serve this interface yet.
+    NotInstalled,
+    Denied(String),
+    Failed(String),
+}
+
+impl From<zbus::Error> for Unavailable {
+    fn from(e: zbus::Error) -> Self {
+        use zbus::fdo::Error as F;
+        match &e {
+            zbus::Error::FDO(f) => match **f {
+                F::ServiceUnknown(_) | F::NameHasNoOwner(_) => Self::NotRunning,
+                F::UnknownMethod(_)
+                | F::UnknownObject(_)
+                | F::UnknownInterface(_)
+                | F::UnknownProperty(_) => Self::NotInstalled,
+                F::AccessDenied(_) | F::AuthFailed(_) | F::InteractiveAuthorizationRequired(_) => {
+                    Self::Denied(e.to_string())
+                }
+                _ => Self::Failed(e.to_string()),
+            },
+            zbus::Error::InterfaceNotFound => Self::NotInstalled,
+            _ => Self::Failed(e.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning => f.write_str("not running"),
+            Self::NotInstalled => f.write_str("not installed"),
+            Self::Denied(e) => write!(f, "not allowed: {e}"),
+            Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
 pub async fn connect() -> Result<Buses, String> {
     Ok(Buses {
         system: Connection::system().await.map_err(err)?,

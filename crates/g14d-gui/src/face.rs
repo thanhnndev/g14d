@@ -1,0 +1,316 @@
+//! Face unlock: the root `g14d-faced` service on the system bus, and the PAM lines the user installs.
+//!
+//! Planned API (docs/face-unlock.md §4 on the face-unlock branch, side-session note face-ui.md). The service does
+//! not exist yet, so every caller must cope with [`Unavailable::NotRunning`].
+
+use std::collections::HashMap;
+
+use zbus::{Connection, MessageStream, proxy};
+use zbus::{OwnedVariant as OwnedValue, Variant as Value};
+
+use crate::dbus::Unavailable;
+
+pub const SERVICE: &str = "dev.thanhnn.G14d.Face";
+
+#[proxy(
+    interface = "dev.thanhnn.G14d1.Face",
+    default_service = "dev.thanhnn.G14d.Face",
+    default_path = "/dev/thanhnn/G14d/Face"
+)]
+pub trait Face {
+    fn status(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    /// (id, name, created unix time).
+    fn list_models(&self) -> zbus::Result<Vec<(String, String, u64)>>;
+    #[zbus(allow_interactive_auth)]
+    fn start_enroll(&self, name: &str) -> zbus::Result<zbus::OwnedObjectPath>;
+    fn cancel_enroll(&self, job: &zbus::ObjectPath<'_>) -> zbus::Result<()>;
+    #[zbus(allow_interactive_auth)]
+    fn rename_model(&self, id: &str, name: &str) -> zbus::Result<()>;
+    #[zbus(allow_interactive_auth)]
+    fn remove_model(&self, id: &str) -> zbus::Result<()>;
+    /// (matched, score, model id, elapsed ms).
+    #[zbus(allow_interactive_auth)]
+    fn test(&self, timeout_ms: u32) -> zbus::Result<(bool, f64, String, u32)>;
+    fn get_settings(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    #[zbus(allow_interactive_auth)]
+    fn set_settings(&self, settings: HashMap<&str, Value<'_>>) -> zbus::Result<()>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    pub created: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    /// Cosine similarity a face must reach. Higher is stricter.
+    pub threshold: f64,
+    pub timeout_ms: u32,
+    pub warm_minutes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceState {
+    pub version: String,
+    pub camera: bool,
+    pub npu: bool,
+    pub models_ok: bool,
+    pub models: Vec<Model>,
+    pub settings: Option<Settings>,
+}
+
+fn get<T>(map: &HashMap<String, OwnedValue>, key: &str) -> Option<T>
+where
+    T: TryFrom<OwnedValue>,
+{
+    map.get(key)
+        .and_then(|v| v.try_clone().ok())
+        .and_then(|v| T::try_from(v).ok())
+}
+
+pub async fn load(conn: Connection) -> Result<FaceState, Unavailable> {
+    let f = FaceProxy::new(&conn).await?;
+    let status = f.status().await?;
+    let models = f
+        .list_models()
+        .await?
+        .into_iter()
+        .map(|(id, name, created)| Model { id, name, created })
+        .collect();
+    let settings = f.get_settings().await.ok().map(|s| Settings {
+        threshold: get(&s, "threshold").unwrap_or(0.5),
+        timeout_ms: get(&s, "timeout_ms").unwrap_or(2500),
+        warm_minutes: get(&s, "warm_minutes").unwrap_or(0),
+    });
+    Ok(FaceState {
+        version: get(&status, "version").unwrap_or_default(),
+        camera: get(&status, "camera").unwrap_or(false),
+        npu: get(&status, "npu").unwrap_or(false),
+        models_ok: get(&status, "models_ok").unwrap_or(false),
+        models,
+        settings,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestResult {
+    pub matched: bool,
+    pub score: f64,
+    pub model: String,
+    pub elapsed_ms: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum FaceCall {
+    StartEnroll(String),
+    Cancel(String),
+    Rename(String, String),
+    Remove(String),
+    Test(u32),
+    Settings(Settings),
+}
+
+#[derive(Debug, Clone)]
+pub enum FaceReply {
+    Done,
+    Job(String),
+    Test(TestResult),
+}
+
+pub async fn call(conn: Connection, c: FaceCall) -> Result<FaceReply, Unavailable> {
+    let f = FaceProxy::new(&conn).await?;
+    Ok(match c {
+        FaceCall::StartEnroll(name) => FaceReply::Job(f.start_enroll(&name).await?.to_string()),
+        FaceCall::Cancel(job) => {
+            let path = zbus::ObjectPath::try_from(job.as_str())
+                .map_err(|e| Unavailable::Failed(e.to_string()))?;
+            f.cancel_enroll(&path).await?;
+            FaceReply::Done
+        }
+        FaceCall::Rename(id, name) => {
+            f.rename_model(&id, &name).await?;
+            FaceReply::Done
+        }
+        FaceCall::Remove(id) => {
+            f.remove_model(&id).await?;
+            FaceReply::Done
+        }
+        FaceCall::Test(timeout) => {
+            let (matched, score, model, elapsed_ms) = f.test(timeout).await?;
+            FaceReply::Test(TestResult {
+                matched,
+                score,
+                model,
+                elapsed_ms,
+            })
+        }
+        FaceCall::Settings(s) => {
+            let map = HashMap::from([
+                ("threshold", Value::from(s.threshold)),
+                ("timeout_ms", Value::from(s.timeout_ms)),
+                ("warm_minutes", Value::from(s.warm_minutes)),
+            ]);
+            f.set_settings(map).await?;
+            FaceReply::Done
+        }
+    })
+}
+
+/// What an enrollment job reports.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobEvent {
+    Progress {
+        captured: u32,
+        needed: u32,
+        hint: String,
+    },
+    Done {
+        ok: bool,
+        model: String,
+        error: String,
+    },
+    Lost(String),
+}
+
+/// Signals of one enrollment job, in order. `Frame(h)` (the preview stream) is not read yet.
+pub async fn watch_job(job: String, mut emit: impl FnMut(JobEvent)) {
+    let lost = |e: &dyn std::fmt::Display| JobEvent::Lost(e.to_string());
+    let conn = match Connection::system().await {
+        Ok(c) => c,
+        Err(e) => return emit(lost(&e)),
+    };
+    let rule = format!("type='signal',sender='{SERVICE}',path='{job}'");
+    let stream = match MessageStream::for_match_rule(rule.as_str(), &conn, None).await {
+        Ok(s) => s,
+        Err(e) => return emit(lost(&e)),
+    };
+    let mut stream = std::pin::pin!(stream);
+    loop {
+        let next = std::future::poll_fn(|cx| {
+            zbus::export::futures_core::Stream::poll_next(stream.as_mut(), cx)
+        })
+        .await;
+        let msg = match next {
+            Some(Ok(m)) => m,
+            Some(Err(e)) => return emit(lost(&e)),
+            None => return emit(lost(&"the face service went away")),
+        };
+        let header = msg.header();
+        let member = header.member().map(|m| m.as_str().to_owned());
+        match member.as_deref() {
+            Some("Progress") => {
+                if let Ok((captured, needed, hint)) = msg.body().deserialize::<(u32, u32, String)>()
+                {
+                    emit(JobEvent::Progress {
+                        captured,
+                        needed,
+                        hint,
+                    });
+                }
+            }
+            Some("Done") => {
+                if let Ok((ok, model, error)) = msg.body().deserialize::<(bool, String, String)>() {
+                    return emit(JobEvent::Done { ok, model, error });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A place face unlock can be turned on. g14d never edits /etc/pam.d: it shows what to change and reads back
+/// whether the module is in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Target {
+    Sudo,
+    Polkit,
+    LockScreen,
+    Greeter,
+}
+
+pub const MODULE: &str = "pam_g14face.so";
+const LINE: &str = "auth       sufficient   pam_g14face.so";
+
+impl Target {
+    pub const ALL: [Target; 4] = [Self::Sudo, Self::Polkit, Self::LockScreen, Self::Greeter];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sudo => "sudo",
+            Self::Polkit => "Admin prompts (polkit)",
+            Self::LockScreen => "Lock screen",
+            Self::Greeter => "Login (greetd)",
+        }
+    }
+
+    pub fn file(self) -> &'static str {
+        match self {
+            Self::Sudo => "/etc/pam.d/sudo",
+            Self::Polkit => "/etc/pam.d/polkit-1",
+            // Noctalia's lock screen authenticates through the `login` service (to confirm with the face session).
+            Self::LockScreen => "/etc/pam.d/login",
+            Self::Greeter => "/etc/pam.d/greetd",
+        }
+    }
+
+    pub fn installed(self) -> bool {
+        std::fs::read_to_string(self.file()).is_ok_and(|s| {
+            s.lines()
+                .any(|l| !l.trim_start().starts_with('#') && l.contains(MODULE))
+        })
+    }
+
+    /// What the user runs as root, ready to paste.
+    pub fn instructions(self) -> String {
+        match self {
+            Self::Sudo | Self::LockScreen => format!(
+                "# Put this line above the first `auth` line of {}:\n{LINE}",
+                self.file()
+            ),
+            Self::Polkit => format!(
+                "sudo cp /usr/lib/pam.d/polkit-1 /etc/pam.d/polkit-1\n\
+                 # then put this line above the first `auth` line of /etc/pam.d/polkit-1:\n{LINE}"
+            ),
+            Self::Greeter => "# /etc/pam.d/greetd: face skips the password stack but still unlocks the keyring.\n\
+                 #%PAM-1.0\n\
+                 auth       required     pam_securetty.so\n\
+                 auth       requisite    pam_nologin.so\n\
+                 auth       [success=1 default=ignore]  pam_g14face.so\n\
+                 auth       substack     system-local-login\n\
+                 auth       optional     pam_gnome_keyring.so\n\
+                 account    include      system-local-login\n\
+                 session    include      system-local-login\n\
+                 session    optional     pam_gnome_keyring.so auto_start"
+                .to_string(),
+        }
+    }
+}
+
+/// Sample state for screenshots before the service exists (`G14D_GUI_DEMO`).
+pub fn demo() -> FaceState {
+    FaceState {
+        version: "0.1.0".into(),
+        camera: true,
+        npu: true,
+        models_ok: true,
+        models: vec![
+            Model {
+                id: "a1".into(),
+                name: "No glasses".into(),
+                created: 1_797_000_000,
+            },
+            Model {
+                id: "b2".into(),
+                name: "Glasses".into(),
+                created: 1_797_100_000,
+            },
+        ],
+        settings: Some(Settings {
+            threshold: 0.5,
+            timeout_ms: 2500,
+            warm_minutes: 0,
+        }),
+    }
+}

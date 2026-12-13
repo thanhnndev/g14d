@@ -709,10 +709,24 @@ Cause: glibc raises its mmap threshold after the first large free, so from the s
 params) land in a heap arena that keeps 53 MB of pages with 111 KB in use. A fixed threshold keeps every large buffer
 in its own mapping, returned on unload. Load time is unchanged (17–26 ms warm XRT, ~300 ms the first time after boot).
 
-Not measured yet:
-- False accepts: there are no other people's faces to test against, so the default threshold 0.5 is not
-  validated. The scores of the right person reached 0.67–0.90.
-- Lighting, glasses, and a printed photo against the lit-by-emitter check.
+### Not tested yet (keep this list current)
+
+Everything above was run on this one machine by its one user. These cases have **not** been tried:
+
+| Case | Why it matters | How to test |
+|---|---|---|
+| Password login at the greeter with the camera covered | must still open the keyring (the `keyring` line runs after the password) and leave no faillock entry | cover the camera, log in with the password, check `Locked` of `login`, `faillock --user $USER` |
+| Wrong password at the greeter, then the right one | faillock counting with the substack | as above, one wrong try first |
+| Lid closed → suspend → lid opened while locked | lock screen should scan on `PrepareForSleep(false)` | close the lid, open it, look; read `journalctl -u g14d-faced` |
+| Another person's face (false accept) | the threshold 0.5 is not validated; the user's own scores span 0.50–0.94 | other people at the camera, or a public IR face set (needs a download, ask first) |
+| Printed photo, photo on a phone screen | the only liveness check is lit-vs-dark IR difference; never tried against a spoof | hold each in front of the camera in `StartPreview`, record the hints and scores |
+| With and without glasses, sunlight, dark room | match scores vary (0.50 seen with one "Glasses" model) | `StartPreview` in each condition; enroll a second face if low |
+| Camera busy (another app holds `/dev/video2`) | PAM must fall back to the password quickly | open the IR camera elsewhere, then `sudo -k; sudo true` |
+| g14d-faced stopped or crashed during a login | password path and keyring prompt (recovery key) | `systemctl stop g14d-faced` with the sockets stopped too, log in |
+| TPM cleared / sealed file deleted | recovery key at the keyring prompt, then `restore` | only on purpose, with the recovery key at hand |
+| `g14d-face-keyring restore` and the GUI keyring section | moves the keyring back to a password | run once on a test keyring or when stopping |
+| A second user on the machine | `user.sock` uid checks, per-uid templates and keyring | create a test user |
+| Uninstall (`install.sh uninstall`) | leaves no PAM line pointing to a missing module | after `restore`, with PAM lines removed |
 
 ### Login keyring with face login: what changes, and how to get back (2026-12-13)
 

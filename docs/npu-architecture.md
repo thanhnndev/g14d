@@ -45,6 +45,12 @@ while for conv1x1 bytes and words were both bit-exact here (2026-12-13), so the 
 - **AIE2P precision:** `aie::mul` on float vectors rounds through bf16, and `aie::tanh` returns bf16 (identity for
   |x| ≤ 0.5). The mic LSTM needed an exact f32 multiply (3×bf16 split, 6 MACs) and a rational tanh with a Newton
   reciprocal. Int8 conv kernels round half-up (`(sum + 2^(s-1)) >> s`), checked bit-exact.
+- **bf16 rounding (mic, 2026-12-13):** the core's default f32→bf16 conversion is not round-to-nearest-even. Every bf16
+  kernel sets `aie::set_rounding(aie::rounding_mode::conv_even)`: the streamed GRU cell went from 5e-3 to 3.6e-7 error
+  vs its reference with it. `dtln.cc` predates this and does not set it (a likely part of its 48 dB gap). Int8 kernels
+  are checked bit-exact against a half-up reference, so their rounding is pinned by test.
+- **aiecc flags for chained designs (face, 2026-12-13):** `--expand-load-pdis --reconfig-teardown` kept SFace bit-exact
+  and cut it from 6.96 to 4.67 ms; `ops::build` uses them by default (`Toolchain::build_full_elf_with`).
 - **Core memory:** large cores need `stack_size` / data size attributes or aiecc refuses them (`mlir::core_attrs`).
 - **Mic result (mic branch, 2026-12-13):** whole DTLN in one dispatch per hop, built from Rust with Peano + aiecc, output
   equal to ONNX Runtime within 48.4 dB SNR, same DNSMOS; live-paced CPU 1.2–1.9 % vs 6.5–7.1 % for ONNX Runtime on CPU.

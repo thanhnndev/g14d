@@ -1,6 +1,6 @@
 //! Writes the NPU design of the int8 SFace: design.mlir, params.bin, kernels.txt (one "<source> <defines>" line per
 //! layer), and test vectors (input_<k>.bin im2col, expect_<k>.bin last-layer output in NPU layout, embed_<k>.f32).
-//! Usage: face-npu-design <sface.onnx> <frames.raw> <outdir> [layers]
+//! Usage: face-npu-design <sface.onnx> <frames.raw> <outdir> [end] [first]   (layers first..end, default all)
 //! Calibration uses lit IR frames as face-quant-bench does. Test vectors contain face data: keep <outdir> private.
 
 use g14d_face::{npu, onnx, quant, sface};
@@ -45,22 +45,28 @@ fn main() {
     }).collect();
     let q = quant::QSFace::calibrate(&m, &taps, quant::Options { per_channel_weights: true, clip_fraction: 1e-4 });
     let n_layers = a.get(4).map(|s| s.parse().unwrap()).unwrap_or(q.layers.len());
-    let p = npu::plan(&q, n_layers).unwrap();
+    let first: usize = a.get(5).map(|s| s.parse().unwrap()).unwrap_or(0);
+    let p = npu::plan(&q, first, n_layers).unwrap();
     std::fs::write(out.join("design.mlir"), npu::mlir(&p)).unwrap();
     std::fs::write(out.join("params.bin"), &p.params).unwrap();
     let mut k = String::new();
     for (i, l) in p.layers.iter().enumerate() {
         let (src, defs) = l.kernel(i);
         k += &format!("{} {src} {defs}\n", l.symbol(i));
-        eprintln!("L{i:2} {:?} {}x{} -> {}x{}  blocks {} shift {} prm {} B", l.kind, l.h, l.w, l.ho(), l.wo(), l.blocks(), l.shift, l.prm_len);
+        eprintln!("L{:2} {:?} {}x{} -> {}x{}  blocks {} shift {} prm {} B", i + first, l.kind, l.h, l.w, l.ho(), l.wo(), l.blocks(), l.shift, l.prm_len);
     }
     std::fs::write(out.join("kernels.txt"), k).unwrap();
     let last = p.layers.last().unwrap();
     let mut meta = format!("{} {} {} {} {} {}\n", p.in_bytes, p.params.len(), p.out_bytes, p.scratch_bytes, last.cout(), last.ho());
     for (j, img) in test.iter().take(8).enumerate() {
-        let x: Vec<u8> = npu::im2col(img).iter().map(|&v| v as u8).collect();
-        std::fs::write(out.join(format!("input_{j}.bin")), &x).unwrap();
         let (e, outs) = q.forward(img);
+        let x: Vec<u8> = if first == 0 {
+            npu::im2col(img).iter().map(|&v| v as u8).collect()
+        } else {
+            let l = &p.layers[0];
+            npu::to_layout(&outs[first - 1], l.cin(), l.h, l.w).iter().map(|&v| v as u8).collect()
+        };
+        std::fs::write(out.join(format!("input_{j}.bin")), &x).unwrap();
         // expected last-layer output, in NPU layout
         let o = &outs[n_layers - 1];
         let (c, h, w) = (last.cout(), last.ho(), last.wo());

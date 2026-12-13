@@ -75,8 +75,8 @@ impl Layer {
     }
     fn block_prm(&self) -> usize {
         match self.kind {
-            Kind::Pw { ic, ob, .. } => ic * ob + ob * 8,
-            Kind::Dw { cb, .. } => cb * 36 + cb * 8,
+            Kind::Pw { ic, ob, .. } => ic * ob + ob / 8 * 512,
+            Kind::Dw { cb, .. } => cb * 36 + cb / 8 * 256,
         }
     }
     pub fn symbol(&self, i: usize) -> String {
@@ -125,21 +125,22 @@ pub struct Plan {
     pub scratch_bytes: usize,
 }
 
-pub fn plan(q: &QSFace, n_layers: usize) -> Result<Plan, String> {
+pub fn plan(q: &QSFace, first: usize, n_layers: usize) -> Result<Plan, String> {
     let mut layers = Vec::new();
     let mut params = Vec::new();
-    for (i, ql) in q.layers.iter().take(n_layers).enumerate() {
+    for (i, ql) in q.layers.iter().enumerate().take(n_layers).skip(first) {
         let c = &ql.conv;
         let (h, w) = (c.hw_in, c.hw_in);
         let ql = if i == 0 { conv0_as_pw(ql) } else { ql.clone() };
+        let i = i - first;
         let c = &ql.conv;
         let kind = if c.k == 1 {
             let (ic, oc) = (c.cin, c.cout);
-            let ob = largest_block(oc, |ob| 2 * ic * wp(w) + ic * ob + ob * 8 + 2 * ob * wp(w) <= CORE_BUDGET && oc / ob <= 64)?;
+            let ob = largest_block(oc, |ob| 2 * ic * wp(w) + ic * ob + ob * 64 + 2 * ob * wp(w) <= CORE_BUDGET && oc / ob <= 64)?;
             Kind::Pw { ic, oc, ob }
         } else if c.k == 3 && c.is_depthwise() && c.pad == 1 {
             let wo = (w - 1) / c.stride + 1;
-            let cb = largest_block(c.cin, |cb| 3 * cb * wp(w) + cb * 44 + 2 * cb * wp(wo) + 4096 <= CORE_BUDGET && c.cin / cb <= 64)?;
+            let cb = largest_block(c.cin, |cb| 3 * cb * wp(w) + cb * 68 + 2 * cb * wp(wo) + 1024 <= CORE_BUDGET && c.cin / cb <= 64)?;
             Kind::Dw { c: c.cin, cb, stride: c.stride }
         } else {
             return Err(format!("layer {i}: unsupported conv k{} g{}", c.k, c.groups));
@@ -159,17 +160,6 @@ pub fn plan(q: &QSFace, n_layers: usize) -> Result<Plan, String> {
 }
 
 fn layer_params(l: &Layer, q: &QConv, out: &mut Vec<u8>) {
-    let tail = |out: &mut Vec<u8>, cs: std::ops::Range<usize>| {
-        for o in cs.clone() {
-            out.extend_from_slice(&q.b[o].to_le_bytes());
-        }
-        for o in cs.clone() {
-            out.extend_from_slice(&q.mp[o].to_le_bytes());
-        }
-        for o in cs {
-            out.extend_from_slice(&q.mn[o].to_le_bytes());
-        }
-    };
     match l.kind {
         Kind::Pw { ic, oc, ob } => {
             for b in 0..oc / ob {
@@ -182,7 +172,19 @@ fn layer_params(l: &Layer, q: &QConv, out: &mut Vec<u8>) {
                         }
                     }
                 }
-                tail(out, b * ob..(b + 1) * ob);
+                // per group of 8 channels: bias i32[64], mp i16[64], mn i16[64], the 8 values repeated 8 times
+                for og in 0..ob / 8 {
+                    let ch = |k: usize| b * ob + og * 8 + k % 8;
+                    for k in 0..64 {
+                        out.extend_from_slice(&q.b[ch(k)].to_le_bytes());
+                    }
+                    for k in 0..64 {
+                        out.extend_from_slice(&q.mp[ch(k)].to_le_bytes());
+                    }
+                    for k in 0..64 {
+                        out.extend_from_slice(&q.mn[ch(k)].to_le_bytes());
+                    }
+                }
             }
         }
         Kind::Dw { c, cb, .. } => {
@@ -196,7 +198,19 @@ fn layer_params(l: &Layer, q: &QConv, out: &mut Vec<u8>) {
                         }
                     }
                 }
-                tail(out, b * cb..(b + 1) * cb);
+                // per group of 8 channels: bias i32[32], mp i16[32], mn i16[32], the 8 values repeated 4 times
+                for g in 0..cb / 8 {
+                    let ch = |k: usize| b * cb + g * 8 + k % 8;
+                    for k in 0..32 {
+                        out.extend_from_slice(&q.b[ch(k)].to_le_bytes());
+                    }
+                    for k in 0..32 {
+                        out.extend_from_slice(&q.mp[ch(k)].to_le_bytes());
+                    }
+                    for k in 0..32 {
+                        out.extend_from_slice(&q.mn[ch(k)].to_le_bytes());
+                    }
+                }
             }
         }
     }
@@ -219,6 +233,20 @@ pub fn im2col(grey: &[u8]) -> Vec<i8> {
         }
     }
     out
+}
+
+/// CHW → [H][C/8][WP][8], padding columns zero.
+pub fn to_layout(x: &[i8], c: usize, h: usize, w: usize) -> Vec<i8> {
+    let p = wp(w);
+    let mut y = vec![0i8; h * c * p];
+    for ch in 0..c {
+        for r in 0..h {
+            for col in 0..w {
+                y[((r * (c / 8) + ch / 8) * p + col) * 8 + ch % 8] = x[(ch * h + r) * w + col];
+            }
+        }
+    }
+    y
 }
 
 /// [H][C/8][WP][8] → CHW (real columns only).
@@ -340,7 +368,7 @@ fn layer_device(i: usize, l: &Layer, src: usize, dst: usize, prm: usize) -> Stri
         }
     }
     let _ = writeln!(s, "          aie.objectfifo.release @prm{i}(Consume, 1)");
-    s += "        }\n        scf.yield\n      }\n      aie.end\n    } {stack_size = 2048 : i32}\n";
+    s += "        }\n        scf.yield\n      }\n      aie.end\n    } {stack_size = 4096 : i32}\n";
 
     // runtime sequence
     let _ = writeln!(s, "    aie.runtime_sequence @s{i}(%src: memref<{src}xi8>, %prm: memref<{prm}xi8>, %dst: memref<{dst}xi8>) {{");

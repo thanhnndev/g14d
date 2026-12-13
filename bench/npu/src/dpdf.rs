@@ -13,6 +13,14 @@ const W_ERB: usize = 40;
 const W_DF: usize = 48;
 const H: usize = 256;
 
+/// When set, every matmul/conv activation operand is rounded to bf16 (weights are rounded separately, by the
+/// caller's choice of graph): emulates bf16 × bf16 → f32-accumulate MACs on the NPU.
+pub static BF16_ACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[inline]
+fn q(x: f32) -> f32 {
+    if BF16_ACT.load(std::sync::atomic::Ordering::Relaxed) { crate::onnx_run::bf16_round(x) } else { x }
+}
+
 fn sig(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -41,7 +49,7 @@ impl GruCell {
     }
     pub fn step(&self, x: &[f32], h: &mut [f32]) {
         let (n, k) = (self.h, self.n_in);
-        let mv = |m: &[f32], row: usize, v: &[f32], len: usize| -> f32 { m[row * len..(row + 1) * len].iter().zip(v).map(|(a, b)| a * b).sum() };
+        let mv = |m: &[f32], row: usize, v: &[f32], len: usize| -> f32 { m[row * len..(row + 1) * len].iter().zip(v).map(|(a, b)| a * q(*b)).sum() };
         let mut out = vec![0.0; n];
         for j in 0..n {
             let r = sig(mv(&self.wi, j, x, k) + self.bi[j] + mv(&self.wh, j, h, n) + self.bh[j]);
@@ -70,7 +78,7 @@ impl BiGru {
             for step in 0..seq {
                 let t = if dir == 0 { step } else { seq - 1 - step };
                 let xt = &x[t * C..(t + 1) * C];
-                let mv = |m: &[f32], row: usize, v: &[f32]| -> f32 { m[row * 64..(row + 1) * 64].iter().zip(v).map(|(a, b)| a * b).sum() };
+                let mv = |m: &[f32], row: usize, v: &[f32]| -> f32 { m[row * 64..(row + 1) * 64].iter().zip(v).map(|(a, b)| a * q(*b)).sum() };
                 for j in 0..hs {
                     let z = sig(mv(w, j, xt) + b[j] + mv(r, j, &h) + b[3 * hs + j]);
                     let rr = sig(mv(w, hs + j, xt) + b[hs + j] + mv(r, hs + j, &h) + b[4 * hs + j]);
@@ -126,7 +134,7 @@ impl Dprnn {
         for p in 0..w {
             let mut o: Vec<f32> = self.fc_intra_b.clone();
             for i in 0..128 {
-                let a = y[p * 128 + i];
+                let a = q(y[p * 128 + i]);
                 for (j, oj) in o.iter_mut().enumerate() {
                     *oj += a * self.fc_intra_w[i * 64 + j];
                 }
@@ -139,7 +147,7 @@ impl Dprnn {
         for p in 0..w {
             let hp = &mut h[p * 64..(p + 1) * 64];
             self.inter.step(&x[p * 64..(p + 1) * 64], hp);
-            let mut o: Vec<f32> = (0..64).map(|j| self.fc_inter_b[j] + (0..64).map(|i| self.fc_inter_w[j * 64 + i] * hp[i]).sum::<f32>()).collect();
+            let mut o: Vec<f32> = (0..64).map(|j| self.fc_inter_b[j] + (0..64).map(|i| self.fc_inter_w[j * 64 + i] * q(hp[i])).sum::<f32>()).collect();
             layer_norm(&mut o, &self.ln_inter.0, &self.ln_inter.1);
             for j in 0..64 {
                 x[p * 64 + j] += o[j];
@@ -173,7 +181,7 @@ impl DwPw {
                 for k in 0..3 {
                     let i = (o * self.s + k) as isize - 1;
                     if i >= 0 && (i as usize) < w {
-                        a += self.dw[c * 3 + k] * x[i as usize * 64 + c];
+                        a += self.dw[c * 3 + k] * q(x[i as usize * 64 + c]);
                     }
                 }
                 d[o * 64 + c] = a;
@@ -190,7 +198,7 @@ fn pointwise(x: &[f32], w: usize, pw: &[f32], b: &[f32], n: usize) -> Vec<f32> {
         for co in 0..n {
             let mut a = b[co];
             for i in 0..ci {
-                a += pw[co * ci + i] * x[p * ci + i];
+                a += pw[co * ci + i] * q(x[p * ci + i]);
             }
             y[p * n + co] = a.max(0.0);
         }
@@ -216,7 +224,7 @@ impl Grouped {
         let mut y = self.b.clone();
         for g in 0..self.g {
             for i in 0..self.gi {
-                let a = x[g * self.gi + i];
+                let a = q(x[g * self.gi + i]);
                 let wr = &self.w[(g * self.gi + i) * self.go..(g * self.gi + i + 1) * self.go];
                 for o in 0..self.go {
                     y[g * self.go + o] += a * wr[o];
@@ -254,7 +262,7 @@ impl Up {
                     for t in 0..3 {
                         let i = (p + t) as isize - 1;
                         if i >= 0 && (i as usize) < w {
-                            a += dw[c * 3 + t] * x[i as usize * 64 + c];
+                            a += dw[c * 3 + t] * q(x[i as usize * 64 + c]);
                         }
                     }
                     u[(p * k + j) * 64 + c] = a;
@@ -430,7 +438,7 @@ impl Model {
                     for k in 0..3 {
                         let i = (p + k) as isize - 1;
                         if i >= 0 && i < 480 {
-                            a += w0[(c * 3 + t) * 3 + k] * st.erb_buf[t * NB + i as usize];
+                            a += w0[(c * 3 + t) * 3 + k] * q(st.erb_buf[t * NB + i as usize]);
                         }
                     }
                 }
@@ -456,7 +464,7 @@ impl Model {
                         for k in 0..3 {
                             let i = (p + k) as isize - 1;
                             if i >= 0 && (i as usize) < NDF {
-                                a += w[(c * 3 + t) * 3 + k] * st.df_buf[(t * 2 + half) * NDF + i as usize];
+                                a += w[(c * 3 + t) * 3 + k] * q(st.df_buf[(t * 2 + half) * NDF + i as usize]);
                             }
                         }
                     }
@@ -500,7 +508,7 @@ impl Model {
                 for k in 0..3 {
                     let i = (p + k) as isize - 1;
                     if i >= 0 && i < 480 {
-                        a += self.out_conv.0[c * 3 + k] * d[i as usize * C + c];
+                        a += self.out_conv.0[c * 3 + k] * q(d[i as usize * C + c]);
                     }
                 }
             }
@@ -523,22 +531,22 @@ impl Model {
         st.convp_buf.copy_within(NDF * C.., 0);
         st.convp_buf[4 * NDF * C..].copy_from_slice(&c0);
         let (k0, k1, pw, pb) = &self.convp;
-        let mut q = vec![0.0; NDF * 10];
+        let mut qp = vec![0.0; NDF * 10];
         for f in 0..NDF {
             for (half, k) in [(0usize, k0), (1, k1)] {
                 for o in 0..5 {
                     let mut a = 0.0;
                     for ci in 0..32 {
                         for t in 0..5 {
-                            a += k[(o * 32 + ci) * 5 + t] * st.convp_buf[(t * NDF + f) * C + half * 32 + ci];
+                            a += k[(o * 32 + ci) * 5 + t] * q(st.convp_buf[(t * NDF + f) * C + half * 32 + ci]);
                         }
                     }
-                    q[f * 10 + half * 5 + o] = a;
+                    qp[f * 10 + half * 5 + o] = a;
                 }
             }
         }
-        let q = pointwise(&q, NDF, pw, pb, 10);
-        for (a, b) in coefs.iter_mut().zip(&q) {
+        let qp = pointwise(&qp, NDF, pw, pb, 10);
+        for (a, b) in coefs.iter_mut().zip(&qp) {
             *a += b;
         }
 

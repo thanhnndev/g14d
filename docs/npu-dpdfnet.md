@@ -17,6 +17,9 @@ See [mic-benchmark.md](mic-benchmark.md). Through ONNX Runtime it costs 35 % of 
   135.6 dB** (max |diff| 1.2e-7), 2.5× faster than the interpreter. This is the structure the NPU kernels follow.
 - **bf16 weights are free**: `dpdfnet2-bf16w` (all weight matrices rounded to bf16, f32 math) differs from ORT by
   58.8 dB and scores exactly the same on the café quick check (SI-SDR 17.02, STOI 0.932, OVRL 3.07, P.808 3.52).
+- **bf16 activations too**: `dpdfnet2-bf16` (weights and every matmul/conv input rounded to bf16, f32 accumulate and
+  f32 elementwise/state) is 55.9 dB from ORT, café scores again identical. So every MAC can use the native bf16
+  multiplier; only GRU gate math, LayerNorm, norms and states stay f32.
 
 ## The model per 10 ms frame (from the graph)
 
@@ -66,3 +69,28 @@ Order of work: (1) check state persistence across dispatches and a GRU-cell kern
 latency, CPU, café + real recording; (5) wire into the g14d node with a CPU fallback and check the whole chain.
 
 Latency: DPDFNet2's algorithmic delay is 50 ms (measured, 2400 samples at 48 kHz); the NPU adds the per-hop compute time.
+
+## Shared op library (decided 2026-12-13)
+
+The user chose a shared NPU op library over a one-off port: DPDFNet2 is its first model, not a hand-written design.
+
+**Standard routes checked first** (why the library is built on mlir-aie directly):
+- AMD Ryzen AI 1.9 (ONNX Runtime + VitisAI EP, binary): Ubuntu 24.04 + Python 3.12 + XRT 2.26 only, targets CNN
+  INT8/BF16, BERT-class BF16 and LLMs; no RNN/GRU support is documented. Downloads are open (no login):
+  `RAI_1.9_Linux_NPU_XRT.zip` 90 MB, `ryzen-ai-runtime_1.9.0-1_amd64.deb` 2.4 GB, `ryzen_ai-1.9.0.tgz` 12.9 GB.
+- IREE + iree-amd-aie: "early-phase", matmul/conv focus, last substantive commit 2026-06.
+- mlir-aie (Apache-2.0, already local at `~/.local/share/g14d/iron/src`, commit a08e3ab): ships reusable AIE2P kernel
+  sources the library builds on: `linalg/mv_bf16.cc` + `common/row_sums.h` (bf16 GEMV, 4 rows at a time),
+  `common/f32_split.h` / `bf16_limbs.h` (exact f32 from bf16 limbs), `common/activations.h` (tanh/sigmoid, LUT or
+  native; native vtanh is inaccurate near 0), `norm/layer_norm_aie2p.h`, `transformer/layer_norm_f32.cc`,
+  `conv/dwconv1d_channels_last.cc`, `common/exp_f32.h`.
+
+**Op set** (each a C++ kernel compiled with Peano from Rust, each tested on the NPU against a Rust reference):
+`matvec_bf16` (bias, optional relu, f32 out), `gru_cell` (PyTorch r,z,n and ONNX z,r,h orders, linear_before_reset),
+`bigru` (whole sequence on one core, W resident), `grouped_linear`, `dwconv1x3` (stride 1/2/3), `pointwise`,
+`convt_k` (k depthwise convs interleaved), `conv3x3_t` (time × freq, 1 input channel), `layer_norm`, `sigmoid`/`tanh`
+(f32 accurate), `skip_add_relu`.
+
+**Rust side** (`g14d_npu::ops`, location to be agreed with the g14d-npu owner): a plan = list of op instances with
+their weights, placed on cores, joined by object FIFOs / memtile buffers; the planner emits the MLIR and the weight
+blob, builds the xclbin through `Toolchain`, and runs one dispatch per hop through `Design`.

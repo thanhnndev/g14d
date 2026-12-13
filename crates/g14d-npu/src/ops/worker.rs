@@ -159,6 +159,8 @@ pub enum Ew {
     Add = 0,
     Tanh = 1,
     Relu = 2,
+    /// Identity (f32 → bf16 through the bf16 output).
+    Copy = 5,
 }
 
 /// Builds one worker: allocates its arena and appends items. Offsets returned are arena byte offsets.

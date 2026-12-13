@@ -305,14 +305,15 @@ pub trait Mid {
 pub trait Rnn {
     fn run(&mut self, x: &mut [f32]);
 }
-/// Replaces the ERB encoder: `erb_buf` (3 frames × NB features) → (e0 [480][64], e1 [160][64], e2 [80][64], e3 [40][64]).
-pub trait ErbEnc {
-    fn run(&mut self, erb_buf: &[f32]) -> [Vec<f32>; 4];
+/// Replaces the encoders: `erb_buf` (3 frames × NB), `df_buf` (3 frames × re|im × NDF) → ([e0 [480][64], e1 [160][64],
+/// e2 [80][64], e3 [40][64]], c0 [96][64], xd [48][64]).
+pub trait Enc {
+    fn run(&mut self, erb_buf: &[f32], df_buf: &[f32]) -> ([Vec<f32>; 4], Vec<f32>, Vec<f32>);
 }
 /// Stages run elsewhere (the NPU) instead of on the CPU.
 #[derive(Default)]
 pub struct Hooks<'a> {
-    pub erb_enc: Option<&'a mut dyn ErbEnc>,
+    pub enc: Option<&'a mut dyn Enc>,
     pub mid: Option<&'a mut dyn Mid>,
     pub erb_rnn: Option<&'a mut dyn Rnn>,
     pub df_rnn: Option<&'a mut dyn Rnn>,
@@ -323,8 +324,8 @@ pub struct Model {
     pub erb_conv0: (Vec<f32>, Vec<f32>), // [64][1][3][3], bias
     pub erb_conv: [DwPw; 3],
     pub dprnn_erb: [Dprnn; 2],
-    df_conv0: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), // re [32][1][3][3], im [32][1][3][3], pw [64][64], pw bias
-    df_conv1: DwPw,
+    pub df_conv0: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), // re [32][1][3][3], im [32][1][3][3], pw [64][64], pw bias
+    pub df_conv1: DwPw,
     pub dprnn_df: [Dprnn; 2],
     pub df_fc_emb: Grouped,
     pub erb_fc_emb: Grouped,
@@ -490,6 +491,30 @@ impl Model {
         [e0, e1, e2, e3]
     }
 
+    pub fn df_enc_cpu(&self, st: &State) -> (Vec<f32>, Vec<f32>) {
+        let (wr, wi, pw, pb) = &self.df_conv0;
+        let mut c0 = vec![0.0; NDF * C];
+        for p in 0..NDF {
+            for c in 0..32 {
+                for (half, w) in [(0usize, wr), (1, wi)] {
+                    let mut a = 0.0;
+                    for t in 0..3 {
+                        for k in 0..3 {
+                            let i = (p + k) as isize - 1;
+                            if i >= 0 && (i as usize) < NDF {
+                                a += w[(c * 3 + t) * 3 + k] * q(st.df_buf[(t * 2 + half) * NDF + i as usize]);
+                            }
+                        }
+                    }
+                    c0[p * C + half * 32 + c] = a;
+                }
+            }
+        }
+        let c0 = pointwise(&c0, NDF, pw, pb, C);
+        let xd = self.df_conv1.run(&c0, NDF);
+        (c0, xd)
+    }
+
     pub fn hop_mid(&self, st: &mut State, spec: &[f32], hooks: Hooks) -> Vec<f32> {
         // ---- features (host) ----
         let s: Vec<f32> = spec.iter().map(|v| v * self.wnorm).collect();
@@ -514,26 +539,32 @@ impl Model {
         st.df_buf[4 * NDF..].copy_from_slice(&dfin);
 
         // ---- erb encoder ----
-        let [e0, e1, e2, e3] = match hooks.erb_enc {
+        let ([e0, e1, e2, e3], c0, xd_enc) = match hooks.enc {
             Some(e) => {
-                let r = e.run(&st.erb_buf);
-                // G14D_DEBUG_ENC: also run the CPU encoder and print the gap per output
+                let r = e.run(&st.erb_buf, &st.df_buf);
+                // G14D_DEBUG_ENC: also run the CPU encoders and print the gap per output
                 if std::env::var_os("G14D_DEBUG_ENC").is_some() {
                     let c = self.erb_enc_cpu(st);
+                    let (c0, xd) = self.df_enc_cpu(st);
                     let gaps: Vec<String> = r
+                        .0
                         .iter()
-                        .zip(&c)
+                        .chain([&r.1, &r.2])
+                        .zip(c.iter().chain([&c0, &xd]))
                         .map(|(n, c)| {
                             let e = n.iter().zip(c).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                             let m = c.iter().fold(0f32, |m, v| m.max(v.abs()));
                             format!("{e:.2e}/{m:.2}")
                         })
                         .collect();
-                    eprintln!("erb enc: max |npu - cpu| / max |cpu|: {}", gaps.join(" "));
+                    eprintln!("enc: max |npu - cpu| / max |cpu| (e0 e1 e2 e3 c0 xd): {}", gaps.join(" "));
                 }
                 r
             }
-            None => self.erb_enc_cpu(st),
+            None => {
+                let (c0, xd) = self.df_enc_cpu(st);
+                (self.erb_enc_cpu(st), c0, xd)
+            }
         };
         let mut xe = e3.clone();
         match hooks.erb_rnn {
@@ -558,27 +589,7 @@ impl Model {
             }
         }
 
-        // ---- df encoder ----
-        let (wr, wi, pw, pb) = &self.df_conv0;
-        let mut c0 = vec![0.0; NDF * C];
-        for p in 0..NDF {
-            for c in 0..32 {
-                for (half, w) in [(0usize, wr), (1, wi)] {
-                    let mut a = 0.0;
-                    for t in 0..3 {
-                        for k in 0..3 {
-                            let i = (p + k) as isize - 1;
-                            if i >= 0 && (i as usize) < NDF {
-                                a += w[(c * 3 + t) * 3 + k] * q(st.df_buf[(t * 2 + half) * NDF + i as usize]);
-                            }
-                        }
-                    }
-                    c0[p * C + half * 32 + c] = a;
-                }
-            }
-        }
-        let c0 = pointwise(&c0, NDF, pw, pb, C);
-        let mut xd = self.df_conv1.run(&c0, NDF);
+        let mut xd = xd_enc;
         match hooks.df_rnn {
             Some(r) => r.run(&mut xd),
             None => {

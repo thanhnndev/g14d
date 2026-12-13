@@ -298,7 +298,7 @@ impl Drop for NpuRnn {
 //   E1: e1 -> e2 (stride 2), in two halves of 40 rows; E2: e2 -> e3 (stride 2).
 // e1, e2, e3 go to the host and to the next core.
 
-use crate::dpdf::{DwPw, ErbEnc};
+use crate::dpdf::{DwPw, Enc};
 use g14d_npu::ops::conv::Dw3;
 use g14d_npu::ops::worker::Kernel;
 
@@ -326,7 +326,7 @@ fn dwpw(b: &mut Builder, l: &DwPw, x: usize, x_p0: isize, x_n: usize, w_in: usiz
     b.ew_to(Ew::Relu, f, None, None, Some(y), 64 * n);
 }
 
-pub fn erb_enc_design(m: &Model) -> Design {
+pub fn enc_design(m: &Model) -> Design {
     let (w0, b0) = &m.erb_conv0;
     // conv0 as a linear over 16 patch values (t*3+k; 9..15 zero) to 64 channels
     let mut cw = vec![0f32; 16 * 64];
@@ -342,6 +342,9 @@ pub fn erb_enc_design(m: &Model) -> Design {
         Fifo { bytes: 2 * 64 * 160, count: 1, from: End::Worker(0), to: vec![End::Worker(1), End::Host] }, // 2 e1
         Fifo { bytes: 2 * 64 * 80, count: 1, from: End::Worker(1), to: vec![End::Worker(2), End::Host] }, // 3 e2
         Fifo { bytes: 2 * 64 * 40, count: 1, from: End::Worker(2), to: vec![End::Host] }, // 4 e3
+        Fifo { bytes: 2 * 24 * 96, count: 1, from: End::Host, to: vec![End::Worker(3)] }, // 5 df patches
+        Fifo { bytes: 2 * 64 * 96, count: 1, from: End::Worker(3), to: vec![End::Host] }, // 6 c0
+        Fifo { bytes: 2 * 64 * 48, count: 1, from: End::Worker(3), to: vec![End::Host] }, // 7 xd
     ];
     let mut workers = vec![];
     // E0
@@ -382,25 +385,55 @@ pub fn erb_enc_design(m: &Model) -> Design {
     b.w.items.push(Item::Release { fifo: 3, produce: false });
     b.w.items.push(Item::Release { fifo: 4, produce: true });
     workers.push(b.finish());
+    // D0: the DF encoder. conv0 (re taps -> channels 0..31, im taps -> 32..63; no bias) as a linear over 24 patch
+    // values (re t*3+k at 0..8, im at 9..17), then pointwise + ReLU -> c0, in two halves of 48 positions; then the
+    // stride-2 dw + pointwise + ReLU -> xd.
+    let (wr, wi, pw, pb) = &m.df_conv0;
+    let mut cw = vec![0f32; 24 * 64];
+    for c in 0..32 {
+        for j in 0..9 {
+            cw[j * 64 + c] = wr[c * 9 + j];
+            cw[(9 + j) * 64 + 32 + c] = wi[c * 9 + j];
+        }
+    }
+    let conv0 = PosLinear { k0: 24, k1: 0, go: 64, relu: false, w: cw, b: vec![0.0; 64] };
+    let pwl = pw_linear(&DwPw { dw: vec![], pw: pw.clone(), b: pb.clone(), s: 1 });
+    let mut b = Builder::default();
+    let f = b.arena.alloc(4 * 64 * 48);
+    let d = b.arena.alloc(2 * 64 * 48);
+    b.w.items.push(Item::Bind { fifo: 5, slot: 0, produce: false });
+    b.w.items.push(Item::Bind { fifo: 6, slot: 1, produce: true });
+    b.w.items.push(Item::Bind { fifo: 7, slot: 2, produce: true });
+    for h in 0..2 {
+        b.pos_linear(&conv0, bound(0, 2 * 24 * 48 * h), None, f, 48);
+        b.ew_to(Ew::Copy, f, None, None, Some(d), 64 * 48);
+        b.pos_linear(&pwl, d, None, f, 48);
+        b.ew_to(Ew::Relu, f, None, None, Some(bound(1, 2 * 64 * 48 * h)), 64 * 48);
+    }
+    dwpw(&mut b, &m.df_conv1, bound(1, 0), 0, 96, 96, 0, 48, d, f, bound(2, 0));
+    b.w.items.push(Item::Release { fifo: 5, produce: false });
+    b.w.items.push(Item::Release { fifo: 6, produce: true });
+    b.w.items.push(Item::Release { fifo: 7, produce: true });
+    workers.push(b.finish());
     let arenas: Vec<usize> = workers.iter().map(|w| w.1).collect();
-    eprintln!("dpdf-npu erb encoder arenas: {arenas:?}");
+    eprintln!("dpdf-npu encoders arenas: {arenas:?}");
     let arena = arenas.iter().max().unwrap().div_ceil(1024) * 1024;
     Design { fifos, links: vec![], workers: workers.into_iter().map(|w| w.0).collect(), arena, stack: 4608 }
 }
 
-pub struct NpuErbEnc {
+pub struct NpuEnc {
     d: Design,
     s: Session,
     pub times: Vec<f64>,
 }
 
-impl NpuErbEnc {
-    pub fn open(m: &Model, dir: &Path) -> Result<NpuErbEnc, String> {
-        let d = erb_enc_design(m);
+impl NpuEnc {
+    pub fn open(m: &Model, dir: &Path) -> Result<NpuEnc, String> {
+        let d = enc_design(m);
         let tc = Toolchain::discover()?;
         let (x, i) = d.build(dir, &tc)?;
         let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
-        Ok(NpuErbEnc { d, s, times: vec![] })
+        Ok(NpuEnc { d, s, times: vec![] })
     }
 }
 
@@ -408,9 +441,21 @@ fn get_bf16(b: &[u8], n: usize) -> Vec<f32> {
     (0..n).map(|i| g14d_npu::ops::from_bf16(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))).collect()
 }
 
-impl ErbEnc for NpuErbEnc {
-    fn run(&mut self, erb_buf: &[f32]) -> [Vec<f32>; 4] {
+impl Enc for NpuEnc {
+    fn run(&mut self, erb_buf: &[f32], df_buf: &[f32]) -> ([Vec<f32>; 4], Vec<f32>, Vec<f32>) {
         const NB: usize = crate::dpdf::NB;
+        const NDF: usize = 96;
+        let buf = self.s.input(5, 0, &self.d);
+        buf[..HDR].fill(0);
+        for p in 0..NDF {
+            for j in 0..24 {
+                let (half, t, k) = (j / 9, (j % 9) / 3, j % 3);
+                let i = p as isize + k as isize - 1;
+                let v = if j < 18 && i >= 0 && (i as usize) < NDF { df_buf[(t * 2 + half) * NDF + i as usize] } else { 0.0 };
+                let o = HDR + 2 * (p * 24 + j);
+                buf[o..o + 2].copy_from_slice(&bf16(v).to_le_bytes());
+            }
+        }
         for s in 0..10 {
             let buf = self.s.input(0, s, &self.d);
             buf[..HDR].fill(0);
@@ -436,16 +481,18 @@ impl ErbEnc for NpuErbEnc {
         let e1 = get_bf16(self.s.output(2, &self.d), 160 * 64);
         let e2 = get_bf16(self.s.output(3, &self.d), 80 * 64);
         let e3 = get_bf16(self.s.output(4, &self.d), 40 * 64);
-        [e0, e1, e2, e3]
+        let c0 = get_bf16(self.s.output(6, &self.d), 96 * 64);
+        let xd = get_bf16(self.s.output(7, &self.d), 48 * 64);
+        ([e0, e1, e2, e3], c0, xd)
     }
 }
 
-impl Drop for NpuErbEnc {
+impl Drop for NpuEnc {
     fn drop(&mut self) {
         let mut t = self.times.clone();
         if t.len() > 10 {
             t.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            eprintln!("dpdf-npu erb encoder: {} hops, dispatch p50 {:.0} µs, p99 {:.0} µs", t.len(), t[t.len() / 2], t[t.len() * 99 / 100]);
+            eprintln!("dpdf-npu encoders: {} hops, dispatch p50 {:.0} µs, p99 {:.0} µs", t.len(), t[t.len() / 2], t[t.len() * 99 / 100]);
         }
     }
 }

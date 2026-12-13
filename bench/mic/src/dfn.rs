@@ -148,7 +148,7 @@ pub struct NpuParts {
     pub mid: Option<crate::dpdf_npu::NpuMid>,
     pub erb: Option<crate::dpdf_npu::NpuRnn>,
     pub df: Option<crate::dpdf_npu::NpuRnn>,
-    pub erb_enc: Option<crate::dpdf_npu::NpuErbEnc>,
+    pub enc: Option<crate::dpdf_npu::NpuEnc>,
 }
 
 impl Dpdfnet {
@@ -185,8 +185,8 @@ impl Dpdfnet {
             } else {
                 (None, None)
             };
-            let erb_enc = rnn.then(|| crate::dpdf_npu::NpuErbEnc::open(m, &t.join("g14d-dpdf-erb-enc")).expect("NPU erb encoder"));
-            *parts = Some(Box::new(NpuParts { mid, erb, df, erb_enc }));
+            let enc = rnn.then(|| crate::dpdf_npu::NpuEnc::open(m, &t.join("g14d-dpdf-enc")).expect("NPU encoders"));
+            *parts = Some(Box::new(NpuParts { mid, erb, df, enc }));
         }
         d
     }
@@ -272,7 +272,7 @@ impl Denoiser for Dpdfnet {
                         mid: p.mid.as_mut().map(|m| m as &mut dyn crate::dpdf::Mid),
                         erb_rnn: p.erb.as_mut().map(|r| r as &mut dyn crate::dpdf::Rnn),
                         df_rnn: p.df.as_mut().map(|r| r as &mut dyn crate::dpdf::Rnn),
-                        erb_enc: p.erb_enc.as_mut().map(|r| r as &mut dyn crate::dpdf::ErbEnc),
+                        enc: p.enc.as_mut().map(|r| r as &mut dyn crate::dpdf::Enc),
                     },
                     None => crate::dpdf::Hooks::default(),
                 };

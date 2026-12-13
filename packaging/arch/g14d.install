@@ -1,0 +1,16 @@
+post_install() {
+  cat <<'MSG'
+==> g14d is installed. Finish as your user (not root), once:
+      g14 setup
+    It starts the g14d user service and makes "G14 Speakers" the default sink at your current volume.
+    Undo it before removing the package: g14 setup --undo
+MSG
+}
+
+post_upgrade() {
+  echo '==> g14d upgraded: restart it as your user with: systemctl --user restart g14d'
+}
+
+pre_remove() {
+  echo '==> run `g14 setup --undo` as your user first if you have not: it restores your previous default sink.'
+}

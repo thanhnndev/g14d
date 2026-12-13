@@ -6,6 +6,8 @@ use g14d_core::filter_chain::{Target, controls, props_json, render, switch_steps
 use std::process::ExitCode;
 use zbus::proxy;
 
+mod setup;
+
 #[proxy(
     interface = "dev.thanhnn.G14d1.Speaker",
     default_service = "dev.thanhnn.G14d",
@@ -38,6 +40,8 @@ fn with_daemon<T>(f: impl AsyncFnOnce(&SpeakerProxy<'_>) -> zbus::Result<T>) -> 
 }
 
 const USAGE: &str = "usage:
+  g14 setup [--force] [--tray|--no-tray]  per-user setup after install: start g14d, make \"G14 Speakers\" the default
+  g14 setup --undo               undo it: previous default sink and volume back, services disabled
   g14 speaker get                show the daemon's preset and whether its filter-chain runs
   g14 speaker set <preset>       switch the daemon to a preset (click-free) and remember it
   g14 speaker list               list speaker presets: id, measured state, name
@@ -50,6 +54,35 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["setup", "--undo"] => match setup::undo() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("g14 setup --undo: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        ["setup", flags @ ..] => {
+            let mut force = false;
+            let mut tray = None;
+            for f in flags {
+                match *f {
+                    "--force" => force = true,
+                    "--tray" => tray = Some(true),
+                    "--no-tray" => tray = Some(false),
+                    _ => {
+                        eprintln!("{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            match setup::setup(force, tray) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("g14 setup: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         ["speaker", "get"] => {
             match with_daemon(async |p| {
                 Ok((p.preset().await?, p.running().await?, p.last_error().await?))

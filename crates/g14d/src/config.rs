@@ -97,8 +97,8 @@ pub struct SpeakerSettings {
     pub node_prefix: String,
     /// Name of the virtual sink (`speaker.description`, default `G14 Speakers`).
     pub description: String,
-    /// Directory holding `libg14d_dsp.so` (`speaker.ladspa_path`); default: next to the g14d binary if it is there,
-    /// else `/usr/lib/ladspa`.
+    /// Directory holding `libg14d_dsp.so` (`speaker.ladspa_path`); default: the first of next to the g14d binary,
+    /// `<prefix>/lib/ladspa` for a binary in `<prefix>/bin`, and `/usr/lib/ladspa` that has it.
     pub ladspa_path: PathBuf,
 }
 
@@ -129,14 +129,27 @@ impl SpeakerSettings {
 
 fn default_ladspa_path() -> PathBuf {
     let plugin = format!("{}.so", g14d_core::filter_chain::dsp::PLUGIN);
-    if let Some(dir) = env::current_exe()
+    let exe_dir = env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        && dir.join(&plugin).exists()
-    {
-        return dir;
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    ladspa_candidates(exe_dir.as_deref())
+        .into_iter()
+        .find(|d| d.join(&plugin).exists())
+        .unwrap_or_else(|| PathBuf::from("/usr/lib/ladspa"))
+}
+
+/// Where the plugin is looked for: next to the binary (a cargo build), `<prefix>/lib/ladspa` for a binary in
+/// `<prefix>/bin` (`~/.local` installs), then the system directory.
+fn ladspa_candidates(exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = exe_dir {
+        out.push(dir.to_path_buf());
+        if let Some(prefix) = dir.parent() {
+            out.push(prefix.join("lib/ladspa"));
+        }
     }
-    PathBuf::from("/usr/lib/ladspa")
+    out.push(PathBuf::from("/usr/lib/ladspa"));
+    out
 }
 
 #[cfg(test)]
@@ -160,6 +173,19 @@ mod tests {
         let s = SpeakerSettings::from_map(&m).unwrap();
         assert_eq!((s.sink.as_str(), s.enabled), ("x", false));
         assert!(SpeakerSettings::from_map(&parse("speaker.enabled = yes").unwrap()).is_err());
+    }
+
+    #[test]
+    fn ladspa_is_looked_for_beside_the_binary_then_under_the_prefix() {
+        let c = ladspa_candidates(Some(Path::new("/home/u/.local/bin")));
+        assert_eq!(
+            c,
+            [
+                PathBuf::from("/home/u/.local/bin"),
+                PathBuf::from("/home/u/.local/lib/ladspa"),
+                PathBuf::from("/usr/lib/ladspa")
+            ]
+        );
     }
 
     #[test]

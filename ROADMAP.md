@@ -30,7 +30,8 @@ filter-chain feeding a private null sink (the daemon on a private session bus).
 - ☑ D-Bus name `dev.thanhnn.G14d` (reverse DNS of the owner's domain thanhnn.dev), object `/dev/thanhnn/G14d`,
   interfaces `dev.thanhnn.G14d1` and `dev.thanhnn.G14d1.Speaker` (constants in `g14d_core::dbus`). Config
   `~/.config/g14d/config` and state `~/.local/state/g14d/state`, plain `key = value` (no TOML crate).
-- ☐ CI: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` on every push.
+- ◐ CI: `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` on every push
+  and PR (not run on GitHub yet). `release.yml` builds and publishes the bundle on a `v*` tag.
 
 ## Phase 1 — Microphone: benchmark first, NPU first
 
@@ -257,6 +258,23 @@ Needs the factory ICC files from the Windows backup (`GA403WM_1002_834C419C*.icm
 - ◐ Idle cost, measured over 60 s (release build, nothing playing, private bus): `g14d` 0 CPU ticks (< 0.02 %), RSS
   4.2 MB; its filter-chain child 0 ticks, RSS 10.2 MB. CPU while audio plays through the chain is still to measure
   (Phase 2).
+
+### Install (end users)
+
+- ☑ `install.sh`: user-level install into `~/.local` from a release bundle (downloads the latest
+  `g14d-x86_64-linux.tar.gz`, checks its SHA-256), from an unpacked bundle, or from a checkout (`--build`); records
+  the files it installs, removes ones an upgrade dropped, restarts running services, `--uninstall`.
+  Tested in a sandbox home with stub `pactl`/`systemctl` (install, upgrade, tampered bundle refused, uninstall leaves
+  no files) and for real on the owner's machine (replaced the hand install; volume and default sink unchanged).
+- ☑ `g14 setup` / `g14 setup --undo`: model check (GA403WM, else speaker processing off unless `--force`), enable
+  `g14d.service`, default sink at the current volume with the speakers at 100 %, previous default saved for undo;
+  tray unit when Noctalia is not installed.
+- ☑ `packaging/arch/PKGBUILD` (`g14d-git`): builds and passes its `check()` with `makepkg` (offline, local clone); not
+  installed with pacman yet, not on the AUR.
+- ☐ First tagged release (`v0.1.0`): needs the version bump and a tag push; the workflows have not run on GitHub yet.
+- ☐ Check that Noctalia loads plugins from `/usr/share/noctalia/plugins` (the package's location; it reads
+  `XDG_DATA_DIRS`, not tested).
+- ☐ Release bundle built on Ubuntu 22.04 (glibc 2.35): check it runs on CachyOS.
 
 ## Phase 5 — GUI
 

@@ -612,7 +612,7 @@ g14d-faced.service   (root, systemd system service, socket-activated)
   `noctalia-pam-helper`). It must not load ONNX Runtime, open the camera, or read anything a user can write. It sends
   one request `{service, user, uid, tty/rhost}` and waits for `{match | no_match | unavailable, authtok?}` with a hard
   timeout. Rust `cdylib` exporting `pam_sm_authenticate` / `pam_sm_setcred`; no panics across the FFI boundary
-  (`catch_unwind` → `PAM_AUTHINFO_UNAVAIL`).
+  (`catch_unwind` → `PAM_AUTHINFO_UNAVAIL`; built with the `pam` profile so panics unwind, see the protocol below).
 - Who calls PAM on this machine (checked 2026-12-12): `sudo` is setuid root; greetd runs as root; polkit 128 runs
   `polkit-agent-helper-1` as a **socket-activated root service** (`polkit-agent-helper.socket`, active) with a strict
   sandbox (`PrivateDevices`, `ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX`, `MemoryDenyWriteExecute`), which
@@ -688,13 +688,33 @@ UNAVAIL <reason>               → no face, timeout, camera/NPU missing, not enr
 
 - `<text to show>` and `<reason>` are the rest of the line (may contain spaces).
 - `SECRET <base64>` may follow `MATCH` (before the close) only on `root.sock` and only for the `greetd` service, when
-  a sealed keyring password exists. The module then sets `PAM_AUTHTOK` and zeroes its copy.
-- The module treats a closed socket, a malformed line or its own timeout (`<timeout_ms>` + 1000 ms) as
-  `PAM_AUTHINFO_UNAVAIL`. It never panics across the FFI boundary.
+  a sealed keyring password exists. The module then sets `PAM_AUTHTOK` and zeroes its copy. A missing or malformed
+  `SECRET` (bad base64, empty, contains NUL) leaves the match standing, without an authtok; on any other socket or
+  service the module does not read past `MATCH`.
+- The module treats a closed socket, a malformed line (unknown keyword, `MATCH`/`NOMATCH` without a numeric score,
+  not UTF-8, longer than 512 bytes, no final `\n`) or its own timeout (`<timeout_ms>` + 1000 ms) as
+  `PAM_AUTHINFO_UNAVAIL`. It never panics across the FFI boundary. Control characters are stripped from `INFO` text,
+  and no `INFO` is shown when PAM is called with `PAM_SILENT`. The request is written with `MSG_NOSIGNAL`, so a
+  service that dies mid-request cannot SIGPIPE the host process (`sudo`, greetd).
 - Which socket: `root.sock` when the module runs as euid 0, else `user.sock`. The directory is `/run/g14d-face`;
-  `G14FACE_SOCKET_DIR` (module argument `socket_dir=...`) overrides it for tests.
-- Before connecting the module returns `PAM_AUTHINFO_UNAVAIL` at once when `PAM_RHOST` is set (remote login) or when
-  the module argument `off` is present.
+  with that default directory the module also checks with `SO_PEERCRED` that the listener is uid 0. The module
+  argument `socket_dir=...` overrides the directory (the PAM file is root-owned, so this is trusted; the peer check is
+  skipped). The env `G14FACE_SOCKET_DIR` overrides it **for tests only**: it is read with `secure_getenv` and only when
+  the module does not run as euid 0 and the process is not setuid/setgid. Otherwise a user could run
+  `G14FACE_SOCKET_DIR=/tmp/fake sudo …` and have a fake service answer `MATCH` to setuid `sudo` (a root escalation).
+- Module arguments: `off`, `socket_dir=DIR`, `timeout_ms=N` (default 2500; clamped to 1–30000; an unparsable value
+  keeps the default).
+- Before connecting the module returns `PAM_AUTHINFO_UNAVAIL` at once when `PAM_RHOST` is set (remote login), when
+  `SSH_CONNECTION` is set in the PAM environment or in the process environment (plain `getenv`: it can only refuse,
+  so a user-set value is harmless), when `PAM_USER` is unset or not a valid field (no template to match, so the
+  camera is not turned on for nothing; `-` is never sent as the user), or when the module argument `off` is present.
+- Build and install: the module is the crate `crates/pam-g14face` (cdylib). `cargo build --profile pam -p
+  pam-g14face` gives `target/pam/libpam_g14face.so`, installed as `/usr/lib/security/pam_g14face.so` (root 0755). Use
+  the `pam` profile, not `release`: the workspace release profile has `panic = "abort"`, under which `catch_unwind`
+  does nothing and a panic would abort `sudo` or greetd; `pam` inherits release with `panic = "unwind"`. Tests run
+  real Linux-PAM (`pam_start_confdir`, Linux-PAM ≥ 1.4) against a fake service, as a normal user; the
+  `SECRET` → `PAM_AUTHTOK` path needs euid 0 and is covered by unit tests only, so it must be tried on the machine.
+
 
 ### D-Bus API for the settings UI (planned, not implemented; names agreed 2026-12-13)
 

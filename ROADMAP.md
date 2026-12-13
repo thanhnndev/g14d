@@ -422,6 +422,51 @@ What this machine has (checked 2026-12-12, read-only):
 - ☐ Test each path on the machine: sudo in a terminal, polkit prompt, Noctalia lock screen, greetd login; and that a
   broken camera or service never locks the user out (password still works, no faillock hits).
 
+### 7d. Implementation
+
+Two stages. Stage 1 (sudo, polkit, lock screen) needs only the service, the module and one PAM line each. Stage 2
+(greeter + GNOME keyring) also needs the TPM-sealed keyring password. Stage 1 comes first; neither needs the other's
+code beyond the shared service.
+
+Shared pieces:
+- ☑ PAM module `pam_g14face.so` (`crates/pam-g14face`, branch `claude/face-pam-b37732`, 2026-12-13). Protocol v1,
+  `catch_unwind`, `MSG_NOSIGNAL`, `PAM_RHOST` / `SSH_CONNECTION` / `off` refuse before connecting. Tests run real
+  Linux-PAM (`pam_start_confdir`) against a scripted fake service as a normal user (18 pass). Built with
+  `cargo build --profile pam` (panic = unwind). Behaviour as built: [face-unlock.md §4](docs/face-unlock.md#pam-socket-protocol-v1-2026-12-13).
+- ☐ Root service `g14d-faced`: socket-activated (`g14d-faced.socket` with `root.sock` 0600 and `user.sock` 0666 under
+  `/run/g14d-face`), speaks protocol v1, checks `SO_PEERCRED` (root.sock: peer uid 0; user.sock: uid of `<user>` =
+  peer uid), opens the camera only during an attempt, runs YuNet + SFace on the NPU (CPU fallback), stops at
+  `<timeout_ms>`, exits after idle. Templates in `/var/lib/g14d/face/<uid>.tpl` (root 0600, embeddings only).
+- ☐ Liveness as a gate with a pass criterion: refuse printed photos and photos on a screen (IR reflectance, lit/dark
+  frame difference, several frames); measured in 7c, not just described.
+- ☐ Enrollment path the service owns (D-Bus `dev.thanhnn.G14d.Face`, polkit `enroll-self`), used by `g14 face enroll`
+  and the GUI page.
+- ☐ Install / uninstall: `.so` to `/usr/lib/security/pam_g14face.so` (root 0755), units, `/var/lib/g14d/face`;
+  packaged (PKGBUILD) so nothing is copied by hand. Uninstall restores the user's original PAM files. The user runs
+  every step that needs root.
+
+Stage 1 — sudo, polkit, lock screen (no secret, `user.sock` or `root.sock` without `SECRET`):
+- ☐ sudo: `auth sufficient pam_g14face.so` above the include in `/etc/pam.d/sudo`; test in a terminal.
+- ☐ polkit: copy `/usr/lib/pam.d/polkit-1` to `/etc/pam.d/polkit-1`, add the line; check that the
+  `polkit-agent-helper-1` sandbox (`ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX`) can still `connect()` to
+  `/run/g14d-face/root.sock`.
+- ☐ Lock screen: confirm `noctalia-pam-helper` uses the `login` service (it runs as the user, so `user.sock`), add the
+  line, and check whether it starts PAM before a key is pressed (else face starts only after Enter). The `login`
+  line also applies to text-console login.
+- ☐ For each: camera unplugged / service stopped / NOMATCH → the password prompt still works and `pam_faillock` is not
+  hit.
+
+Stage 2 — greeter + GNOME keyring (`root.sock`, `SECRET` for `greetd` only):
+- ☐ Create the `login` keyring (none exists today) and set its password to a random value once (Secret Service
+  `ChangeLock` / Seahorse prompt).
+- ☐ Seal that value with `systemd-creds` (host + tpm2) to `/var/lib/g14d/face/<uid>.keyring.cred`; the service unseals
+  it after a match and sends `SECRET <base64>` on `root.sock` for `greetd` only.
+- ☐ Install the `substack` greetd stack from [face-unlock.md](docs/face-unlock.md#pam-stacks-the-user-installs-these-g14d-prints-them-and-keeps-the-originals-for-uninstall)
+  and test: face login unlocks `login`, the keyring password is never tried as the Unix password, no faillock hit,
+  `pam_env` still runs in session.
+- ☐ Test the `SECRET` → `PAM_AUTHTOK` path as root on the machine (the module's tests cover it only as unit tests,
+  since they run without root).
+
 ## Housekeeping
 
 - ☐ `packaging/xrt-plugin-amdxdna/` holds about 1.7 GB of makepkg build output (sources, `pkg/`, `src/`, the built

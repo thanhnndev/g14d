@@ -106,6 +106,7 @@ for u in g14d g14d-tray; do
 done
 put "$HERE/share/applications/dev.thanhnn.g14d.desktop" "$DATA_HOME/applications/dev.thanhnn.g14d.desktop" 644
 sed -i "s|^Exec=/usr/bin/|Exec=$PREFIX/bin/|" "$DATA_HOME/applications/dev.thanhnn.g14d.desktop"
+put "$HERE/share/icons/hicolor/scalable/apps/dev.thanhnn.g14d.svg" "$DATA_HOME/icons/hicolor/scalable/apps/dev.thanhnn.g14d.svg" 644
 
 PLUGIN=$DATA_HOME/noctalia/plugins/g14d
 if [ -L "$PLUGIN" ]; then

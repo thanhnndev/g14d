@@ -57,6 +57,7 @@ package() {
   install -Dm644 packaging/systemd/g14d.service "$pkgdir/usr/lib/systemd/user/g14d.service"
   install -Dm644 packaging/systemd/g14d-tray.service "$pkgdir/usr/lib/systemd/user/g14d-tray.service"
   install -Dm644 packaging/desktop/dev.thanhnn.g14d.desktop "$pkgdir/usr/share/applications/dev.thanhnn.g14d.desktop"
+  install -Dm644 packaging/icons/dev.thanhnn.g14d.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.thanhnn.g14d.svg"
   install -d "$pkgdir/usr/share/noctalia/plugins"
   cp -r packaging/noctalia/g14d "$pkgdir/usr/share/noctalia/plugins/g14d"
   install -Dm644 packaging/umbriel/g14d.toml "$pkgdir/usr/share/g14d/umbriel/g14d.toml"

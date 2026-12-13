@@ -125,6 +125,61 @@ SDK ([npu-onnx.md](npu-onnx.md)), so the work is split so that nothing has to be
   embeddings of the same frames). The XRT dispatch floor is ~50 µs warm, ~4× slower cold
   ([baseline](baseline.md#npu)); for a socket-activated service the cold path is the one that matters.
 
+#### Measured: Rust reaches the NPU on this machine (2026-12-13)
+
+[`bench/npu-xrt/`](../bench/npu-xrt/) is a Rust binary (no crates) that calls a ~40-line C++ shim over `extern "C"`;
+the shim uses Arch's XRT 2.25 C++ API (`xrt::hw_context`, `xrt::module(xrt::elf)`, `xrt::ext::kernel`,
+`xrt::ext::bo`) to load AMD's `validate.xclbin` + `nop.elf` (from `xrt_smi_strx.a`, see [baseline](baseline.md#npu))
+and dispatch the no-op kernel. Normal user, power mode default, 10 000 runs after 3 warm-up runs, 4 runs of the test:
+
+| Measure | Result |
+|---|---|
+| device open + register xclbin + hw context + kernel | 180 ms first time, then 57–64 ms |
+| first 3 dispatches | 412–528 µs, then 111–222 µs |
+| dispatch round trip p50 | 69.9–73.8 µs |
+| p99 | 136–182 µs |
+| min / max | 60 µs / 556–897 µs |
+
+So the plumbing (Rust → XRT → amdxdna → NPU) works on Arch without the Ryzen AI SDK. The XRT C API only covers the
+old xclbin/PL kernels (no `hw_context`), so a C++ shim (or the `cxx` crate) is required either way. For face unlock
+the ~60 ms context setup must happen once per service start, not per frame; per frame the dispatch floor is ~70 µs.
+
+What runs on the NPU is the open question: this proves dispatch, not a CNN.
+
+#### How a Rust program can run a CNN on the XDNA2 NPU (survey 2026-12-13)
+
+| Path | Strix on Linux | Licence | From Rust | CNN end to end? | Verdict |
+|---|---|---|---|---|---|
+| **ONNX Runtime + Vitis AI EP** (Ryzen AI SDK 1.9) | yes (Linux support starts at Strix; "CNN models in INT8", BF16) ([Linux page](https://ryzenai.docs.amd.com/en/latest/linux.html)) | EP/compiler are AMD binaries | `ort` feature `vitis` + `load-dynamic` (`ep::Vitis`, since rc.6; the cached rc.9 has it) | yes, compiled at first session creation; cache via `cache_dir`/`cache_key`, EP-context ONNX dump avoids recompiling ([model run](https://ryzenai.docs.amd.com/en/latest/modelrun.html)) | **main path**; Ubuntu 24.04 + XRT 2.26 + Boost 1.74 + Python 3.12 only |
+| **mlir-aie / IRON + Peano** ([Xilinx/mlir-aie](https://github.com/Xilinx/mlir-aie), v1.5.0) | yes (AIE2P) | Apache-2.0 + LLVM exception | XRT C++ shim — **the path measured above** | hand-written per network; full MobileNet V3 int8 and YOLO26n examples run entirely on the NPU | **open fallback**: weeks of porting SFace/YuNet layer by layer, but no AMD binaries |
+| IREE + iree-amd-aie ([nod-ai](https://github.com/nod-ai/iree-amd-aie)) | `npu4` target exists | Apache-2.0 | IREE C runtime (`eerie` crate, experimental) | **no**: conv with padding / max-pool fail or crash ([#1421](https://github.com/nod-ai/iree-amd-aie/issues/1421), 2026-12-07) | not usable yet |
+| hrx-rs / ROCm HRX ([hrx-rs](https://github.com/zacharydenton/hrx-rs)) | Strix Halo NPU stated, Strix Point not | MIT / Apache | native crate | its SCRFD/ArcFace demos run on the **GPU** | watch |
+| burn / candle / tract | no NPU backend | — | — | — | no |
+| FastFlowLM / Lemonade | XDNA2 Linux | NPU kernels closed | — | LLM / VLM / audio only | no |
+
+Known problems on the main path:
+
+- XRT: the SDK expects AMD's XRT 2.26.89 under `/opt/xilinx/xrt`; with a distro XRT in `/usr/lib` the Vitis AI stack
+  failed with "unsupported data type 1" ([amd/LIRA#12](https://github.com/amd/LIRA/issues/12)). Arch has 2.25 in `/usr`.
+- Compiled caches are tied to the EP and driver versions: every XRT / SDK upgrade means recompiling (a fresh YOLOv8
+  compile took ~29 min; cached session + first run 409–666 ms) ([RyzenAI-SW#369](https://github.com/amd/RyzenAI-SW/issues/369)).
+- Same issue: the EP **silently returns wrong values for many multi-output graphs** (still open). SFace has one output;
+  YuNet has several heads, so its NPU output must be checked against CPU, or export one fused output and run the heads
+  on the CPU.
+- No published Linux latency for a small CNN on the Strix NPU anywhere; we have to measure it.
+
+Plan, in order (each download needs a yes, list in [npu-onnx.md](npu-onnx.md)):
+
+1. **SDK in an Ubuntu 24.04 container** with `/dev/accel/accel0` passed through and AMD's XRT 2.26 userspace inside:
+   quantise SFace (and YuNet) with Quark on IR frames, compile with the Vitis AI EP, dump EP-context models, and
+   measure there first (Python is fine for this step). This answers "does SFace run fully on the NPU and how fast",
+   independent of Arch.
+2. **Rust in the same container**: `ort` (`vitis`, `load-dynamic`, `api-NN` matching the SDK's ORT) loading the SDK's
+   `libonnxruntime.so` and the EP-context model; compare p50/p99 and embeddings with CPU.
+3. **On the host**: try the SDK runtime libraries against Arch's XRT (likely to fail, see above); if they fail, the
+   g14d face service runs inside a minimal container/`systemd-nspawn` image with AMD's XRT, or we take the mlir-aie
+   route, which the measurement above shows already works on the host.
+
 ### Howdy (design reference, not code)
 
 From the source ([config.ini](https://raw.githubusercontent.com/boltgolt/howdy/master/howdy/src/config.ini),

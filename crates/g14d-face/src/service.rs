@@ -46,7 +46,28 @@ pub struct Core {
     pub cfg: Config,
     /// The recognizer, loaded on demand; holding this lock also means owning the camera.
     busy: Mutex<Option<Loaded>>,
+    /// The last attempts (newest last), in memory only: what the settings page shows as "Recent".
+    recent: Mutex<std::collections::VecDeque<Attempt>>,
 }
+
+/// One face attempt, for the settings page.
+#[derive(Debug, Clone)]
+pub struct Attempt {
+    pub uid: u32,
+    /// PAM service (`sudo`, `polkit-1`, `greetd`), `lock-screen` or `test`.
+    pub service: String,
+    /// Unix seconds.
+    pub at: u64,
+    pub matched: bool,
+    /// Best similarity seen (0 when no face was seen).
+    pub score: f64,
+    /// Matching face id, or the reason when nothing was tried ("no face seen", "the camera is busy").
+    pub detail: String,
+    pub elapsed_ms: u32,
+}
+
+/// Attempts kept per service run.
+const RECENT: usize = 64;
 
 /// What the settings page shows.
 pub struct Status {
@@ -69,6 +90,7 @@ impl Core {
             store: Store::open(&cfg.state_dir)?,
             cfg,
             busy: Mutex::new(None),
+            recent: Mutex::new(Default::default()),
         })
     }
 
@@ -164,6 +186,37 @@ impl Core {
     }
 
     /// One authentication attempt for `uid`, at most `timeout`. `info` gets text to show the user.
+    /// Remember an attempt for [`Self::recent`].
+    pub fn record(&self, uid: u32, service: &str, out: &Outcome, elapsed: Duration) {
+        let (matched, score, detail) = match out {
+            Outcome::Match { score, model } => (true, *score as f64, model.clone()),
+            Outcome::NoMatch { score } => (false, *score as f64, String::new()),
+            Outcome::Unavail(r) => (false, 0.0, r.clone()),
+        };
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut r = self.recent.lock().unwrap();
+        if r.len() == RECENT {
+            r.pop_front();
+        }
+        r.push_back(Attempt {
+            uid,
+            service: service.into(),
+            at,
+            matched,
+            score,
+            detail,
+            elapsed_ms: elapsed.as_millis().min(u32::MAX as u128) as u32,
+        });
+    }
+
+    /// `uid`'s attempts since the service started, newest first.
+    pub fn recent(&self, uid: u32) -> Vec<Attempt> {
+        let r = self.recent.lock().unwrap();
+        r.iter().rev().filter(|a| a.uid == uid).cloned().collect()
+    }
+
     pub fn authenticate(&self, uid: u32, timeout: Duration, info: &mut dyn FnMut(&str)) -> Outcome {
         let deadline = Instant::now() + timeout;
         let models = match self.store.models(uid) {

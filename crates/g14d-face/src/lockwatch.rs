@@ -314,6 +314,7 @@ fn attempts(
                 "lock screen: {t:?} → uid {uid}: {out:?} in {} ms",
                 t0.elapsed().as_millis()
             ));
+            core.record(uid, "lock-screen", &out, t0.elapsed());
             if let Outcome::Match { .. } = out {
                 let r = zbus::block_on(conn.call_method(
                     Some(LOGIND),

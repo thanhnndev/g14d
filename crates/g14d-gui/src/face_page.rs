@@ -8,15 +8,15 @@ use std::time::Instant;
 use iced::mouse::Cursor;
 use iced::widget::canvas::{self, Frame as Pen, Geometry, Path, Stroke};
 use iced::widget::{
-    Canvas, Column, button, column, container, image, progress_bar, row, slider, stack, text,
-    text_input, toggler,
+    Canvas, Column, Row, button, column, container, image, progress_bar, row, slider, space, stack,
+    text, text_input, toggler,
 };
-use iced::{Border, Element, Fill, Font, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Border, Element, Fill, FillPortion, Font, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use super::{App, Message, Page};
 use crate::ui;
 use g14d_gui::dbus::Unavailable;
-use g14d_gui::face::{self as face, FaceCall, FaceState, Frame, Settings, Target, TestResult};
+use g14d_gui::face::{self as face, FaceCall, FaceState, Frame, Settings, Target};
 use g14d_gui::keyring::{self, DisableError};
 use iced::Task;
 
@@ -114,258 +114,592 @@ impl App {
             Some(Err(why)) => return unavailable(why),
             Some(Ok(s)) => s,
         };
-        if let Some(e) = &self.enroll {
+        if let Some(e) = &self.enroll
+            && !e.preview
+        {
             return enrolling(e, s);
         }
-        column![
-            self.face_status(s),
-            self.faces(s),
-            self.targets(),
-            self.keyring_section(s).unwrap_or_else(|| column![].into()),
-            self.recognition(s),
-            ui::section(
-                "Good to know",
-                None,
-                column![
-                    ui::note("Your password always works too: face unlock only goes first."),
-                    ui::note(
-                        "It does not work over SSH, with the lid closed, or while another app uses the camera."
-                    ),
-                    ui::note(
-                        "It is a convenience, weaker than a password: there is no check yet that the face is a live person."
-                    ),
-                    ui::note("Only numbers describing your face are stored, never pictures."),
-                ]
-                .spacing(6),
-            ),
+        let mut page = column![
+            status_chips(s),
+            row![
+                container(self.hero(s)).width(Fill),
+                container(self.targets(s)).width(380),
+            ]
+            .spacing(14),
         ]
-        .spacing(12)
+        .spacing(14);
+        if let Some(t) = self.pam_open {
+            page = page.push(self.pam_how(t));
+        }
+        page = page.push(
+            row![
+                container(self.faces(s)).width(FillPortion(5)),
+                container(recent(s)).width(FillPortion(4)),
+                container(self.quick_settings(s)).width(380),
+            ]
+            .spacing(14),
+        );
+        if self.face_advanced {
+            page = page.push(self.recognition(s));
+        }
+        if let Some(k) = self.keyring_section(s) {
+            page = page.push(k);
+        }
+        page.push(
+            column![
+                ui::note("Your password always works too: face unlock only goes first. It does not work over SSH, with the lid closed, or while another app uses the camera."),
+                ui::note("A convenience, weaker than a password: there is no check yet that the face is a live person. Only numbers describing your face are stored, never pictures."),
+            ]
+            .spacing(4),
+        )
         .into()
     }
 
-    fn face_status<'a>(&'a self, s: &'a FaceState) -> Element<'a, Message> {
-        let yes_no = |ok: bool, yes: &'a str, no: &'a str| -> Element<'a, Message> {
-            ui::status(ok, if ok { yes } else { no })
+    /// Camera picture (live during a check) and the similarity of the last check or test.
+    fn hero<'a>(&'a self, s: &'a FaceState) -> Element<'a, Message> {
+        let needs = s.settings.as_ref().map_or(0.5, |x| x.threshold);
+        let live = self.enroll.as_ref().filter(|e| e.preview);
+        let camera: Element<'_, Message> = match live {
+            Some(e) => picture(e),
+            None => container(
+                column![
+                    ui::label("Camera off"),
+                    ui::note("Check camera shows what the IR camera sees and the live match. Nothing is saved."),
+                ]
+                .spacing(8)
+                .align_x(iced::Center),
+            )
+            .padding(30)
+            .width(PICTURE.width)
+            .height(PICTURE.height)
+            .center_x(PICTURE.width)
+            .center_y(PICTURE.height)
+            .style(|_| container::Style {
+                background: Some(ui::BG.into()),
+                ..container::Style::default()
+            })
+            .into(),
         };
-        let backend = match s.backend.to_ascii_lowercase().as_str() {
-            "" => "loads when needed (about a second)".to_string(),
-            "busy" => "in use right now".to_string(),
-            b => format!("ready on the {}", b.to_ascii_uppercase()),
-        };
-        let mut body = Column::new()
-            .spacing(8)
-            .push(ui::fact(
-                "IR camera",
-                yes_no(s.camera, "found", "not found"),
-            ))
-            .push(ui::fact(
-                "Recognition runs on",
-                ui::value(if s.npu {
-                    "NPU"
-                } else {
-                    "CPU (NPU not available)"
-                }),
-            ))
-            .push(ui::fact("Recognizer", ui::value(backend)))
-            .push(ui::fact(
-                "Models",
-                yes_no(s.models_ok, "installed", "missing or damaged"),
-            ));
-        if let Some(t) = &s.settings {
-            body = body.push(ui::fact(
-                "A match needs",
-                ui::value(format!(
-                    "{:.2} similarity ({}), looking for {:.1} s",
-                    t.threshold,
-                    strictness(t.threshold),
-                    f64::from(t.timeout_ms) / 1000.0
+        // (score, matched, face name, took) from the live check, else the last test
+        let reading: Option<(f64, bool, String, String)> = match live {
+            Some(e) => e.frame.as_ref().and_then(|f| f.score).map(|sc| {
+                let name = e
+                    .hint
+                    .strip_prefix("Matches ")
+                    .map(|m| {
+                        m.rsplit_once(' ')
+                            .map_or(m, |(n, _)| n)
+                            .trim_matches(|c| c == '"' || c == '\u{201c}' || c == '\u{201d}')
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                (sc, sc >= needs, name, format!("{} pictures", e.frames))
+            }),
+            None => match &self.face_test {
+                Some(Ok(r)) => Some((
+                    r.score,
+                    r.matched,
+                    model_name(s, &r.model).to_string(),
+                    format!("{:.2} s", f64::from(r.elapsed_ms) / 1000.0),
                 )),
-            ));
+                _ => None,
+            },
+        };
+        let mut side = Column::new().spacing(10).width(Fill).push(ui::label("Similarity"));
+        match &reading {
+            Some((score, matched, name, _)) => {
+                side = side.push(
+                    row![
+                        ui::big(format!("{score:.2}"), 56),
+                        text("/ 1").size(20).font(ui::BOLD).color(ui::MUTED)
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Bottom),
+                );
+                side = side.push(if *matched {
+                    row![
+                        text("Match").size(16).font(ui::BOLD).color(ui::OK),
+                        text(if name.is_empty() { String::new() } else { format!("· {name}") }).size(16),
+                    ]
+                    .spacing(6)
+                } else {
+                    row![text("No match").size(16).font(ui::BOLD).color(ui::WARN)]
+                });
+            }
+            None => {
+                side = side
+                    .push(ui::big("—", 56).color(ui::FAINT))
+                    .push(ui::note("Test once, or check the camera, to see how well your face matches."));
+            }
         }
+        side = side.push(stripes(reading.as_ref().map_or(0.0, |r| r.0), needs)).push(row![
+            ui::note("0"),
+            space::horizontal(),
+            text(format!("needs {needs:.2}")).size(12),
+            space::horizontal(),
+            ui::note("1"),
+        ]);
+        if let Some(e) = live
+            && !e.hint.is_empty()
+            && !e.hint.starts_with("Matches ")
+        {
+            side = side.push(text(e.hint.as_str()).size(13).color(ui::WARN));
+        }
+        match &self.face_test {
+            Some(Err(e)) if live.is_none() => side = side.push(text(e.as_str()).size(13).color(ui::BAD)),
+            _ => {}
+        }
+        let fact = |k: &'a str, v: String| column![ui::label(k), ui::big(v, 20)].spacing(6);
+        side = side.push(
+            row![
+                fact(
+                    if live.is_some() { "Seen" } else { "Time" },
+                    reading.as_ref().map_or("—".into(), |r| r.3.clone())
+                ),
+                fact("On", if s.npu { "NPU".into() } else { "CPU".into() }),
+                fact("Faces", s.models.len().to_string()),
+            ]
+            .spacing(30),
+        );
+        let check = match live {
+            Some(e) if !e.finished => ui::primary("Stop", Message::EnrollCancel),
+            Some(_) => ui::primary("Check again", Message::FacePreview),
+            None => ui::primary("Check camera", Message::FacePreview),
+        };
         let test: Element<'_, Message> = if self.face_testing {
             ui::note("Look at the screen…").into()
+        } else if live.is_some_and(|e| e.finished) {
+            ui::secondary("Close", Message::EnrollCancel)
         } else {
             ui::secondary(
-                "Test recognition",
-                Message::FaceCall(FaceCall::Test(
-                    s.settings.as_ref().map_or(2500, |x| x.timeout_ms),
-                )),
+                "Test once",
+                Message::FaceCall(FaceCall::Test(s.settings.as_ref().map_or(2500, |x| x.timeout_ms))),
             )
         };
-        body = body.push(
-            row![
-                ui::secondary("Check camera", Message::FacePreview),
-                test,
-                ui::note(
-                    "Check camera shows what the camera sees and the live match. Nothing is saved."
+        side = side.push(row![check, test].spacing(10).align_y(iced::Center));
+        ui::card(row![camera, side].spacing(24))
+    }
+
+    /// Where face unlock is used: one tile each; a tile opens how to turn it on or off.
+    fn targets<'a>(&'a self, s: &'a FaceState) -> Element<'a, Message> {
+        let mut body = Column::new().spacing(8).push(ui::label("Use face unlock for"));
+        for t in Target::ALL {
+            let on = self.pam.get(&t).copied().unwrap_or(false);
+            let lock_off = t == Target::LockScreen
+                && s.settings.as_ref().and_then(|x| x.lock_screen) == Some(false);
+            let (title, what, icon) = match t {
+                Target::Sudo => ("sudo", "Commands in a terminal", Icon::Terminal),
+                Target::Polkit => ("Admin prompts", "Password windows (polkit)", Icon::Shield),
+                Target::LockScreen => (
+                    "Lock screen",
+                    if lock_off { "Only after typing (unlock on sight is off)" } else { "Unlocks when you touch a key" },
+                    Icon::Lock,
                 ),
+                Target::Greeter => ("Login after boot", "Also opens the keyring", Icon::Power),
+            };
+            let tile = row![
+                icon_box(icon, on),
+                column![text(title).size(15).font(ui::BOLD), ui::note(what)].spacing(2),
+                space::horizontal(),
+                ui::badge(on, if on { "ON" } else { "OFF" }),
+                text(if self.pam_open == Some(t) { "⌄" } else { "›" }).size(16).color(ui::FAINT),
             ]
-            .spacing(14)
-            .align_y(iced::Center),
-        );
-        match &self.face_test {
-            Some(Err(e)) => body = body.push(text(e.as_str()).size(13).color(ui::BAD)),
-            Some(Ok(r)) => body = body.push(test_result(r, s)),
-            None => {}
+            .spacing(12)
+            .align_y(iced::Center);
+            body = body.push(ui::tile(
+                button(tile)
+                    .padding(0)
+                    .width(Fill)
+                    .on_press(Message::PamToggle(t))
+                    .style(|_, _| button::Style {
+                        text_color: ui::TEXT,
+                        ..button::Style::default()
+                    }),
+                false,
+            ));
         }
-        if self.face_history.len() > 1 {
-            let mut past = Column::new().spacing(2).push(ui::label("Earlier tests"));
-            for r in self.face_history.iter().rev().skip(1).take(4) {
-                past = past.push(ui::note(summary(r, s)));
-            }
-            body = body.push(past);
-        }
-        let version = ui::note(if s.version.is_empty() {
-            String::new()
+        body = body.push(ui::note("Open a row to see how to turn it on or off. g14d never edits /etc/pam.d itself."));
+        ui::card(body)
+    }
+
+    /// How to turn target `t` on or off (lines to run as root).
+    fn pam_how(&self, t: Target) -> Element<'_, Message> {
+        let on = self.pam.get(&t).copied().unwrap_or(false);
+        let how = if on {
+            format!(
+                "# Remove the line with {} from {}",
+                g14d_gui::face::MODULE,
+                t.active_file().unwrap_or_else(|| t.file())
+            )
         } else {
-            format!("g14d-faced {}", s.version)
-        });
-        ui::section("Status", Some(version.into()), body)
+            t.instructions()
+        };
+        let mut block = Column::new()
+            .spacing(10)
+            .push(
+                row![
+                    ui::label(format!(
+                        "{} {} · {}",
+                        if on { "Turn off" } else { "Turn on" },
+                        t.name(),
+                        t.active_file().unwrap_or_else(|| t.file())
+                    )),
+                    space::horizontal(),
+                    ui::link("Copy", Message::Copy(how.clone())),
+                    ui::link("Close", Message::PamToggle(t)),
+                ]
+                .spacing(16),
+            )
+            .push(
+                container(text(how).size(12).font(Font::MONOSPACE))
+                    .padding(12)
+                    .width(Fill)
+                    .style(|_| container::Style {
+                        background: Some(ui::BG.into()),
+                        ..container::Style::default()
+                    }),
+            );
+        if t == Target::Greeter && !on {
+            block = block.push(ui::note(
+                "Login also needs a one-time keyring setup, so a face login can open your saved passwords.",
+            ));
+        }
+        block = block.push(ui::note("Run these as root. The page reads the files back to show what is on."));
+        ui::card(block)
     }
 
     fn faces<'a>(&'a self, s: &'a FaceState) -> Element<'a, Message> {
-        let mut body = Column::new().spacing(6);
-        if s.models.is_empty() {
-            body = body.push(text("No face added yet.").size(13));
-        }
+        let mut cards = Row::new().spacing(10);
         for m in &s.models {
-            let line: Element<'_, Message> = match &self.face_rename {
-                Some((id, name)) if *id == m.id => row![
+            let last = s.recent.iter().find(|a| a.matched && a.detail == m.id);
+            let body: Element<'_, Message> = match &self.face_rename {
+                Some((id, name)) if *id == m.id => column![
                     text_input("Name", name)
                         .size(13)
                         .on_input(Message::RenameText)
                         .on_submit(Message::RenameCommit),
-                    ui::secondary("Save", Message::RenameCommit),
-                    ui::link("Cancel", Message::RenameCancel),
+                    row![
+                        ui::link("Save", Message::RenameCommit),
+                        ui::link("Cancel", Message::RenameCancel)
+                    ]
+                    .spacing(14),
                 ]
-                .spacing(10)
-                .align_y(iced::Center)
+                .spacing(8)
                 .into(),
                 _ => {
-                    let remove: Element<'_, Message> =
-                        if self.face_remove.as_deref() == Some(m.id.as_str()) {
-                            ui::secondary(
-                                "Remove for good",
-                                Message::FaceCall(FaceCall::Remove(m.id.clone())),
-                            )
-                        } else {
-                            ui::link("Remove", Message::RemoveAsk(m.id.clone()))
-                        };
-                    row![
-                        column![
-                            text(m.name.as_str()).size(13),
-                            ui::note(format!("Added {}", date(m.created)))
-                        ]
-                        .spacing(2)
-                        .width(Fill),
-                        ui::link("Rename", Message::RenameStart(m.id.clone(), m.name.clone())),
-                        remove,
+                    let remove: Element<'_, Message> = if self.face_remove.as_deref() == Some(m.id.as_str()) {
+                        ui::link("Remove for good", Message::FaceCall(FaceCall::Remove(m.id.clone())))
+                    } else {
+                        ui::link("Remove", Message::RemoveAsk(m.id.clone()))
+                    };
+                    column![
+                        icon_box(Icon::Person, false),
+                        text(m.name.as_str()).size(15).font(ui::BOLD),
+                        ui::note(format!("Added {}", short_date(m.created))),
+                        ui::note(last.map_or("No match yet".into(), |a| format!("Last match {:.2}", a.score))),
+                        row![ui::link("Rename", Message::RenameStart(m.id.clone(), m.name.clone())), remove].spacing(14),
                     ]
-                    .spacing(16)
-                    .align_y(iced::Center)
+                    .spacing(5)
                     .into()
                 }
             };
-            body = body.push(container(line).padding([8, 10]).width(Fill).style(|_| {
-                container::Style {
-                    background: Some(ui::RAISED.into()),
-                    border: Border {
-                        radius: 8.0.into(),
-                        ..Border::default()
-                    },
-                    ..container::Style::default()
-                }
-            }));
+            cards = cards.push(container(ui::tile(body, false)).width(Fill));
         }
-        let add: Element<'_, Message> = if s.models.len() < MAX_FACES {
-            ui::secondary("Add a face", Message::EnrollOpen)
-        } else {
-            ui::note(format!(
-                "{MAX_FACES} faces is the most; remove one to add another."
-            ))
-            .into()
-        };
-        body = body.push(add);
-        body = body.push(ui::note(
-            "Add a second face for how you often look different, for example with glasses.",
-        ));
-        ui::section(
-            "Faces",
-            Some(ui::note(format!("{} of {MAX_FACES}", s.models.len())).into()),
-            body,
+        if s.models.len() < MAX_FACES {
+            cards = cards.push(
+                button(
+                    column![
+                        text("+").size(28).color(ui::ACCENT),
+                        text("Add a face").size(14),
+                        ui::note("10 s at the camera"),
+                    ]
+                    .spacing(4)
+                    .align_x(iced::Center),
+                )
+                .width(Fill)
+                .height(150)
+                .padding(10)
+                .on_press(Message::EnrollOpen)
+                .style(|_, status| button::Style {
+                    background: matches!(status, button::Status::Hovered).then_some(ui::RAISED.into()),
+                    text_color: ui::TEXT,
+                    border: Border { color: ui::LINE, width: 1.5, radius: 0.0.into() },
+                    ..button::Style::default()
+                }),
+            );
+        }
+        ui::card(
+            column![
+                row![ui::label("Faces"), space::horizontal(), ui::label(format!("{} of {MAX_FACES}", s.models.len()))],
+                cards.align_y(iced::Top),
+            ]
+            .spacing(14),
         )
     }
 
-    fn targets(&self) -> Element<'_, Message> {
-        let mut body = Column::new().spacing(6);
-        for t in Target::ALL {
-            let on = self.pam.get(&t).copied().unwrap_or(false);
-            let open = self.pam_open == Some(t);
-            body = body.push(
-                row![
-                    column![
-                        text(t.name()).size(13),
-                        ui::note(format!(
-                            "{} · {}",
-                            what_it_covers(t),
-                            t.active_file()
-                                .unwrap_or_else(|| format!("no PAM file for {}", t.service()))
-                        )),
-                    ]
-                    .spacing(2)
-                    .width(Fill),
-                    ui::status(on, if on { "On" } else { "Off" }),
-                    ui::link(
-                        if open {
-                            "Hide"
-                        } else if on {
-                            "How to turn off"
-                        } else {
-                            "How to turn on"
-                        },
-                        Message::PamToggle(t)
-                    ),
-                ]
-                .spacing(16)
-                .align_y(iced::Center),
-            );
-            if open {
-                let how = if on {
-                    format!(
-                        "# Remove the line with {} from {}",
-                        g14d_gui::face::MODULE,
-                        t.active_file().unwrap_or_else(|| t.file())
-                    )
-                } else {
-                    t.instructions()
-                };
-                let mut block = Column::new()
-                    .spacing(8)
-                    .push(text(how.clone()).size(12).font(Font::MONOSPACE));
-                if t == Target::Greeter && !on {
-                    block = block.push(ui::note(
-                        "Login also needs a one-time keyring setup, so a face login can open your saved passwords.",
-                    ));
-                }
-                block = block.push(ui::link("Copy", Message::Copy(how)));
-                body = body.push(container(block).padding(10).width(Fill).style(|_| {
-                    container::Style {
-                        background: Some(ui::BG.into()),
-                        border: Border {
-                            radius: 8.0.into(),
-                            ..Border::default()
-                        },
-                        ..container::Style::default()
-                    }
-                }));
-            }
+    /// Strictness, how long to look, unlock on sight; "More" opens the sliders.
+    fn quick_settings<'a>(&'a self, s: &'a FaceState) -> Element<'a, Message> {
+        let Some(v) = s.settings.clone() else {
+            return ui::card(ui::note("The service did not report its settings."));
+        };
+        let set = |k: &'a str, d: String, ctl: Element<'a, Message>| -> Element<'a, Message> {
+            row![column![text(k).size(14), ui::note(d)].spacing(2).width(Fill), ctl]
+                .spacing(10)
+                .align_y(iced::Center)
+                .into()
+        };
+        let strict = {
+            let v = v.clone();
+            let near = [0.40, 0.50, 0.60]
+                .into_iter()
+                .min_by(|a, b| (a - v.threshold).abs().total_cmp(&(b - v.threshold).abs()));
+            container(ui::segmented(
+                [(0.40, "Relaxed".to_string()), (0.50, "Balanced".into()), (0.60, "Strict".into())],
+                near.filter(|n| (n - v.threshold).abs() < 0.005),
+                move |t| Message::FaceSettings(Settings { threshold: t, ..v.clone() }),
+            ))
+            .width(220)
+        };
+        let look = {
+            let v = v.clone();
+            container(ui::segmented(
+                [(1500u32, "1.5 s".to_string()), (2500, "2.5 s".into()), (4000, "4 s".into())],
+                Some(v.timeout_ms),
+                move |ms| Message::FaceSettings(Settings { timeout_ms: ms, ..v.clone() }),
+            ))
+            .width(170)
+        };
+        let mut body = column![
+            set("Strictness", format!("Needs {:.2}", v.threshold), strict.into()),
+            set("Look for", "Then ask for the password".into(), look.into()),
+        ]
+        .spacing(14);
+        if let Some(on) = v.lock_screen {
+            let v2 = v.clone();
+            body = body.push(set(
+                "Unlock on sight",
+                "Locked screen: a key press looks for you".into(),
+                toggler(on)
+                    .on_toggle(move |on| Message::FaceSettings(Settings { lock_screen: Some(on), ..v2.clone() }))
+                    .into(),
+            ));
         }
-        body = body.push(ui::note(
-            "g14d never edits /etc/pam.d: run these as root yourself. This list reads the files back to show what is on.",
-        ));
-        ui::section("Use face unlock for", None, body)
+        body = body.push(row![
+            ui::note("Changes ask for an administrator password."),
+            space::horizontal(),
+            ui::link(if self.face_advanced { "Less" } else { "More" }, Message::FaceAdvanced),
+        ]);
+        ui::card(body)
     }
+}
 
+/// Chips along the top: what the service found.
+fn status_chips(s: &FaceState) -> Element<'_, Message> {
+    let chip = |ok: bool, words: String| -> Element<'_, Message> {
+        ui::plate(
+            row![
+                text("●").size(10).color(if ok { ui::OK } else { ui::BAD }),
+                text(words).size(13).color(ui::TEXT)
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
+            ui::CARD,
+            iced::Color::TRANSPARENT,
+            8.0,
+            [8, 14],
+        )
+    };
+    let backend = match s.backend.to_ascii_lowercase().as_str() {
+        "" => "loads when needed".to_string(),
+        "busy" => "in use".to_string(),
+        _ => "ready".to_string(),
+    };
+    let mut r = Row::new()
+        .spacing(8)
+        .push(container(chip(s.npu, if s.npu { format!("NPU · {backend}") } else { "CPU (no NPU)".into() })).width(Length::Shrink))
+        .push(container(chip(s.camera, if s.camera { "IR camera".into() } else { "No IR camera".into() })).width(Length::Shrink))
+        .push(container(chip(s.models_ok, if s.models_ok { "Models".into() } else { "Models missing".into() })).width(Length::Shrink));
+    if let Some(k) = s.keyring {
+        r = r.push(container(chip(k, if k { "Keyring on face".into() } else { "Keyring on password".into() })).width(Length::Shrink));
+    }
+    if !s.version.is_empty() {
+        r = r.push(space::horizontal()).push(ui::note(format!("g14d-faced {}", s.version)));
+    }
+    r.align_y(iced::Center).into()
+}
+
+/// The last attempts the service saw.
+fn recent(s: &FaceState) -> Element<'_, Message> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut body = Column::new().spacing(0).push(ui::label("Recent"));
+    if s.recent.is_empty() {
+        body = body.push(container(ui::note("No attempts since the service started.")).padding([12, 0]));
+    }
+    for a in s.recent.iter().take(5) {
+        let result: Element<'_, Message> = if a.matched {
+            text(format!("{:.2} s", f64::from(a.elapsed_ms) / 1000.0)).size(13).font(ui::BOLD).color(ui::OK).into()
+        } else if a.score > 0.0 {
+            ui::note("password").into()
+        } else {
+            ui::note(if a.detail.is_empty() { "no face" } else { a.detail.as_str() }).into()
+        };
+        body = body.push(ui::rule()).push(
+            row![
+                text(a.what()).size(13).width(Fill),
+                ui::note(ago(now, a.at)).width(64),
+                text(if a.score > 0.0 { format!("{:.2}", a.score) } else { "—".into() })
+                    .size(13)
+                    .color(if a.matched { ui::TEXT } else { ui::WARN })
+                    .width(40),
+                container(result).width(76).align_x(iced::Right),
+            ]
+            .spacing(8)
+            .padding([9, 0])
+            .align_y(iced::Center),
+        );
+    }
+    ui::card(body)
+}
+
+/// "now", "5 min", "2 h", "3 d".
+fn ago(now: u64, at: u64) -> String {
+    let d = now.saturating_sub(at);
+    match d {
+        0..60 => "now".into(),
+        60..3600 => format!("{} min", d / 60),
+        3600..86_400 => format!("{} h", d / 3600),
+        _ => format!("{} d", d / 86_400),
+    }
+}
+
+/// "11 Dec" (UTC).
+fn short_date(unix: u64) -> String {
+    let d = date(unix);
+    let (m, day) = (&d[5..7], d[8..10].trim_start_matches('0'));
+    let name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        [m.parse::<usize>().unwrap_or(1).clamp(1, 12) - 1];
+    format!("{day} {name}")
+}
+
+/// A striped 0–1 meter of `score`, with a white tick where `threshold` is.
+fn stripes<'a>(score: f64, threshold: f64) -> Element<'a, Message> {
+    Canvas::new(Stripes { score, threshold }).width(Fill).height(22).into()
+}
+
+struct Stripes {
+    score: f64,
+    threshold: f64,
+}
+
+impl<M> canvas::Program<M> for Stripes {
+    type State = ();
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let mut pen = Pen::new(renderer, bounds.size());
+        let (w, n, gap, skew, y0, h) = (bounds.width, 22usize, 4.0f32, 5.0f32, 5.0f32, 12.0f32);
+        let seg = (w - skew - gap * (n as f32 - 1.0)) / n as f32;
+        let filled = (self.score.clamp(0.0, 1.0) * n as f64).round() as usize;
+        for i in 0..n {
+            let x = i as f32 * (seg + gap);
+            let p = Path::new(|b| {
+                b.move_to(Point::new(x + skew, y0));
+                b.line_to(Point::new(x + skew + seg, y0));
+                b.line_to(Point::new(x + seg, y0 + h));
+                b.line_to(Point::new(x, y0 + h));
+                b.close();
+            });
+            pen.fill(&p, if i < filled { ui::ACCENT } else { ui::RAISED });
+        }
+        let t = (self.threshold.clamp(0.0, 1.0) as f32) * (w - skew) + skew / 2.0;
+        pen.stroke(
+            &Path::line(Point::new(t, 0.0), Point::new(t, bounds.height)),
+            Stroke::default().with_color(ui::TEXT).with_width(2.0),
+        );
+        vec![pen.into_geometry()]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Icon {
+    Terminal,
+    Shield,
+    Lock,
+    Power,
+    Person,
+}
+
+/// A square icon box: red when `on`.
+fn icon_box<'a>(icon: Icon, on: bool) -> Element<'a, Message> {
+    container(Canvas::new(IconArt(icon)).width(18).height(18))
+        .padding(8)
+        .style(move |_| container::Style {
+            background: Some(if on { ui::ACCENT } else { ui::LINE }.into()),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+struct IconArt(Icon);
+
+impl<M> canvas::Program<M> for IconArt {
+    type State = ();
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<Geometry> {
+        let mut pen = Pen::new(renderer, bounds.size());
+        let k = bounds.width / 24.0;
+        let p = |x: f32, y: f32| Point::new(x * k, y * k);
+        let st = Stroke::default().with_color(ui::TEXT).with_width(1.8);
+        let path = Path::new(|b| match self.0 {
+            Icon::Terminal => {
+                b.move_to(p(4.0, 6.0));
+                b.line_to(p(10.0, 12.0));
+                b.line_to(p(4.0, 18.0));
+                b.move_to(p(12.0, 18.0));
+                b.line_to(p(20.0, 18.0));
+            }
+            Icon::Shield => {
+                b.move_to(p(12.0, 3.0));
+                b.line_to(p(19.0, 6.0));
+                b.line_to(p(19.0, 12.0));
+                b.quadratic_curve_to(p(19.0, 18.0), p(12.0, 21.0));
+                b.quadratic_curve_to(p(5.0, 18.0), p(5.0, 12.0));
+                b.line_to(p(5.0, 6.0));
+                b.close();
+            }
+            Icon::Lock => {
+                b.rectangle(p(5.0, 11.0), Size::new(14.0 * k, 10.0 * k));
+                b.move_to(p(8.0, 11.0));
+                b.line_to(p(8.0, 8.0));
+                b.arc(canvas::path::Arc {
+                    center: p(12.0, 8.0),
+                    radius: 4.0 * k,
+                    start_angle: iced::Radians(std::f32::consts::PI),
+                    end_angle: iced::Radians(2.0 * std::f32::consts::PI),
+                });
+                b.line_to(p(16.0, 11.0));
+            }
+            Icon::Power => {
+                b.move_to(p(12.0, 3.0));
+                b.line_to(p(12.0, 12.0));
+                b.arc(canvas::path::Arc {
+                    center: p(12.0, 13.0),
+                    radius: 8.0 * k,
+                    start_angle: iced::Radians(-1.0),
+                    end_angle: iced::Radians(std::f32::consts::PI + 1.0),
+                });
+            }
+            Icon::Person => {
+                b.circle(p(12.0, 9.0), 4.0 * k);
+                b.move_to(p(4.0, 21.0));
+                b.quadratic_curve_to(p(12.0, 11.0), p(20.0, 21.0));
+            }
+        });
+        pen.stroke(&path, st);
+        vec![pen.into_geometry()]
+    }
+}
+
+impl App {
     fn recognition<'a>(&'a self, s: &'a FaceState) -> Element<'a, Message> {
         let Some(saved) = &s.settings else {
             return ui::section(
@@ -481,14 +815,6 @@ impl App {
     }
 }
 
-fn what_it_covers(t: Target) -> &'static str {
-    match t {
-        Target::Sudo => "commands run as root in a terminal",
-        Target::Polkit => "password windows for system changes",
-        Target::LockScreen => "the Noctalia lock screen",
-        Target::Greeter => "signing in after boot",
-    }
-}
 
 fn model_name<'a>(s: &'a FaceState, id: &'a str) -> &'a str {
     s.models
@@ -497,45 +823,7 @@ fn model_name<'a>(s: &'a FaceState, id: &'a str) -> &'a str {
         .map_or(id, |m| m.name.as_str())
 }
 
-fn summary(r: &TestResult, s: &FaceState) -> String {
-    let took = format!("{:.2} s", f64::from(r.elapsed_ms) / 1000.0);
-    if r.matched {
-        format!(
-            "Recognised \u{201c}{}\u{201d} · {:.2} · {took}",
-            model_name(s, &r.model),
-            r.score
-        )
-    } else {
-        format!("Not recognised · best {:.2} · {took}", r.score)
-    }
-}
 
-/// The last test: what it found, a meter of the score against the threshold, and what to make of it.
-fn test_result<'a>(r: &TestResult, s: &'a FaceState) -> Element<'a, Message> {
-    let needs = s.settings.as_ref().map_or(0.5, |x| x.threshold);
-    let margin = r.score - needs;
-    let advice = if r.matched && margin >= 0.15 {
-        "A clear match."
-    } else if r.matched {
-        "Only just above what a match needs: add a face for this light or pose so it works every time."
-    } else if margin > -0.12 {
-        "Close, but not enough: add a face for how you look right now, or make matching more lenient."
-    } else {
-        "Far from a match: use Check camera to see whether the camera sees your whole face."
-    };
-    column![
-        text(summary(r, s))
-            .size(13)
-            .color(if r.matched { ui::OK } else { ui::WARN }),
-        meter(r.score, needs),
-        ui::note(format!(
-            "Similarity {:.2}; a match needs {needs:.2} (the white line). {advice}",
-            r.score
-        )),
-    ]
-    .spacing(6)
-    .into()
-}
 
 /// A 0–1 bar of `score` with a tick where `threshold` is.
 fn meter<'a>(score: f64, threshold: f64) -> Element<'a, Message> {
@@ -604,14 +892,21 @@ impl<M> canvas::Program<M> for FaceBox {
         if let Some([x, y, w, h]) = self.face {
             let sx = bounds.width / self.size.0.max(1) as f32;
             let sy = bounds.height / self.size.1.max(1) as f32;
+            // corner brackets, red (amber while the face is too small)
+            let (x0, y0) = (x as f32 * sx, y as f32 * sy);
+            let (x1, y1) = (x0 + w as f32 * sx, y0 + h as f32 * sy);
+            let c = ((x1 - x0).min(y1 - y0) * 0.22).max(8.0);
+            let br = Path::new(|b| {
+                for (px, py, dx, dy) in [(x0, y0, 1.0, 1.0), (x1, y0, -1.0, 1.0), (x0, y1, 1.0, -1.0), (x1, y1, -1.0, -1.0)] {
+                    b.move_to(Point::new(px + dx * c, py));
+                    b.line_to(Point::new(px, py));
+                    b.line_to(Point::new(px, py + dy * c));
+                }
+            });
             pen.stroke(
-                &Path::rounded_rectangle(
-                    Point::new(x as f32 * sx, y as f32 * sy),
-                    Size::new(w as f32 * sx, h as f32 * sy),
-                    8.0.into(),
-                ),
+                &br,
                 Stroke::default()
-                    .with_color(if self.good { ui::OK } else { ui::WARN })
+                    .with_color(if self.good { ui::ACCENT } else { ui::WARN })
                     .with_width(2.5),
             );
         }

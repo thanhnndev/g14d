@@ -50,6 +50,8 @@ pub trait Face {
     #[zbus(allow_interactive_auth)]
     fn test(&self, timeout_ms: u32) -> zbus::Result<(bool, f64, String, u32)>;
     fn get_settings(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    /// (service, unix time, matched, score, face id or reason, elapsed ms), newest first.
+    fn recent_attempts(&self) -> zbus::Result<Vec<(String, u64, bool, f64, String, u32)>>;
     /// The login keyring's sealed password (the recovery key).
     #[zbus(allow_interactive_auth)]
     fn get_keyring_secret(&self) -> zbus::Result<Vec<u8>>;
@@ -92,6 +94,34 @@ pub struct FaceState {
     pub keyring: Option<bool>,
     pub models: Vec<Model>,
     pub settings: Option<Settings>,
+    /// Face attempts since the service started, newest first (empty from an older service).
+    pub recent: Vec<Attempt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attempt {
+    /// PAM service (`sudo`, `polkit-1`, `greetd`), `lock-screen` or `test`.
+    pub service: String,
+    pub at: u64,
+    pub matched: bool,
+    pub score: f64,
+    /// Face id when it matched, else why nothing was tried (may be empty).
+    pub detail: String,
+    pub elapsed_ms: u32,
+}
+
+impl Attempt {
+    /// What the attempt was for, in words.
+    pub fn what(&self) -> &str {
+        match self.service.as_str() {
+            "sudo" => "sudo",
+            "polkit-1" => "Admin prompt",
+            "greetd" | "login" => "Login",
+            "lock-screen" => "Lock screen",
+            "test" => "Test",
+            s => s,
+        }
+    }
 }
 
 fn get<T>(map: &HashMap<String, OwnedValue>, key: &str) -> Option<T>
@@ -118,6 +148,20 @@ pub async fn load(conn: Connection) -> Result<FaceState, Unavailable> {
         warm_minutes: get(&s, "warm_minutes").unwrap_or(0),
         lock_screen: get(&s, "lock_screen"),
     });
+    let recent = f
+        .recent_attempts()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(service, at, matched, score, detail, elapsed_ms)| Attempt {
+            service,
+            at,
+            matched,
+            score,
+            detail,
+            elapsed_ms,
+        })
+        .collect();
     Ok(FaceState {
         version: get(&status, "version").unwrap_or_default(),
         camera: get(&status, "camera").unwrap_or(false),
@@ -127,6 +171,7 @@ pub async fn load(conn: Connection) -> Result<FaceState, Unavailable> {
         keyring: get(&status, "keyring"),
         models,
         settings,
+        recent,
     })
 }
 
@@ -415,6 +460,25 @@ pub fn demo() -> FaceState {
             warm_minutes: 0,
             lock_screen: Some(true),
         }),
+        recent: [
+            ("sudo", 240, true, 0.76, "b2", 510),
+            ("lock-screen", 600, true, 0.74, "b2", 640),
+            ("greetd", 840, true, 0.67, "a1", 650),
+            ("polkit-1", 14_820, false, 0.48, "", 2510),
+        ]
+        .into_iter()
+        .map(|(s, ago, matched, score, d, ms)| Attempt {
+            service: s.into(),
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+                - ago,
+            matched,
+            score,
+            detail: d.into(),
+            elapsed_ms: ms,
+        })
+        .collect(),
     }
 }
 

@@ -27,7 +27,7 @@ use dbus::{Asus, Buses, FanCurve, Power, Profile, SpeakerState, Write};
 use iced::widget::{
     Canvas, Column, column, container, pick_list, row, scrollable, slider, space, text, toggler,
 };
-use iced::{Element, Fill, Length, Size, Subscription, Task, Theme, time, window};
+use iced::{Element, Fill, Length, Size, Subscription, Task, Theme, color, time, window};
 
 fn main() -> iced::Result {
     if is_popover() {
@@ -773,15 +773,15 @@ impl App {
         .spacing(2);
         let sidebar = container(
             column![
-                text("g14d").size(18),
-                ui::note("Zephyrus G14"),
-                space::vertical().height(14),
+                ui::big("G14D", 22),
+                ui::label("Zephyrus G14 · GA403WM"),
+                space::vertical().height(18),
                 nav,
             ]
-            .spacing(2),
+            .spacing(4),
         )
-        .padding([18, 10])
-        .width(180)
+        .padding([20, 12])
+        .width(200)
         .height(Fill)
         .style(|_| container::Style {
             background: Some(ui::BG.into()),
@@ -808,7 +808,7 @@ impl App {
             (None, _) => ui::card(ui::note("Reading asusd…")),
         };
 
-        let mut content = column![header, body].spacing(14).padding([18, 22]);
+        let mut content = column![header, body].spacing(16).padding([20, 24]);
         if let Some(e) = &self.error {
             content = content.push(ui::card(
                 row![
@@ -824,7 +824,7 @@ impl App {
             .width(1)
             .height(Fill)
             .style(|_| container::Style {
-                background: Some(ui::RAISED.into()),
+                background: Some(color!(0x1a1b20).into()),
                 ..container::Style::default()
             });
         row![

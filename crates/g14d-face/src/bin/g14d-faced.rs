@@ -130,6 +130,7 @@ fn serve_pam(core: &Core, mut s: UnixStream, root: bool) {
         "g14d-faced: pam {service} uid {uid}: {out:?} in {} ms",
         t.elapsed().as_millis()
     );
+    core.record(uid, service, &out, t.elapsed());
     match out {
         Outcome::Match { score, model } => reply(&mut s, &format!("MATCH {score:.4} {model}")),
         Outcome::NoMatch { score } => reply(&mut s, &format!("NOMATCH {score:.4}")),
@@ -455,6 +456,23 @@ impl Face {
         self.core.remove(uid, &id).map_err(failed)
     }
 
+    /// The caller's face attempts since the service started, newest first: (service, unix time, matched, score,
+    /// face id or reason, elapsed ms). Service is the PAM service, `lock-screen` or `test`.
+    async fn recent_attempts(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<Vec<(String, u64, bool, f64, String, u32)>> {
+        let uid = self.caller(conn, &hdr).await?;
+        Ok(self
+            .core
+            .recent(uid)
+            .into_iter()
+            .take(20)
+            .map(|a| (a.service, a.at, a.matched, a.score, a.detail, a.elapsed_ms))
+            .collect())
+    }
+
     /// (matched, score, model id, elapsed ms).
     async fn test(
         &self,
@@ -475,6 +493,7 @@ impl Face {
         .await;
         let ms = t.elapsed().as_millis() as u32;
         eprintln!("g14d-faced: test uid {uid}: {out:?} in {ms} ms");
+        self.core.record(uid, "test", &out, t.elapsed());
         Ok(match out {
             Outcome::Match { score, model } => (true, score as f64, model, ms),
             Outcome::NoMatch { score } => (false, score as f64, String::new(), ms),

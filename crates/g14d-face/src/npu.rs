@@ -762,6 +762,10 @@ pub fn mlir_grouped(p: &Plan, group: usize) -> String {
     m
 }
 
+/// aiecc flags for chained designs: each stage switch becomes explicit writes plus a teardown of the previous stage,
+/// instead of a firmware PDI load and reset (SFace 6.96 → 4.67 ms, bit-exact; docs/face-unlock.md).
+pub const RECONFIG_FLAGS: &[&str] = &["--expand-load-pdis", "--reconfig-teardown"];
+
 /// One layer per stage (`npu2_1col`).
 pub fn mlir(p: &Plan) -> String {
     mlir_grouped(p, 1)
@@ -804,7 +808,7 @@ pub fn build_grouped(p: &Plan, dir: &Path, tc: &Toolchain, group: usize) -> Resu
             .collect();
         jobs.into_iter().try_for_each(|j| j.join().unwrap())
     })?;
-    tc.build_full_elf(dir, "design.mlir", "design.elf")
+    tc.build_full_elf_with(dir, "design.mlir", "design.elf", RECONFIG_FLAGS)
 }
 
 /// YuNet plan. Tensor 0 (the im2col input) is `in`; the three head tensors are packed into `out` (at

@@ -73,7 +73,7 @@ known.
 
 | Model | Code licence | Weights licence | ONNX | Size | Accuracy | Notes |
 |---|---|---|---|---|---|---|
-| **SFace** (OpenCV Zoo, MobileFaceNet backbone) | Apache-2.0 | **Apache-2.0** ([zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface), LICENSE file) | official: `face_recognition_sface_2021dec.onnx` (38 696 353 B), `_int8.onnx` (9 896 933 B) | 112×112 in, 128-d out | 0.9940 fp32 / 0.9932 INT8 (zoo) | the only clearly permissive embedder with official ONNX + INT8 |
+| **SFace** (OpenCV Zoo; the zoo says MobileFaceNet, the file is a MobileNetV1-style net, see "What the two models are made of") | Apache-2.0 | **Apache-2.0** ([zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface), LICENSE file) | official: `face_recognition_sface_2021dec.onnx` (38 696 353 B), `_int8.onnx` (9 896 933 B) | 112×112 in, 128-d out | 0.9940 fp32 / 0.9932 INT8 (zoo) | the only clearly permissive embedder with official ONNX + INT8 |
 | ArcFace w600k_mbf (`buffalo_s`) | MIT | **NC** | in pack (159 MB pack, ~13 MB model) ([model zoo](https://github.com/deepinsight/insightface/tree/master/model_zoo)) | MobileFaceNet | LFW 99.70, IJB-C 95.02 | NC |
 | ArcFace w600k_r50 (`buffalo_l`) | MIT | **NC**; since 2025-11 needs separate licensing per README | pack 326 MB | IResNet-50 | LFW 99.83, IJB-C 97.25 | NC, strongest |
 | EdgeFace ([IDIAP](https://github.com/otroshi/edgeface)) | BSD-3 | **NC** (CC BY-NC-SA per [HF card](https://huggingface.co/Idiap/EdgeFace-XXS)) | `.pt` only | 1.2–18 M params | LFW 99.57–99.83 | NC |
@@ -97,7 +97,7 @@ separate landmark model (dlib's 5-point predictor is CC0 but dlib-only).
 
 ### Expected CPU latency on this machine
 
-Not measured yet. Published numbers (YuNet ~1.6 ms at 320×320 on a desktop i7; SFace is a MobileFaceNet-sized network) suggest detection + embedding of one frame well under 20 ms on the Ryzen AI 9 HX 370, i.e. small next to the
+Not measured yet. Published numbers (YuNet ~1.6 ms at 320×320 on a desktop i7; SFace is 574 MMAC) suggest detection + embedding of one frame well under 20 ms on the Ryzen AI 9 HX 370, i.e. small next to the
 133 ms between lit frames. visage (SCRFD + ArcFace) reports a **median verify time of 2 273 ms** end to end, which says
 the budget is dominated by camera start, exposure settling and how many frames are required, not by the models. To be
 measured (section 3).
@@ -168,27 +168,122 @@ Known problems on the main path:
   on the CPU.
 - No published Linux latency for a small CNN on the Strix NPU anywhere; we have to measure it.
 
-Plan (decided with the user 2026-12-13: **native on the host only, no container at runtime** — a container would add a
-second XRT userspace and image, the opposite of using the machine's resources fully). Each download needs a yes.
+Decided with the user 2026-12-13: **native on the host only, no container at runtime** (a container adds a second XRT
+userspace and image, the opposite of using the machine fully).
 
-| | A. mlir-aie / IRON + Peano (open) | B. ONNX Runtime + Vitis AI EP (Ryzen AI SDK) |
+#### What the two models are made of (parsed from the downloaded ONNX files, `tools/onnx-layers.py`)
+
+| | SFace (`face_recognition_sface_2021dec.onnx`) | YuNet (`face_detection_yunet_2023mar.onnx`) |
 |---|---|---|
-| Runtime on the host | Arch XRT 2.25 + amdxdna plugin (already installed) + our C++ shim + the built `xclbin` / instruction stream. **Proven to dispatch** (measurement above) | SDK's `libonnxruntime.so` + Vitis AI EP libraries built for Ubuntu 24.04 (Boost 1.74, XRT 2.26 under `/opt/xilinx/xrt`); unknown whether they load on Arch's XRT 2.25 / Boost |
-| Resident cost | smallest: no ONNX Runtime, no compiler at runtime | ONNX Runtime + EP libraries in the service |
-| Build tools | `mlir_aie` wheel, cp311–cp314 `manylinux_2_35` (fits Arch's Python 3.14), 266 MB, plus Peano (`llvm-aie` wheel, size not stated), in a venv, build time only. No Ryzen AI SDK needed for AIE2P with Peano ([mlir-aie README](https://github.com/Xilinx/mlir-aie)) | SDK + Quark (Python 3.12), compile happens at first session creation (minutes; EP-context dump avoids recompiling) |
-| Model work | port SFace (MobileFaceNet) and YuNet layer by layer as IRON designs; repo already has MobileNet V3 int8 and YOLO26n running fully on the NPU to start from | none: quantise + compile the ONNX files we already have |
-| Risks | weeks of work; bit-exactness checked against CPU | AMD binaries may not run on Arch at all; multi-output bug; recompile on every XRT/SDK upgrade |
+| Real architecture | **MobileNetV1-style**, not a MobileFaceNet (no inverted residuals, no GDC): conv3x3 3→32 @112², then 13 × (depthwise 3×3 + pointwise 1×1), 32→64→128→128→256→256→512 (6× at 14²)→1024 @7² | stem conv3x3 s2 3→16, pw/dw pairs 16→32→64 with 4 × MaxPool 2×2 s2, FPN top-down (2 × Resize nearest ×2 + Add), 3 heads (stride 8/16/32) × {cls, obj, bbox, kps} |
+| Ops | Conv 27, BatchNormalization 29 (**not folded**), PRelu 27, Sub/Mul (input norm), Dropout, Flatten, **Gemm 50176→128** | Conv 53 (BN already folded), Relu 15, MaxPool 4, Resize 2, Add 2, Sigmoid 6, Reshape/Transpose 12 |
+| Size | 9.67 M params (38.7 MB fp32): **6.42 M of them are the final Gemm** | 53 k params |
+| Compute | 574 MMAC: pointwise 1×1 = 540 (94 %), depthwise 17, stem 11, Gemm 6.4 | 344 MMAC at 640×640, ≈ **215 MMAC at 640×400**: pointwise 69 %, depthwise 18 %, stem 13 % |
+| Outputs | 1 (`fc1`, 128-d) | **12** (cls/obj/bbox/kps × 3 strides) |
+| Input | 3×112×112 (we feed the grey IR plane ×3; the first conv can be folded to 1 input channel offline) | 3×H×W, same trick |
+| Zoo INT8 files | QOperator format (`QLinearConv`, `QLinearMatMul`, `QLinearAdd`), `onnx.quantize 0.1.0` | QOperator (`QLinearConv`, `QLinearSigmoid`, …) |
 
-Order:
+PReLU slopes in SFace (27 layers, per channel): typical median 0.0–0.5, **many negative** (e.g. 580 of 1024 channels in
+the last layer, 320 of 512 in layer 22) and a few **> 1** in the first layers. So PReLU **cannot be replaced by ReLU**
+without retraining; it has to be computed per channel.
 
-1. **B, cheap check first:** download the SDK (`ryzen_ai-1.9.0.tgz`, the user fetches it if AMD asks for a login), unpack
-   it in a scratch folder without running its installer, and list the EP libraries' `NEEDED` sonames and XRT symbols
-   against Arch's XRT 2.25 / Boost. If they resolve, try SFace through `ort` (`vitis`, `load-dynamic`) natively.
-2. **A in parallel / if B fails:** install `mlir_aie` + Peano wheels in a venv, build and run one of its ML examples
-   natively on this NPU through Arch's XRT, then start porting SFace. The runtime pieces (XRT shim, `bench/npu-xrt`)
-   are the same as in the measurement above.
-3. Pick A or B from measured numbers (per-frame p50/p99, cold start, embedding drift vs CPU, resident memory), not
-   from this table.
+Compute is not the problem on either path: ~0.8 GMAC per attempt (YuNet + SFace) against the measured ~28 TOPS INT8
+GEMM peak ([baseline](baseline.md#npu)). The work is in data movement (activations up to 64×112×112 in SFace and
+16×320×200 in YuNet against 64 KB per core / 512 KB per memtile) and in getting every layer type onto the array.
+
+#### Path A — mlir-aie / IRON + Peano, layer by layer
+
+Kernels in [Xilinx/mlir-aie](https://github.com/Xilinx/mlir-aie) `aie_kernels/` (main, Dec 2026; most build for AIE2 and
+AIE2P), all int8/uint8 with `[C/8][W][8]` layout, one row per call, requantised by a right shift (power-of-two scales):
+
+| Layer | Existing kernel | Gap |
+|---|---|---|
+| conv 3×3 s1 / s2 (stems) | `conv/conv2dk3.cc` (bias build `CONV_BIAS`, `CONV_STRIDE`), `bn_conv2dk3` | — |
+| depthwise 3×3 s1 | `conv/bn_conv2dk3_dw.cc` (AIE2P fast paths, bias variant) | — |
+| depthwise 3×3 s2 | same file, **no bias variant for s2** | add bias to the s2 path (needed to fold SFace's BN) |
+| pointwise 1×1 | `conv/conv2dk1_i8.cc` (i32 bias + 256-entry LUT), `bn_conv2dk1_relu.cc` | — |
+| BatchNormalization | none (MobileNet example has no BN) | fold offline into conv weights + i32 bias (standard) |
+| PReLU per channel | **none**: `activation/leaky_relu.cc` is bf16, one slope; the conv LUT is one table per kernel | new epilogue: per-channel slope applied in the requant step of the pw/dw kernels |
+| ReLU | fused via u8 saturation | — |
+| MaxPool 2×2 s2 | **none** (only 5×5 s1 for YOLO SPPF) | small new kernel |
+| Resize nearest ×2 | `ml/yolo26n/kernels/yolo_rows.cc` (width only) | repeat rows in the FIFO pattern |
+| Add | `eltwise/add.cc` (`ADD_INT8`, power-of-two scales) | — |
+| Sigmoid | int8 via conv `CONV_TABLE` LUT (YOLO does SiLU this way) | — |
+| Gemm 50176→128 | `linalg/mm.cc`, MobileNet FC `bn_fc_relu_ui16_ic_chunk` (K chunked, weights streamed via memtile); no int8 GEMV | 6.4 MB int8 weights > 4 MB of memtiles → stream from DDR every frame, **or run the Gemm on the CPU** (6.4 MMAC; ~1 ms is an estimate, to measure) |
+| Reshape / Transpose (YuNet heads) | host side | do in Rust after the NPU |
+
+How the examples get there: MobileNet V3 uses Brevitas with power-of-two scales and random weights (bit-exact test);
+YOLO26n uses **AMD Quark XINT8** and runs 168 int8 ops on 32 tiles from one xclbin. Every network is hand-written
+(MobileNet ≈ 20 Python files; `yolo26n_design.py` alone 105 KB); reusable pieces are `python/iron/kernels/conv.py`,
+`python/iron/algorithms/conv_pipeline.py` and `aie.utils.ml.DataShaper`. [amd/IRON](https://github.com/amd/iron) is
+bf16 transformer ops only (conv "in development"). No C++ host for any ML example, but
+`programming_examples/basic/matrix_multiplication/test.cpp` is exactly the xclbin + instruction-stream pattern our
+`bench/npu-xrt` shim already runs. No latency numbers for MobileNet / YOLO on Strix are published.
+
+Runtime on the host: Arch XRT 2.25 + `xclbin` + instruction stream, **nothing else** (no ONNX Runtime, no Python).
+Build time: `mlir_aie` wheel (cp311–cp314, 266 MB) + Peano wheel + Quark or Brevitas for quantisation, in a venv.
+
+#### Path B — ONNX Runtime + Vitis AI EP (Ryzen AI SDK), layer by layer
+
+[Ryzen AI operator table](https://ryzenai.docs.amd.com/en/latest/ops_support.html) (labelled 1.8.0) vs our layers:
+
+| Layer | BF16 | A8W8 | XINT8 | Note |
+|---|---|---|---|---|
+| Conv / depthwise | Y (GroupConv listed for BF16) | Y | Y | depthwise in INT8 not stated separately |
+| BatchNormalization, MaxPool, Add, Gemm, Reshape/Transpose/Flatten | Y | Y | Y | |
+| Relu | – | Y | Y | |
+| Resize | Y | Y | Y | |
+| **Sigmoid** | Y | Y | **no** | YuNet → A8W8 or BF16, not XINT8 |
+| **PRelu** | not in table | not in table | not in table | BF16 miscompiles slopes < 0 or > 1 ([RyzenAI-SW#390](https://github.com/amd/RyzenAI-SW/issues/390)) — exactly SFace's slopes; workaround `ReLU(x) − a·ReLU(−x)` |
+| QLinearConv (zoo INT8 files) | – | Y | – | QOperator models mostly stay on CPU (28 % NPU in [#378](https://github.com/amd/RyzenAI-SW/issues/378)): **re-quantise fp32 → QDQ with Quark**, opset 11 → 17 |
+
+Other findings:
+
+- **12-output YuNet hits [#369](https://github.com/amd/RyzenAI-SW/issues/369)** (multi-output graphs silently wrong,
+  open). Mitigation: one concatenated output, checked against CPU.
+- Face models need face calibration data: a pre-quantised RetinaFace INT8 fell to AP 0.0 on the NPU; re-quantising with
+  Quark on face images gave AP 0.86 and ~270 FPS at 100 % offload (Windows, HX 370)
+  ([amd/retinaface](https://huggingface.co/amd/retinaface/discussions/13)). We have no IR face set: calibration would use
+  IR frames of the user, kept outside the repo.
+- Quark 0.13 needs Python 3.11–3.13 (not 3.14) and onnxruntime ≤ 1.28 ([PyPI](https://pypi.org/project/amd-quark/)): a
+  build-time venv with uv-managed Python 3.12.
+- Native on Arch is possible but heavy. A working CachyOS report (Ryzen AI 1.8,
+  [craigchandler/ryzen-ai-arch](https://github.com/craigchandler/ryzen-ai-arch)) needed: a **self-built XRT 2.26 under
+  `/opt/xilinx/xrt`** (the EP dlopens `/opt/xilinx/xrt/lib/libxrt_core.so.2` by absolute path; a mismatched XRT fails
+  with undefined symbols, [#384](https://github.com/amd/RyzenAI-SW/issues/384)), Boost 1.74 (`libboost_filesystem.so.1.74.0`,
+  [#180](https://github.com/amd/RyzenAI-SW/issues/180)), **libpython3.12 at runtime** (`libflexmlrt.so` links it),
+  a bundled `libstdc++`, `patchelf --clear-execstack`; and reloading the compiled cache from a second process failed
+  ("HW context creation unsuccessful"), so the session had to live in one long-running process.
+- Compile at session creation: minutes (BF16 ResNet50 ~5 min; a CNN with PReLU 38 s → 1005 s, #390); caches invalid
+  after any EP or driver update.
+
+#### Comparison for g14d
+
+| | A. mlir-aie | B. Vitis AI EP |
+|---|---|---|
+| Runtime footprint | XRT 2.25 already installed + our xclbins | second XRT 2.26 in `/opt`, Boost 1.74, libpython 3.12, ONNX Runtime + EP (~hundreds of MB), long-lived process |
+| Fits socket-activated, nothing resident | yes (load xclbin ~60 ms per start, measured) | poorly (cache reload across processes broke on CachyOS) |
+| Survives system updates | rebuild only if XRT ABI changes | recompile on every EP/driver update; XRT pinned to the SDK's |
+| Model work | write: MaxPool 2×2, per-channel PReLU epilogue, dw-s2 bias, row repeat for upsample; fold BN; design the tile mapping for 2 nets | re-quantise with Quark (QDQ, opset 17), rewrite PReLU, single-output YuNet, verify vs CPU |
+| Correctness risk | ours, testable bit-exact against a numpy/Rust reference | AMD's (#369, #390), silent |
+| Effort | weeks | days, if the native install works |
+
+**Recommendation: A (mlir-aie) is the target.** It is the only path whose runtime is just what is already on this
+machine, fits the "nothing resident" design, and does not depend on AMD's Ubuntu-built binaries. B is useful only as a
+quick reference for what NPU latency to expect, and that would cost installing a second XRT; not worth it.
+
+Concrete next steps for A (downloads need a yes):
+
+1. venv (Python 3.14 is supported by the wheel) with `mlir_aie` 1.5.0 (266 MB, from the GitHub release
+   `expanded_assets/v1.5.0`) + Peano (`llvm-aie`, size to check) — build-time only.
+2. Build and run one existing int8 design (`ml/conv2d` or `ml/mobilenet`) on this NPU through Arch XRT 2.25, from
+   Python first, then replay its `xclbin` + instructions from `bench/npu-xrt` in Rust. This settles "does an mlir-aie CNN
+   run natively here" before writing any kernel.
+3. SFace first (single output, pure conv chain): fold BN, quantise per-tensor power-of-two (Brevitas or Quark, IR
+   calibration frames), write the PReLU epilogue, map 27 layers; Gemm on CPU at first. Check embeddings against the fp32
+   CPU model on the same frames (cosine distance).
+4. YuNet next (MaxPool, upsample, 12 heads → one buffer), or keep YuNet on the CPU if SFace on the NPU already meets
+   the latency target: measure before deciding.
 
 ### Howdy (design reference, not code)
 
@@ -232,7 +327,7 @@ Crates for the implementation (versions from crates.io, 2026-12-12; nothing fetc
 | Slot | First choice | Why | Compared against (benchmark only, not shipped) |
 |---|---|---|---|
 | Detector | YuNet `2023mar` fp32 + `_int8` (fixed shape, needed for the NPU); `2026may` for CPU-only checks | MIT, tiny, 5 landmarks, official INT8 | SCRFD-500M-KPS (NC) from `buffalo_s`, if the user agrees |
-| Embedder | SFace fp32 + INT8 | Apache-2.0, official INT8, MobileFaceNet-sized | ArcFace w600k_mbf (NC) from `buffalo_s`, if the user agrees |
+| Embedder | SFace fp32 + INT8 | Apache-2.0, official INT8, 574 MMAC, one output | ArcFace w600k_mbf (NC) from `buffalo_s`, if the user agrees |
 | Liveness | lit − dark statistics (own) | native to this camera, no licence issue | — |
 
 What the benchmark (`bench/face/`, Phase 7c) records, per model pair, fp32 vs INT8:

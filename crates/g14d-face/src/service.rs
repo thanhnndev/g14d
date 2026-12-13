@@ -58,6 +58,13 @@ pub struct Status {
 
 impl Core {
     pub fn new(cfg: Config) -> std::io::Result<Core> {
+        // Large buffers (weights, frames) always get their own mapping, so unloading returns them to the system.
+        // Without a fixed threshold glibc raises it after the first free and later loads stay in a heap arena
+        // (measured: 49 MB kept after unload).
+        // SAFETY: mallopt has no preconditions.
+        unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+        }
         Ok(Core {
             store: Store::open(&cfg.state_dir)?,
             cfg,
@@ -139,6 +146,7 @@ impl Core {
     fn done(&self, slot: &mut Option<Loaded>) {
         if self.store.settings().warm_minutes == 0 {
             *slot = None;
+            give_back();
         } else if let Some(l) = slot {
             l.last_used = Instant::now();
         }
@@ -151,6 +159,7 @@ impl Core {
             && g.as_ref().is_some_and(|l| l.last_used.elapsed() >= warm)
         {
             *g = None;
+            give_back();
         }
     }
 
@@ -493,5 +502,13 @@ impl Pacer {
         }
         self.0 = Some(now);
         true
+    }
+}
+
+/// Return freed heap pages to the system after unloading.
+fn give_back() {
+    // SAFETY: malloc_trim has no preconditions.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }

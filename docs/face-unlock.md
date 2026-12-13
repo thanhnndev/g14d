@@ -697,6 +697,18 @@ Enter, so the same limit applies there. Its `auth.allow_empty_password` setting 
 the face. At login the face cannot unlock the GNOME keyring (it needs the password), which is stage 2 (TPM-sealed keyring
 password); until then login keeps the password.
 
+Resident cost of `g14d-faced` (measured 2026-12-13, NPU recognizer, `warm_minutes` 0):
+
+| | RSS | heap (anonymous) |
+|---|---|---|
+| started, never used | 8 MB | 0.6 MB |
+| after use, before the fix | 60 MB (114 MB seen in the installed service) | 49–52 MB |
+| after use, `mallopt(M_MMAP_THRESHOLD, 256 KiB)` + `malloc_trim` | 11.8 MB, flat over 5 attempts | 1.0 MB |
+
+Cause: glibc raises its mmap threshold after the first large free, so from the second load on the weights (fc 25 MB,
+params) land in a heap arena that keeps 53 MB of pages with 111 KB in use. A fixed threshold keeps every large buffer
+in its own mapping, returned on unload. Load time is unchanged (17–26 ms warm XRT, ~300 ms the first time after boot).
+
 Not measured yet:
 - False accepts: there are no other people's faces to test against, so the default threshold 0.5 is not
   validated. The scores of the right person reached 0.67–0.90.

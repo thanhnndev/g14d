@@ -7,8 +7,8 @@ use iced::widget::{Column, column, container, row, space, text};
 use iced::{Border, Element, Fill};
 
 use super::{App, Message, Reload, speaker_controls};
-use crate::dbus::{Profile, Write};
 use crate::ui;
+use g14d_gui::dbus::{Profile, Write};
 
 pub const APP_ID: &str = "dev.thanhnn.g14d.Popover";
 pub const WIDTH: f32 = 380.0;

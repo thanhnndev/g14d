@@ -4,8 +4,8 @@ use iced::mouse::{self, Button, Cursor};
 use iced::widget::canvas::{self, Event, Frame, Geometry, Path, Stroke, Text};
 use iced::{Point, Rectangle, Renderer, Size, Theme};
 
-use crate::dbus::FanCurve;
 use crate::ui;
+use g14d_gui::dbus::FanCurve;
 
 const T_MIN: f32 = 30.0;
 const T_MAX: f32 = 100.0;

@@ -1,0 +1,6 @@
+{
+  "settings": {
+    "shell_path": "g14d-shell command",
+    "gui_path": "g14d-gui command"
+  }
+}

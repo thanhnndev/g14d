@@ -6,7 +6,7 @@
 //! Development aids (environment): `G14D_GUI_PAGE=<page name>` opens that page, `G14D_GUI_SCREENSHOT=<file.ppm>` saves
 //! the window as rendered once, 2 s after start.
 
-mod dbus;
+use g14d_gui::dbus;
 mod fan;
 mod popover;
 mod ui;

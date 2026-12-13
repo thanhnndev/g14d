@@ -450,10 +450,11 @@ Shared pieces:
 Stage 1 — sudo, polkit, lock screen (no secret, `user.sock` or `root.sock` without `SECRET`):
 - ☑ sudo: `auth sufficient pam_g14face.so` above the include in `/etc/pam.d/sudo`; test in a terminal. Works
   2026-12-13 with the installed service: no password, match 0.76 in 508 ms.
-- ☐ polkit: copy `/usr/lib/pam.d/polkit-1` to `/etc/pam.d/polkit-1`, add the line; check that the
+- ☑ polkit (2026-12-13: `pkexec` with no password, match 0.84 in 387 ms; the helper sandbox reaches `root.sock`): copy `/usr/lib/pam.d/polkit-1` to `/etc/pam.d/polkit-1`, add the line; check that the
   `polkit-agent-helper-1` sandbox (`ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX`) can still `connect()` to
   `/run/g14d-face/root.sock`.
-- ☐ Lock screen: confirm `noctalia-pam-helper` uses the `login` service (it runs as the user, so `user.sock`), add the
+- ◐ Lock screen (2026-12-13: `login` service confirmed, face matches, but noctalia starts PAM only on submit; it
+  starts at lock time only for fprintd): confirm `noctalia-pam-helper` uses the `login` service (it runs as the user, so `user.sock`), add the
   line, and check whether it starts PAM before a key is pressed (else face starts only after Enter). The `login`
   line also applies to text-console login.
 - ☐ For each: camera unplugged / service stopped / NOMATCH → the password prompt still works and `pam_faillock` is not

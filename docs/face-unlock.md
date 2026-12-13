@@ -664,8 +664,16 @@ Installed as root (`sudo sh packaging/face/install.sh`, 2026-12-13):
 | PAM socket of the installed service | MATCH 3 of 3, 0.64–0.67, 362–736 ms |
 | `sudo true` with `auth sufficient pam_g14face.so` in `/etc/pam.d/sudo` | no password asked; MATCH 0.76 in 508 ms (NPU load 136 ms) |
 
+| `pkexec true` with the line in `/etc/pam.d/polkit-1` (copy of `/usr/lib/pam.d/polkit-1`) | no password asked; MATCH 0.84 in 387 ms. The socket-activated, sandboxed `polkit-agent-helper-1` reaches `root.sock` |
+| noctalia 5.7 lock screen (`noctalia-pam-helper`, service `login`, as the user → `user.sock`) | the face matches (0.71 in 389 ms), but only **after** the password is submitted: noctalia starts PAM on submit, not when the lock shows, so the face adds nothing yet |
+
+The `login` line goes below `pam_nologin` (above it, a face match would skip `/etc/nologin`).
+
+noctalia starts verification at lock time only for fingerprints: it talks to fprintd
+(`net.reactivated.Fprint`: `GetDefaultDevice`, `Claim`, `VerifyStart`, `VerifyStatus` `verify-match` /
+`verify-no-match`). This machine has neither fprintd nor a fingerprint reader.
+
 Not measured yet:
-- Polkit prompts and the lock screen (stage 1 of ROADMAP 7d).
 - False accepts: there are no other people's faces to test against, so the default threshold 0.5 is not
   validated. The scores of the right person reached 0.67–0.90.
 - Lighting, glasses, and a printed photo against the lit-by-emitter check.

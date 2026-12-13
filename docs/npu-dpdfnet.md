@@ -94,3 +94,14 @@ The user chose a shared NPU op library over a one-off port: DPDFNet2 is its firs
 **Rust side** (`g14d_npu::ops`, location to be agreed with the g14d-npu owner): a plan = list of op instances with
 their weights, placed on cores, joined by object FIFOs / memtile buffers; the planner emits the MLIR and the weight
 blob, builds the xclbin through `Toolchain`, and runs one dispatch per hop through `Design`.
+
+### Op results on the NPU (`cargo run --release -p g14d-npu --features xrt --example ops-check -- gru …`)
+
+| op | config | one-step max err vs reference | 100-step trajectory | dispatch p50 |
+|---|---|---|---|---|
+| `GruStream` (weights streamed) | in 64, h 64, ONNX order | 3.0e-7 | 2.4e-6 | 138 µs |
+| `GruStream` | in 256, h 256, PyTorch order (786 KB/step) | 3.6e-7 | 9.5e-4 (random weights amplify last-bit differences) | 325 µs |
+
+The state stays on the core between dispatches (only a reset flag on step 0). **Rounding mode matters**: the core's
+default f32 → bf16 conversion is not round-to-nearest-even; without `aie::set_rounding(conv_even)` the same kernel was
+5e-3 off the reference. (The DTLN design does not set it either: a likely part of its 48 dB gap to ORT.)

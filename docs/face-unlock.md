@@ -634,6 +634,41 @@ g14d-faced.service   (root, systemd system service, socket-activated)
 - Timeout ~2.5 s from the PAM call (≈ 0.26 s camera start + ~17 lit frames at 7.5/s). A PAM_TEXT_INFO
   ("Looking for your face…") is sent first.
 
+### PAM socket protocol (v1, 2026-12-13)
+
+Between `pam_g14face.so` and `g14d-faced`. Plain text lines ending in `\n`, UTF-8, at most 512 bytes each. One
+request per connection. Spaces inside a field are not allowed (PAM service and user names have none); a field the
+module does not know is sent as `-`.
+
+Request, from the module after `connect()`:
+
+```
+G14FACE1 AUTH <service> <user> <timeout_ms>
+```
+
+- `<timeout_ms>`: how long the module waits; the service stops looking at that time. Default 2500.
+- The service takes the uid from `SO_PEERCRED`. On `user.sock` it answers only when the uid of `<user>` equals the
+  peer uid; on `root.sock` the peer must be uid 0.
+
+Replies, from the service, zero or more `INFO` lines, then exactly one final line, then it closes:
+
+```
+INFO <text to show>            → the module sends PAM_TEXT_INFO (best effort; it may ignore it)
+MATCH <score> <model_id>       → PAM_SUCCESS
+NOMATCH <score>                → a face was seen and rejected: PAM_AUTH_ERR
+UNAVAIL <reason>               → no face, timeout, camera/NPU missing, not enrolled, refused: PAM_AUTHINFO_UNAVAIL
+```
+
+- `<text to show>` and `<reason>` are the rest of the line (may contain spaces).
+- `SECRET <base64>` may follow `MATCH` (before the close) only on `root.sock` and only for the `greetd` service, when
+  a sealed keyring password exists. The module then sets `PAM_AUTHTOK` and zeroes its copy.
+- The module treats a closed socket, a malformed line or its own timeout (`<timeout_ms>` + 1000 ms) as
+  `PAM_AUTHINFO_UNAVAIL`. It never panics across the FFI boundary.
+- Which socket: `root.sock` when the module runs as euid 0, else `user.sock`. The directory is `/run/g14d-face`;
+  `G14FACE_SOCKET_DIR` (module argument `socket_dir=...`) overrides it for tests.
+- Before connecting the module returns `PAM_AUTHINFO_UNAVAIL` at once when `PAM_RHOST` is set (remote login) or when
+  the module argument `off` is present.
+
 ### D-Bus API for the settings UI (planned, not implemented; names agreed 2026-12-13)
 
 These names follow the user daemon (`dev.thanhnn.G14d`, `/dev/thanhnn/G14d`, `dev.thanhnn.G14d1`).

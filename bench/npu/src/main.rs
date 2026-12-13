@@ -169,6 +169,100 @@ fn sanity(iters: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// IRON-built artifacts (xclbin + insts.bin, kernel `MLIR_AIE`): args are
+/// (opcode 3, instruction bo, instruction words, buffers...), buffers in the kernel's arg groups.
+pub struct Iron {
+    pub npu: Npu,
+    pub instr: xrt::Bo,
+    pub n_instr: u32,
+}
+
+impl Iron {
+    pub fn open(xclbin: &std::path::Path, insts: &std::path::Path) -> Result<Iron, String> {
+        let npu = Npu::open_xclbin(xclbin, "MLIR_AIE")?;
+        let words = std::fs::read(insts).map_err(|e| e.to_string())?;
+        let mut instr = npu.bo_group(words.len(), 1, true)?;
+        instr.as_mut_slice().copy_from_slice(&words);
+        instr.sync_to_device()?;
+        Ok(Iron { npu, instr, n_instr: (words.len() / 4) as u32 })
+    }
+    /// A run with opcode, instructions and the given buffers at args 3.. already set.
+    pub fn run(&self, bufs: &[&xrt::Bo]) -> Result<xrt::Run, String> {
+        let r = self.npu.run()?;
+        r.set_u32(0, 3)?;
+        r.set_bo(1, &self.instr)?;
+        r.set_u32(2, self.n_instr)?;
+        for (i, b) in bufs.iter().enumerate() {
+            r.set_bo(3 + i as i32, b)?;
+        }
+        Ok(r)
+    }
+}
+
+fn iron_dir() -> PathBuf {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/data/iron").into()
+}
+
+/// IRON `matrix_vector` (M = K = 288, int16 in, int32 out) built for npu2, run from Rust.
+fn mv(iters: usize, period_us: u64) -> Result<(), String> {
+    const M: usize = 288;
+    const K: usize = 288;
+    let d = iron_dir();
+    let t0 = Instant::now();
+    let ir = Iron::open(&d.join("mv_288.xclbin"), &d.join("mv_288_insts.bin"))?;
+    let open_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let mut seed = 1u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) % 2000) as i16 - 1000
+    };
+    let a: Vec<i16> = (0..M * K).map(|_| rnd()).collect();
+    let b: Vec<i16> = (0..K).map(|_| rnd()).collect();
+    let want: Vec<i32> = (0..M)
+        .map(|r| (0..K).map(|c| a[r * K + c] as i64 * b[c] as i64).sum::<i64>() as i32)
+        .collect();
+    let mut ba = ir.npu.bo_group(M * K * 2, 3, false)?;
+    let mut bb = ir.npu.bo_group(K * 2, 4, false)?;
+    let mut bc = ir.npu.bo_group(M * 4, 5, false)?;
+    let le = |v: &[i16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    ba.as_mut_slice().copy_from_slice(&le(&a));
+    bb.as_mut_slice().copy_from_slice(&le(&b));
+    ba.sync_to_device()?;
+    bb.sync_to_device()?;
+    let run = ir.run(&[&ba, &bb, &bc])?;
+    let mut t = Vec::with_capacity(iters);
+    let mut ok = 0;
+    let start = Instant::now();
+    for i in 0..iters {
+        if period_us > 0 {
+            let due = start + std::time::Duration::from_micros(period_us * i as u64);
+            if let Some(dl) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(dl);
+            }
+        }
+        bc.as_mut_slice().fill(0);
+        bc.sync_to_device()?;
+        let s = Instant::now();
+        let st = run.exec(1000)?;
+        t.push(s.elapsed().as_secs_f64() * 1e6);
+        if st != COMPLETED {
+            return Err(format!("mv state {st}"));
+        }
+        bc.sync_from_device()?;
+        let got: Vec<i32> =
+            bc.as_mut_slice().chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        if got == want {
+            ok += 1;
+        }
+    }
+    println!("open (xclbin + hw context + instructions): {open_ms:.1} ms");
+    println!("output == CPU A·b (exact, int32): {ok} of {iters} runs\n");
+    header();
+    let label = if period_us == 0 { "mv 288×288 back-to-back".to_string() } else { format!("mv 288×288 every {} ms", period_us as f64 / 1000.0) };
+    stats(&label, t);
+    Ok(())
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let n = |d: usize| a.get(1).map_or(d, |v| v.parse().unwrap());
@@ -176,6 +270,7 @@ fn main() {
         Some("nop") => nop(n(10_000)),
         Some("nop-paced") => nop_paced(n(2_000), a.get(2).map_or(8_000, |v| v.parse().unwrap())),
         Some("sanity") => sanity(n(50)),
+        Some("mv") => mv(n(1000), a.get(2).map_or(0, |v| v.parse().unwrap())),
         _ => {
             eprintln!(
                 "usage: g14d-bench-npu nop [iters] | nop-paced [iters] [period_us] | sanity [iters]"

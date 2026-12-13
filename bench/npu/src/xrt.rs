@@ -58,8 +58,7 @@ impl Npu {
         let h = unsafe { g14_npu_open(c(xclbin).as_ptr(), c(elf).as_ptr(), k.as_ptr()) };
         if h.is_null() { Err(err()) } else { Ok(Npu(h)) }
     }
-    /// IRON / mlir-aie artifacts: xclbin + instruction sequence (see `run_insts`). Untested so far.
-    #[allow(dead_code)]
+    /// IRON / mlir-aie artifacts: xclbin + instruction sequence passed as a buffer at run time.
     pub fn open_xclbin(xclbin: &Path, kernel: &str) -> Result<Npu, String> {
         let x = CString::new(xclbin.to_str().unwrap()).unwrap();
         let k = CString::new(kernel).unwrap();
@@ -67,7 +66,6 @@ impl Npu {
         if h.is_null() { Err(err()) } else { Ok(Npu(h)) }
     }
     /// Buffer in the memory group of kernel argument `arg_idx` (IRON flow).
-    #[allow(dead_code)]
     pub fn bo_group(&self, len: usize, arg_idx: i32, cacheable: bool) -> Result<Bo, String> {
         let raw = unsafe { g14_bo_new_group(self.0, len, arg_idx, cacheable as i32) };
         if raw.is_null() {

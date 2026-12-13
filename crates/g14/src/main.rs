@@ -1,11 +1,46 @@
-//! g14: command-line client for g14d. Only offline commands exist so far; see ROADMAP.md.
+//! g14: command-line client for g14d. `get`/`set` talk to the running daemon over the session bus; the other speaker
+//! commands work offline.
 
 use g14d_core::SpeakerPreset;
 use g14d_core::filter_chain::{Target, controls, props_json, render, switch_steps};
 use std::process::ExitCode;
+use zbus::proxy;
+
+#[proxy(
+    interface = "dev.thanhnn.G14d1.Speaker",
+    default_service = "dev.thanhnn.G14d",
+    default_path = "/dev/thanhnn/G14d"
+)]
+trait Speaker {
+    fn set_preset(&self, id: &str) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn preset(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn running(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn last_error(&self) -> zbus::Result<String>;
+}
+
+/// Run `f` against the daemon's speaker interface.
+fn with_daemon<T>(f: impl AsyncFnOnce(&SpeakerProxy<'_>) -> zbus::Result<T>) -> Result<T, String> {
+    zbus::block_on(async {
+        let conn = zbus::Connection::session().await?;
+        let proxy = SpeakerProxy::new(&conn).await?;
+        f(&proxy).await
+    })
+    .map_err(|e| match e {
+        zbus::Error::MethodError(name, Some(msg), _) => format!("{name}: {msg}"),
+        e => format!(
+            "g14d is not reachable on the session bus ({}): {e}",
+            g14d_core::dbus::NAME
+        ),
+    })
+}
 
 const USAGE: &str = "usage:
-  g14 speaker list               list speaker presets
+  g14 speaker get                show the daemon's preset and whether its filter-chain runs
+  g14 speaker set <preset>       switch the daemon to a preset (click-free) and remember it
+  g14 speaker list               list speaker presets: id, measured state, name
   g14 speaker render <preset>    print the PipeWire filter-chain config for a preset
   g14 speaker controls <preset>  print the Props JSON that switches a running filter to a preset (48 kHz)
   g14 speaker switch <preset>    print the click-free switch: lines of <wait ms> <Props JSON> (48 kHz)
@@ -15,10 +50,43 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["speaker", "get"] => {
+            match with_daemon(async |p| {
+                Ok((p.preset().await?, p.running().await?, p.last_error().await?))
+            }) {
+                Ok((preset, running, err)) => {
+                    let name = SpeakerPreset::from_id(&preset).map_or(String::new(), |p| p.name());
+                    println!("preset  {preset} ({name})");
+                    println!("running {}", if running { "yes" } else { "no" });
+                    if !err.is_empty() {
+                        println!("error   {err}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ["speaker", "set", id] => {
+            if SpeakerPreset::from_id(id).is_none() {
+                eprintln!("unknown preset `{id}` (see `g14 speaker list`)");
+                return ExitCode::from(2);
+            }
+            match with_daemon(async |p| p.set_preset(id).await) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         ["speaker", "list"] => {
+            // Columns: id, measured state (`-` for off), name. tools/verify reads the first two.
             for p in SpeakerPreset::ALL {
-                let source = p.measured().map_or("no processing", |m| m.label);
-                println!("{:<18} {source}", p.id());
+                let state = p.state_label().unwrap_or_else(|| "-".into());
+                println!("{:<32} {state:<18} {}", p.id(), p.name());
             }
             ExitCode::SUCCESS
         }

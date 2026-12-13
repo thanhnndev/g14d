@@ -1,0 +1,18 @@
+# systemd user unit for g14d. Install as ~/.config/systemd/user/g14d.service (or /usr/lib/systemd/user/ from a
+# package), then: systemctl --user enable --now g14d
+# The daemon runs the speaker filter-chain as its child; stopping the unit stops the filter-chain.
+[Unit]
+Description=g14d: G14 speaker processing and presets
+Documentation=https://github.com/thanhnndev/g14d
+Wants=pipewire.service
+After=pipewire.service wireplumber.service
+
+[Service]
+Type=dbus
+BusName=dev.thanhnn.G14d
+ExecStart=/usr/bin/g14d
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

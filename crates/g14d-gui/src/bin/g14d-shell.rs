@@ -6,15 +6,21 @@
 //!   g14d-shell set speaker <preset id>
 //!   g14d-shell set keyboard <0-3>
 //!   g14d-shell set charge-once
+//!   g14d-shell set output|input <device name>
+//!   g14d-shell set volume|mic-volume <0-150>
+//!   g14d-shell set mute|mic-mute|noise <on|off>
 //!
-//! State format, one block per state: `key=value` lines, `preset=<id>|<profile>|<name>` lines, then `end`.
+//! State format, one block per state: `key=value` lines, `preset=<id>|<profile>|<name>` lines,
+//! `output=`/`input=<name>|<label>|<volume>|<mute>` lines, then `end`.
 //! Line based so a Luau plugin can parse it without a JSON library.
 
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use g14d_gui::audio::{self, AudioWrite};
 use g14d_gui::dbus::{self, Buses, Profile, Write};
+use g14d_gui::mic::{self, MicWrite};
 use zbus::{Connection, MessageStream};
 
 /// Signals that change what the panel shows.
@@ -32,47 +38,58 @@ fn clean(s: &str) -> String {
     s.replace(['\n', '|'], " ")
 }
 
+fn kv(out: &mut String, k: &str, v: impl AsRef<str>) {
+    out.push_str(k);
+    out.push('=');
+    out.push_str(&clean(v.as_ref()));
+    out.push('\n');
+}
+
 async fn render(buses: &Buses) -> String {
     let mut out = String::new();
-    let mut kv = |k: &str, v: String| {
-        out.push_str(k);
-        out.push('=');
-        out.push_str(&clean(&v));
-        out.push('\n');
-    };
     let power = dbus::read_power();
     kv(
+        &mut out,
         "battery",
         power.percent.map(|p| p.to_string()).unwrap_or_default(),
     );
-    kv("on_battery", (power.on_ac == Some(false)).to_string());
+    kv(
+        &mut out,
+        "on_battery",
+        (power.on_ac == Some(false)).to_string(),
+    );
     match dbus::load_asus(buses.system.clone()).await {
         Ok(a) => {
-            kv("asusd", a.version.clone());
-            kv("profile", a.profile.name().to_lowercase());
-            kv("profile_ac", a.on_ac.name().to_lowercase());
-            kv("profile_battery", a.on_battery.name().to_lowercase());
-            kv("charge_limit", a.charge_limit.to_string());
+            kv(&mut out, "asusd", a.version.clone());
+            kv(&mut out, "profile", a.profile.name().to_lowercase());
+            kv(&mut out, "profile_ac", a.on_ac.name().to_lowercase());
+            kv(
+                &mut out,
+                "profile_battery",
+                a.on_battery.name().to_lowercase(),
+            );
+            kv(&mut out, "charge_limit", a.charge_limit.to_string());
             if let Some(m) = a.attr("gpu_mux_mode") {
                 kv(
+                    &mut out,
                     "gpu_mux",
-                    if m.value == 0 { "discrete" } else { "hybrid" }.into(),
+                    if m.value == 0 { "discrete" } else { "hybrid" },
                 );
             }
             if let Some(d) = a.attr("dgpu_disable") {
-                kv("dgpu", if d.value == 1 { "off" } else { "on" }.into());
+                kv(&mut out, "dgpu", if d.value == 1 { "off" } else { "on" });
             }
             if let Some(aura) = &a.aura {
-                kv("keyboard", aura.brightness.to_string());
+                kv(&mut out, "keyboard", aura.brightness.to_string());
             }
         }
-        Err(e) => kv("asusd_error", e),
+        Err(e) => kv(&mut out, "asusd_error", e),
     }
     match dbus::load_speaker(buses.session.clone()).await {
         Ok(s) => {
-            kv("speaker", s.current.clone());
-            kv("speaker_running", s.running.to_string());
-            kv("speaker_error", s.error.clone());
+            kv(&mut out, "speaker", s.current.clone());
+            kv(&mut out, "speaker_running", s.running.to_string());
+            kv(&mut out, "speaker_error", s.error.clone());
             for (id, profile, name) in &s.presets {
                 out.push_str(&format!(
                     "preset={}|{}|{}\n",
@@ -82,7 +99,34 @@ async fn render(buses: &Buses) -> String {
                 ));
             }
         }
-        Err(e) => kv("speaker_error", e),
+        Err(e) => kv(&mut out, "speaker_error", e),
+    }
+    kv(
+        &mut out,
+        "noise",
+        match mic::load(buses.session.clone()).await {
+            Ok(m) if m.enabled => "on".into(),
+            Ok(_) => "off".into(),
+            Err(e) => format!("missing {e}"),
+        },
+    );
+    match audio::load() {
+        Ok(a) => {
+            kv(&mut out, "default_output", a.default_output);
+            kv(&mut out, "default_input", a.default_input);
+            for (key, list) in [("output", a.outputs), ("input", a.inputs)] {
+                for d in list {
+                    out.push_str(&format!(
+                        "{key}={}|{}|{}|{}\n",
+                        clean(&d.name),
+                        clean(&d.label),
+                        d.volume,
+                        d.mute
+                    ));
+                }
+            }
+        }
+        Err(e) => kv(&mut out, "audio_error", e),
     }
     out.push_str("end\n");
     out
@@ -115,8 +159,40 @@ fn listen(conn: Connection, rules: &'static [&'static str], tx: mpsc::Sender<()>
     }
 }
 
+/// Device, default and volume changes from the sound server. Stream events (sink-input, source-output) are
+/// ignored: they come with every app that plays or records.
+fn listen_audio(tx: mpsc::Sender<()>) {
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let Ok(mut child) = std::process::Command::new("pactl")
+            .arg("subscribe")
+            .env("LC_ALL", "C")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            eprintln!("g14d-shell: cannot run `pactl subscribe`");
+            return;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return;
+        };
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let relevant = [" on sink #", " on source #", " on server", " on card #"]
+                .iter()
+                .any(|k| line.contains(k));
+            if relevant && tx.send(()).is_err() {
+                break;
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+}
+
 fn watch(buses: Buses) -> ExitCode {
     let (tx, rx) = mpsc::channel();
+    listen_audio(tx.clone());
     listen(buses.system.clone(), &SYSTEM_RULES, tx.clone());
     listen(buses.session.clone(), &SESSION_RULES, tx);
     let mut last = String::new();
@@ -137,7 +213,36 @@ fn watch(buses: Buses) -> ExitCode {
     }
 }
 
+fn on_off(v: &str) -> Result<bool, String> {
+    match v {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => Err(format!("expected on or off, got `{v}`")),
+    }
+}
+
+fn percent(v: &str) -> Result<u32, String> {
+    v.parse::<f64>()
+        .map(|p| p.round().clamp(0.0, 150.0) as u32)
+        .map_err(|_| format!("bad volume `{v}`"))
+}
+
 fn set(buses: Buses, what: &str, value: Option<&str>) -> Result<(), String> {
+    let sound = match (what, value) {
+        ("output", Some(v)) => Some(AudioWrite::Output(v.into())),
+        ("input", Some(v)) => Some(AudioWrite::Input(v.into())),
+        ("volume", Some(v)) => Some(AudioWrite::OutputVolume(percent(v)?)),
+        ("mic-volume", Some(v)) => Some(AudioWrite::InputVolume(percent(v)?)),
+        ("mute", Some(v)) => Some(AudioWrite::OutputMute(on_off(v)?)),
+        ("mic-mute", Some(v)) => Some(AudioWrite::InputMute(on_off(v)?)),
+        _ => None,
+    };
+    if let Some(w) = sound {
+        return audio::apply(w);
+    }
+    if let ("noise", Some(v)) = (what, value) {
+        return zbus::block_on(mic::apply(buses.session, MicWrite::Enabled(on_off(v)?)));
+    }
     let w = match (what, value) {
         ("profile", Some(v)) => {
             let p = Profile::ALL
@@ -162,7 +267,8 @@ fn set(buses: Buses, what: &str, value: Option<&str>) -> Result<(), String> {
 }
 
 const USAGE: &str = "usage: g14d-shell state | watch | set profile <quiet|balanced|performance> | \
-set speaker <id> | set keyboard <0-3> | set charge-once";
+set speaker <id> | set keyboard <0-3> | set charge-once | set output|input <device> | \
+set volume|mic-volume <0-150> | set mute|mic-mute|noise <on|off>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

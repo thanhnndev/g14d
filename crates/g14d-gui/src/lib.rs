@@ -1,5 +1,6 @@
 //! Shared by the g14d GUI binaries: D-Bus clients for asusd, the g14d daemon and the face service.
 
+pub mod audio;
 pub mod dbus;
 pub mod face;
 pub mod mic;

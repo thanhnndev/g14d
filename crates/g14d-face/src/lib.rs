@@ -9,5 +9,7 @@ pub mod png;
 pub mod quant;
 pub mod qyunet;
 pub mod runtime;
+pub mod service;
 pub mod sface;
+pub mod store;
 pub mod yunet;

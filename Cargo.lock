@@ -899,8 +899,10 @@ dependencies = [
 name = "g14d-face"
 version = "0.0.1"
 dependencies = [
+ "blocking",
  "g14d-npu",
  "libc",
+ "zbus",
 ]
 
 [[package]]

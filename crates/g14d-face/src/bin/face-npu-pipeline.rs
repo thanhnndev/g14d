@@ -16,7 +16,13 @@ const SCALE: usize = 2;
 
 fn open(dir: &Path) -> Design {
     let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap();
-    let v: Vec<usize> = meta.lines().next().unwrap().split(' ').map(|s| s.parse().unwrap()).collect();
+    let v: Vec<usize> = meta
+        .lines()
+        .next()
+        .unwrap()
+        .split(' ')
+        .map(|s| s.parse().unwrap())
+        .collect();
     let mut d = Design::full_elf(&dir.join("design.elf"), "main:run").expect("open design");
     for &n in &v[..4] {
         d.add_buffer(n).unwrap();
@@ -33,18 +39,25 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let net = yunet::YuNet::from_onnx(&onnx::load(&std::fs::read(&a[1]).unwrap()).unwrap()).unwrap();
+    let net =
+        yunet::YuNet::from_onnx(&onnx::load(&std::fs::read(&a[1]).unwrap()).unwrap()).unwrap();
     let sf = sface::SFace::from_onnx(&onnx::load(&std::fs::read(&a[2]).unwrap()).unwrap()).unwrap();
     let raw = std::fs::read(&a[3]).unwrap();
     let (ydir, sdir, out) = (Path::new(&a[4]), Path::new(&a[5]), Path::new(&a[7]));
     std::fs::create_dir_all(out).unwrap();
-    let lit: Vec<&[u8]> =
-        raw.chunks_exact(W * H).filter(|f| f.iter().map(|&v| v as u64).sum::<u64>() / (W * H) as u64 > 20).collect();
+    let lit: Vec<&[u8]> = raw
+        .chunks_exact(W * H)
+        .filter(|f| f.iter().map(|&v| v as u64).sum::<u64>() / (W * H) as u64 > 20)
+        .collect();
 
     // YuNet quantisation, as face-yunet-npu-design
     let g = NGraph::from_yunet(&net);
     let (cal, test) = lit.split_at(lit.len() / 2);
-    let cal: Vec<&[u8]> = cal.iter().step_by((cal.len() / 40).max(1)).cloned().collect();
+    let cal: Vec<&[u8]> = cal
+        .iter()
+        .step_by((cal.len() / 40).max(1))
+        .cloned()
+        .collect();
     let taps: Vec<Vec<yunet::T>> = cal
         .iter()
         .map(|f| {
@@ -56,7 +69,11 @@ fn main() {
     drop(taps);
     let (_, ph, pw) = yunet::prepare(lit[0], W, H, SCALE);
     let yp = npu::plan_yunet(&qy, ph, pw).unwrap();
-    assert_eq!(yp.plan.params, std::fs::read(ydir.join("params.bin")).unwrap(), "YuNet design was built with other params");
+    assert_eq!(
+        yp.plan.params,
+        std::fs::read(ydir.join("params.bin")).unwrap(),
+        "YuNet design was built with other params"
+    );
 
     // SFace quantisation, as face-npu-design on aligned crops
     let crops = std::fs::read(&a[6]).unwrap();
@@ -70,16 +87,31 @@ fn main() {
             t
         })
         .collect();
-    let qs = quant::QSFace::calibrate(&sf, &staps, quant::Options { per_channel_weights: true, clip_fraction: 1e-4 });
+    let qs = quant::QSFace::calibrate(
+        &sf,
+        &staps,
+        quant::Options {
+            per_channel_weights: true,
+            clip_fraction: 1e-4,
+        },
+    );
     let sp = npu::plan(&qs, 0, qs.layers.len()).unwrap();
-    assert_eq!(sp.params, std::fs::read(sdir.join("params.bin")).unwrap(), "SFace design was built with other params");
+    assert_eq!(
+        sp.params,
+        std::fs::read(sdir.join("params.bin")).unwrap(),
+        "SFace design was built with other params"
+    );
     let last = sp.layers.last().unwrap();
 
     let t = Instant::now();
     let mut ynpu = open(ydir);
     let mut snpu = open(sdir);
-    println!("open both designs: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
-    let (mut t_y, mut t_dec, mut t_s, mut t_fc, mut t_all) = (vec![], vec![], vec![], vec![], vec![]);
+    println!(
+        "open both designs: {:.1} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    let (mut t_y, mut t_dec, mut t_s, mut t_fc, mut t_all) =
+        (vec![], vec![], vec![], vec![], vec![]);
     let (mut both, mut lost, mut extra) = (0, 0, 0);
     let (mut cos_e, mut kerr) = (vec![], vec![]);
     let mut grid: Vec<u8> = Vec::new();
@@ -99,10 +131,22 @@ fn main() {
         let heads = qy.heads.map(|t| {
             let (c, hh, ww) = yp.shapes[t];
             let off = yp.locs[t].off;
-            let bytes: Vec<i8> = ynpu.buffer(2)[off..off + hh * c * npu::wp(ww)].iter().map(|&v| v as i8).collect();
+            let bytes: Vec<i8> = ynpu.buffer(2)[off..off + hh * c * npu::wp(ww)]
+                .iter()
+                .map(|&v| v as i8)
+                .collect();
             let chw = npu::from_layout(&bytes, c, hh, ww);
             let n = hh * ww;
-            yunet::T { c, h: hh, w: ww, d: chw.iter().enumerate().map(|(j, &v)| v as f32 * qy.scales[t][j / n]).collect() }
+            yunet::T {
+                c,
+                h: hh,
+                w: ww,
+                d: chw
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &v)| v as f32 * qy.scales[t][j / n])
+                    .collect(),
+            }
         });
         let mut faces = NGraph::decode(&heads, 0.6);
         for fc in &mut faces {
@@ -123,7 +167,10 @@ fn main() {
             snpu.dispatch(if first { 3 } else { 1 }, 4, 5000).unwrap();
             t_s.push(ts.elapsed().as_secs_f64() * 1e3);
             let tf = Instant::now();
-            let lastb: Vec<i8> = snpu.buffer(2)[..last.out_bytes()].iter().map(|&v| v as i8).collect();
+            let lastb: Vec<i8> = snpu.buffer(2)[..last.out_bytes()]
+                .iter()
+                .map(|&v| v as i8)
+                .collect();
             let e = qs.embed(&npu::from_layout(&lastb, last.cout(), last.ho(), last.wo()));
             t_fc.push(tf.elapsed().as_secs_f64() * 1e3);
             e
@@ -136,7 +183,13 @@ fn main() {
         match (rf.first(), faces.first(), &emb) {
             (Some(r), Some(x), Some(e)) => {
                 both += 1;
-                kerr.push(r.kps.iter().zip(&x.kps).map(|(p, q)| (((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)) as f64).sqrt()).fold(0f64, f64::max));
+                kerr.push(
+                    r.kps
+                        .iter()
+                        .zip(&x.kps)
+                        .map(|(p, q)| (((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)) as f64).sqrt())
+                        .fold(0f64, f64::max),
+                );
                 cos_e.push(sface::cosine(&sf.forward(&yunet::align(f, W, H, r), None), e) as f64);
             }
             (Some(_), None, _) => lost += 1,
@@ -155,7 +208,12 @@ fn main() {
                         rgb[i..i + 3].copy_from_slice(&c);
                     }
                 };
-                let (x0, y0, x1, y1) = (fc.x as i32, fc.y as i32, (fc.x + fc.w) as i32, (fc.y + fc.h) as i32);
+                let (x0, y0, x1, y1) = (
+                    fc.x as i32,
+                    fc.y as i32,
+                    (fc.x + fc.w) as i32,
+                    (fc.y + fc.h) as i32,
+                );
                 for t in 0..2 {
                     for x in x0..=x1 {
                         put(x, y0 + t, [255, 140, 0]);
@@ -174,7 +232,11 @@ fn main() {
                     }
                 }
             }
-            std::fs::write(out.join(format!("npu_det_{k}.png")), png::encode(W, H, 3, &rgb)).unwrap();
+            std::fs::write(
+                out.join(format!("npu_det_{k}.png")),
+                png::encode(W, H, 3, &rgb),
+            )
+            .unwrap();
         }
     }
     let cnt = grid.len() / n112;
@@ -185,12 +247,20 @@ fn main() {
         for i in 0..cnt {
             for y in 0..112 {
                 let d = ((i / cols) * 112 + y) * cols * 112 + (i % cols) * 112;
-                img[d..d + 112].copy_from_slice(&grid[i * n112 + y * 112..i * n112 + (y + 1) * 112]);
+                img[d..d + 112]
+                    .copy_from_slice(&grid[i * n112 + y * 112..i * n112 + (y + 1) * 112]);
             }
         }
-        std::fs::write(out.join("npu_aligned.png"), png::encode(cols * 112, rows * 112, 1, &img)).unwrap();
+        std::fs::write(
+            out.join("npu_aligned.png"),
+            png::encode(cols * 112, rows * 112, 1, &img),
+        )
+        .unwrap();
     }
-    println!("{} test frames: NPU and fp32 CPU both find the face on {both}, NPU misses {lost}, NPU extra {extra}", test.len());
+    println!(
+        "{} test frames: NPU and fp32 CPU both find the face on {both}, NPU misses {lost}, NPU extra {extra}",
+        test.len()
+    );
     println!(
         "  landmarks NPU vs fp32: median {:.2} px, max {:.2} px; embedding cosine NPU pipeline vs fp32 pipeline: min {:.4} median {:.4}",
         pct(&mut kerr, 0.5),
@@ -198,7 +268,17 @@ fn main() {
         pct(&mut cos_e, 0.0),
         pct(&mut cos_e, 0.5)
     );
-    for (name, v) in [("YuNet NPU (sync+dispatch)", &mut t_y), ("decode+align CPU", &mut t_dec), ("SFace NPU (sync+dispatch)", &mut t_s), ("Gemm CPU", &mut t_fc), ("whole frame", &mut t_all)] {
-        println!("  {name:28} p50 {:.2} ms  p99 {:.2} ms", pct(v, 0.5), pct(v, 0.99));
+    for (name, v) in [
+        ("YuNet NPU (sync+dispatch)", &mut t_y),
+        ("decode+align CPU", &mut t_dec),
+        ("SFace NPU (sync+dispatch)", &mut t_s),
+        ("Gemm CPU", &mut t_fc),
+        ("whole frame", &mut t_all),
+    ] {
+        println!(
+            "  {name:28} p50 {:.2} ms  p99 {:.2} ms",
+            pct(v, 0.5),
+            pct(v, 0.99)
+        );
     }
 }

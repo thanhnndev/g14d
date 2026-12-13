@@ -46,8 +46,12 @@ impl NGraph {
     pub fn from_yunet(y: &YuNet) -> NGraph {
         let mut steps: Vec<NStep> = Vec::new();
         let mut map = vec![0usize; y.steps.len() + 1]; // yunet tensor → ngraph tensor
-        let head_convs: std::collections::HashSet<usize> =
-            y.heads.iter().flatten().flat_map(|&t| [t, y.steps[t - 1].inputs[0]]).collect();
+        let head_convs: std::collections::HashSet<usize> = y
+            .heads
+            .iter()
+            .flatten()
+            .flat_map(|&t| [t, y.steps[t - 1].inputs[0]])
+            .collect();
         let mut pending_up: std::collections::HashMap<usize, usize> = Default::default();
         for (i, s) in y.steps.iter().enumerate() {
             let t = i + 1;
@@ -56,11 +60,17 @@ impl NGraph {
             }
             match &s.op {
                 Op::Conv(c) => {
-                    steps.push(NStep { op: NOp::Conv(c.clone()), inputs: vec![map[s.inputs[0]]] });
+                    steps.push(NStep {
+                        op: NOp::Conv(c.clone()),
+                        inputs: vec![map[s.inputs[0]]],
+                    });
                     map[t] = steps.len();
                 }
                 Op::MaxPool2 => {
-                    steps.push(NStep { op: NOp::MaxPool2, inputs: vec![map[s.inputs[0]]] });
+                    steps.push(NStep {
+                        op: NOp::MaxPool2,
+                        inputs: vec![map[s.inputs[0]]],
+                    });
                     map[t] = steps.len();
                 }
                 Op::Upsample2 => {
@@ -73,7 +83,10 @@ impl NGraph {
                         (Some(&l), None) => (l, map[b]),
                         _ => panic!("Add without exactly one upsampled input"),
                     };
-                    steps.push(NStep { op: NOp::UpAdd, inputs: vec![low, high] });
+                    steps.push(NStep {
+                        op: NOp::UpAdd,
+                        inputs: vec![low, high],
+                    });
                     map[t] = steps.len();
                 }
             }
@@ -82,9 +95,13 @@ impl NGraph {
         for (l, hs) in y.heads.iter().enumerate() {
             // hs: cls, obj, bbox, kps (each a k3 conv after a pw conv)
             let src = y.steps[y.steps[hs[0] - 1].inputs[0] - 1].inputs[0];
-            let (mut pw_w, mut pw_b, mut dw_w, mut dw_b) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut pw_w, mut pw_b, mut dw_w, mut dw_b) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for &h in hs {
-                let (Op::Conv(dw), Op::Conv(pw)) = (&y.steps[h - 1].op, &y.steps[y.steps[h - 1].inputs[0] - 1].op) else {
+                let (Op::Conv(dw), Op::Conv(pw)) = (
+                    &y.steps[h - 1].op,
+                    &y.steps[y.steps[h - 1].inputs[0] - 1].op,
+                ) else {
                     panic!("head shape")
                 };
                 assert!(pw.k == 1 && dw.k == 3 && dw.groups == dw.cin && !pw.relu && !dw.relu);
@@ -94,17 +111,48 @@ impl NGraph {
                 dw_b.extend(&dw.b);
             }
             assert_eq!(pw_b.len(), HEAD_C);
-            let pw = YConv { cin: 64, cout: HEAD_C, k: 1, stride: 1, pad: 0, groups: 1, w: pw_w, b: pw_b, relu: false };
-            let dw = YConv { cin: HEAD_C, cout: HEAD_C, k: 3, stride: 1, pad: 1, groups: HEAD_C, w: dw_w, b: dw_b, relu: false };
-            steps.push(NStep { op: NOp::Conv(pw), inputs: vec![map[src]] });
-            steps.push(NStep { op: NOp::Conv(dw), inputs: vec![steps.len()] });
+            let pw = YConv {
+                cin: 64,
+                cout: HEAD_C,
+                k: 1,
+                stride: 1,
+                pad: 0,
+                groups: 1,
+                w: pw_w,
+                b: pw_b,
+                relu: false,
+            };
+            let dw = YConv {
+                cin: HEAD_C,
+                cout: HEAD_C,
+                k: 3,
+                stride: 1,
+                pad: 1,
+                groups: HEAD_C,
+                w: dw_w,
+                b: dw_b,
+                relu: false,
+            };
+            steps.push(NStep {
+                op: NOp::Conv(pw),
+                inputs: vec![map[src]],
+            });
+            steps.push(NStep {
+                op: NOp::Conv(dw),
+                inputs: vec![steps.len()],
+            });
             heads[l] = steps.len();
         }
         NGraph { steps, heads }
     }
 
     pub fn forward(&self, grey: &[f32], h: usize, w: usize) -> Vec<T> {
-        let mut ts = vec![T { c: 1, h, w, d: grey.to_vec() }];
+        let mut ts = vec![T {
+            c: 1,
+            h,
+            w,
+            d: grey.to_vec(),
+        }];
         for s in &self.steps {
             let x = &ts[s.inputs[0]];
             let y = match &s.op {
@@ -113,7 +161,12 @@ impl NGraph {
                 NOp::UpAdd => {
                     let u = crate::yunet::upsample2(x);
                     let b = &ts[s.inputs[1]];
-                    T { c: b.c, h: b.h, w: b.w, d: u.d.iter().zip(&b.d).map(|(p, q)| p + q).collect() }
+                    T {
+                        c: b.c,
+                        h: b.h,
+                        w: b.w,
+                        d: u.d.iter().zip(&b.d).map(|(p, q)| p + q).collect(),
+                    }
                 }
             };
             ts.push(y);
@@ -123,8 +176,16 @@ impl NGraph {
 
     /// Decode head maps (CHW, 16 channels) as YuNet does.
     pub fn decode(heads: &[T; 3], min_score: f32) -> Vec<Face> {
-        let split = |t: &T, c0: usize, n: usize| T { c: n, h: t.h, w: t.w, d: t.d[c0 * t.h * t.w..(c0 + n) * t.h * t.w].to_vec() };
-        let dummy = YuNet { steps: Vec::new(), heads: [[0; 4]; 3] };
+        let split = |t: &T, c0: usize, n: usize| T {
+            c: n,
+            h: t.h,
+            w: t.w,
+            d: t.d[c0 * t.h * t.w..(c0 + n) * t.h * t.w].to_vec(),
+        };
+        let dummy = YuNet {
+            steps: Vec::new(),
+            heads: [[0; 4]; 3],
+        };
         dummy.decode(
             |l, k| {
                 let (c0, n) = [(0, 1), (1, 1), (2, 4), (6, 10)][k];
@@ -158,16 +219,24 @@ pub struct QYuNet {
 }
 
 fn act_max(samples: &[&[f32]], clip_fraction: f64) -> f32 {
-    let mut all: Vec<f32> = samples.iter().flat_map(|s| s.iter().map(|v| v.abs())).collect();
+    let mut all: Vec<f32> = samples
+        .iter()
+        .flat_map(|s| s.iter().map(|v| v.abs()))
+        .collect();
     let idx = (((all.len() as f64) * (1.0 - clip_fraction)) as usize).min(all.len() - 1);
-    *all.select_nth_unstable_by(idx, |a, b| a.partial_cmp(b).unwrap()).1
+    *all.select_nth_unstable_by(idx, |a, b| a.partial_cmp(b).unwrap())
+        .1
 }
 
 fn multipliers(rp: &[f64], rn: &[f64]) -> (i32, Vec<i16>, Vec<i16>) {
     let big = rp.iter().chain(rn).fold(0f64, |a, v| a.max(v.abs()));
     let shift = ((32767.0 / big).log2().floor() as i32).min(40);
     let q = |r: f64| (r * 2f64.powi(shift)).round().clamp(-32768.0, 32767.0) as i16;
-    (shift, rp.iter().map(|r| q(*r)).collect(), rn.iter().map(|r| q(*r)).collect())
+    (
+        shift,
+        rp.iter().map(|r| q(*r)).collect(),
+        rn.iter().map(|r| q(*r)).collect(),
+    )
 }
 
 impl QYuNet {
@@ -183,7 +252,8 @@ impl QYuNet {
                 scales.push(
                     (0..c)
                         .map(|ch| {
-                            let s: Vec<&[f32]> = taps.iter().map(|x| &x[t].d[ch * n..(ch + 1) * n]).collect();
+                            let s: Vec<&[f32]> =
+                                taps.iter().map(|x| &x[t].d[ch * n..(ch + 1) * n]).collect();
                             act_max(&s, clip_fraction).max(1e-6) / 127.0
                         })
                         .collect(),
@@ -199,7 +269,15 @@ impl QYuNet {
         let mut steps = Vec::new();
         for (i, s) in g.steps.iter().enumerate() {
             let sy = &scales[i + 1];
-            let mut q = QStep { op: s.op.clone(), inputs: s.inputs.clone(), w: vec![], b: vec![], mp: vec![], mn: vec![], shift: 0 };
+            let mut q = QStep {
+                op: s.op.clone(),
+                inputs: s.inputs.clone(),
+                w: vec![],
+                b: vec![],
+                mp: vec![],
+                mn: vec![],
+                shift: 0,
+            };
             match &s.op {
                 NOp::Conv(c) => {
                     let sx = &scales[s.inputs[0]];
@@ -215,15 +293,30 @@ impl QYuNet {
                             c.w[j] as f64 * sx[if first { 0 } else { ci }] as f64
                         })
                         .collect();
-                    let sw: Vec<f64> =
-                        (0..c.cout).map(|o| wf[o * per..(o + 1) * per].iter().fold(0f64, |a, v| a.max(v.abs())).max(1e-12) / 127.0).collect();
-                    let wq: Vec<i8> = wf.iter().enumerate().map(|(j, v)| (v / sw[j / per]).round().clamp(-127.0, 127.0) as i8).collect();
+                    let sw: Vec<f64> = (0..c.cout)
+                        .map(|o| {
+                            wf[o * per..(o + 1) * per]
+                                .iter()
+                                .fold(0f64, |a, v| a.max(v.abs()))
+                                .max(1e-12)
+                                / 127.0
+                        })
+                        .collect();
+                    let wq: Vec<i8> = wf
+                        .iter()
+                        .enumerate()
+                        .map(|(j, v)| (v / sw[j / per]).round().clamp(-127.0, 127.0) as i8)
+                        .collect();
                     q.b = (0..c.cout)
                         .map(|o| {
                             let mut b = c.b[o] as f64;
                             if first {
                                 // input real = q + 128 (scale 1)
-                                b += 128.0 * c.w[o * per..(o + 1) * per].iter().map(|v| *v as f64).sum::<f64>();
+                                b += 128.0
+                                    * c.w[o * per..(o + 1) * per]
+                                        .iter()
+                                        .map(|v| *v as f64)
+                                        .sum::<f64>();
                             }
                             (b / sw[o]).round() as i32
                         })
@@ -232,7 +325,8 @@ impl QYuNet {
                         // layer 0 runs as a pointwise conv over the im2col input
                         let mut w = vec![0i8; c.cout * IM2COL_C];
                         for o in 0..c.cout {
-                            w[o * IM2COL_C..o * IM2COL_C + 9].copy_from_slice(&wq[o * 9..o * 9 + 9]);
+                            w[o * IM2COL_C..o * IM2COL_C + 9]
+                                .copy_from_slice(&wq[o * 9..o * 9 + 9]);
                         }
                         w
                     } else {
@@ -253,7 +347,11 @@ impl QYuNet {
             }
             steps.push(q);
         }
-        QYuNet { steps, scales, heads: g.heads }
+        QYuNet {
+            steps,
+            scales,
+            heads: g.heads,
+        }
     }
 
     /// Integer forward. `x0` is the im2col input of layer 0 (`im2col`). Returns every tensor, CHW int8.
@@ -277,7 +375,16 @@ impl QYuNet {
         self.heads.map(|h| {
             let t = &ts[h];
             let n = t.h * t.w;
-            T { c: t.c, h: t.h, w: t.w, d: t.d.iter().enumerate().map(|(j, &v)| v as f32 * self.scales[h][j / n]).collect() }
+            T {
+                c: t.c,
+                h: t.h,
+                w: t.w,
+                d: t.d
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &v)| v as f32 * self.scales[h][j / n])
+                    .collect(),
+            }
         })
     }
 }
@@ -301,15 +408,21 @@ pub fn im2col(grey: &[f32], h: usize, w: usize) -> QT {
         for y in 0..ho {
             for x in 0..wo {
                 let (iy, ix) = ((2 * y + ky) as isize - 1, (2 * x + kx) as isize - 1);
-                d[(t * ho + y) * wo + x] = if iy < 0 || ix < 0 || iy >= h as isize || ix >= w as isize {
-                    -128
-                } else {
-                    (grey[iy as usize * w + ix as usize] as i32 - 128) as i8
-                };
+                d[(t * ho + y) * wo + x] =
+                    if iy < 0 || ix < 0 || iy >= h as isize || ix >= w as isize {
+                        -128
+                    } else {
+                        (grey[iy as usize * w + ix as usize] as i32 - 128) as i8
+                    };
             }
         }
     }
-    QT { c: IM2COL_C, h: ho, w: wo, d }
+    QT {
+        c: IM2COL_C,
+        h: ho,
+        w: wo,
+        d,
+    }
 }
 
 fn pw_i8(q: &QStep, x: &QT, cout: usize, cin: usize) -> QT {
@@ -331,7 +444,12 @@ fn pw_i8(q: &QStep, x: &QT, cout: usize, cin: usize) -> QT {
             *y = requant(a, q.mp[o], q.mn[o], q.shift);
         }
     }
-    QT { c: cout, h: x.h, w: x.w, d }
+    QT {
+        c: cout,
+        h: x.h,
+        w: x.w,
+        d,
+    }
 }
 
 fn dw_i8(q: &QStep, x: &QT, c: &YConv) -> QT {
@@ -344,7 +462,10 @@ fn dw_i8(q: &QStep, x: &QT, c: &YConv) -> QT {
             for xx in 0..w {
                 let mut acc = q.b[o];
                 for t in 0..9 {
-                    let (iy, ix) = (y as isize + (t / 3) as isize - 1, xx as isize + (t % 3) as isize - 1);
+                    let (iy, ix) = (
+                        y as isize + (t / 3) as isize - 1,
+                        xx as isize + (t % 3) as isize - 1,
+                    );
                     if iy >= 0 && ix >= 0 && iy < h as isize && ix < w as isize {
                         acc += q.w[o * 9 + t] as i32 * xc[iy as usize * w + ix as usize] as i32;
                     }
@@ -379,7 +500,9 @@ fn upadd_i8(q: &QStep, low: &QT, high: &QT) -> QT {
             for x in 0..w {
                 let a = low.d[(ch * low.h + y / 2) * low.w + x / 2] as i64;
                 let b = high.d[(ch * h + y) * w + x] as i64;
-                d[(ch * h + y) * w + x] = rshift_round(a * q.mp[ch] as i64 + b * q.mn[ch] as i64, q.shift).clamp(-128, 127) as i8;
+                d[(ch * h + y) * w + x] =
+                    rshift_round(a * q.mp[ch] as i64 + b * q.mn[ch] as i64, q.shift)
+                        .clamp(-128, 127) as i8;
             }
         }
     }

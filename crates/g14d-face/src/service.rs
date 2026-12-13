@@ -1,0 +1,347 @@
+//! The face service's work, without its transports (D-Bus, PAM sockets): load the recognizer when needed, run one
+//! authentication attempt or one enrollment at a time on the IR camera.
+
+use crate::camera::{self, Camera};
+use crate::runtime::{self, Recognizer};
+use crate::store::{self, Model, Settings, Store};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Detection score a face must reach to be used.
+const MIN_SCORE: f32 = 0.8;
+/// Smallest face width (pixels of the 640×400 frame) used; smaller means too far.
+const MIN_FACE_W: f32 = 80.0;
+pub const ENROLL_FRAMES: u32 = 10;
+const ENROLL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Match {
+        score: f32,
+        model: String,
+    },
+    /// A live face was seen and none matched.
+    NoMatch {
+        score: f32,
+    },
+    Unavail(String),
+}
+
+pub struct Config {
+    pub state_dir: PathBuf,
+    /// NPU artifacts (g14d-face-setup); missing → CPU.
+    pub npu_dir: PathBuf,
+    pub models_dir: Option<PathBuf>,
+}
+
+struct Loaded {
+    rec: Box<dyn Recognizer>,
+    last_used: Instant,
+}
+
+pub struct Core {
+    pub store: Store,
+    cfg: Config,
+    /// The recognizer, loaded on demand; holding this lock also means owning the camera.
+    busy: Mutex<Option<Loaded>>,
+}
+
+/// What the settings page shows.
+pub struct Status {
+    pub camera: bool,
+    pub npu: bool,
+    pub models_ok: bool,
+    pub backend: String,
+}
+
+impl Core {
+    pub fn new(cfg: Config) -> std::io::Result<Core> {
+        Ok(Core {
+            store: Store::open(&cfg.state_dir)?,
+            cfg,
+            busy: Mutex::new(None),
+        })
+    }
+
+    pub fn status(&self) -> Status {
+        let npu = self.cfg.npu_dir.join("runtime.bin").is_file()
+            && cfg!(feature = "xrt")
+            && std::path::Path::new("/dev/accel/accel0").exists();
+        let backend = match self.busy.try_lock() {
+            Ok(g) => g
+                .as_ref()
+                .map(|l| l.rec.name().to_string())
+                .unwrap_or_default(),
+            Err(_) => "busy".into(),
+        };
+        Status {
+            camera: camera::find().is_some(),
+            npu,
+            models_ok: self.cfg.models_dir.is_some(),
+            backend,
+        }
+    }
+
+    /// Wait for the camera until `deadline`.
+    fn lock(&self, deadline: Instant) -> Option<MutexGuard<'_, Option<Loaded>>> {
+        loop {
+            match self.busy.try_lock() {
+                Ok(g) => return Some(g),
+                Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+                Err(_) if Instant::now() >= deadline => return None,
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    fn load(&self, slot: &mut Option<Loaded>) -> Result<(), String> {
+        if slot.is_some() {
+            return Ok(());
+        }
+        let t = Instant::now();
+        let rec: Box<dyn Recognizer> = match self.load_npu() {
+            Ok(r) => r,
+            Err(e) => {
+                if self.cfg.npu_dir.join("runtime.bin").is_file() {
+                    eprintln!("g14d-faced: NPU not used ({e}); falling back to the CPU");
+                }
+                let m = self
+                    .cfg
+                    .models_dir
+                    .as_ref()
+                    .ok_or("face models are not installed")?;
+                Box::new(runtime::Cpu::load(m)?)
+            }
+        };
+        eprintln!(
+            "g14d-faced: {} recognizer loaded in {:.0} ms",
+            rec.name(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        *slot = Some(Loaded {
+            rec,
+            last_used: Instant::now(),
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "xrt")]
+    fn load_npu(&self) -> Result<Box<dyn Recognizer>, String> {
+        Ok(Box::new(runtime::Npu::load(&self.cfg.npu_dir)?))
+    }
+    #[cfg(not(feature = "xrt"))]
+    fn load_npu(&self) -> Result<Box<dyn Recognizer>, String> {
+        Err("built without NPU support".into())
+    }
+
+    fn done(&self, slot: &mut Option<Loaded>) {
+        if self.store.settings().warm_minutes == 0 {
+            *slot = None;
+        } else if let Some(l) = slot {
+            l.last_used = Instant::now();
+        }
+    }
+
+    /// Unload the recognizer after `warm_minutes` without use (called now and then).
+    pub fn expire(&self) {
+        let warm = Duration::from_secs(self.store.settings().warm_minutes as u64 * 60);
+        if let Ok(mut g) = self.busy.try_lock()
+            && g.as_ref().is_some_and(|l| l.last_used.elapsed() >= warm)
+        {
+            *g = None;
+        }
+    }
+
+    /// One authentication attempt for `uid`, at most `timeout`. `info` gets text to show the user.
+    pub fn authenticate(&self, uid: u32, timeout: Duration, info: &mut dyn FnMut(&str)) -> Outcome {
+        let deadline = Instant::now() + timeout;
+        let models = match self.store.models(uid) {
+            Ok(m) if m.is_empty() => return Outcome::Unavail("no face enrolled".into()),
+            Ok(m) => m,
+            Err(e) => return Outcome::Unavail(e),
+        };
+        let threshold = self.store.settings().threshold as f32;
+        let Some(mut slot) = self.lock(deadline) else {
+            return Outcome::Unavail("the camera is busy".into());
+        };
+        if let Err(e) = self.load(&mut slot) {
+            return Outcome::Unavail(e);
+        }
+        let Some(path) = camera::find() else {
+            return Outcome::Unavail("no IR camera".into());
+        };
+        let mut cam = match Camera::open(&path) {
+            Ok(c) => c,
+            Err(e) => return Outcome::Unavail(format!("camera: {e}")),
+        };
+        info("Looking for your face…");
+        let rec = &mut slot.as_mut().unwrap().rec;
+        let mut best: Option<f32> = None;
+        let mut result = None;
+        let mut err = None;
+        let r = camera::pairs(&mut cam, deadline, |p| {
+            match rec.analyse(&p.lit, MIN_SCORE) {
+                Ok(Some(seen))
+                    if seen.face.w >= MIN_FACE_W
+                        && runtime::lit_by_emitter(&p.lit, &p.dark, &seen.face) =>
+                {
+                    if let Some((score, model)) = store::best_match(&models, &seen.embedding) {
+                        best = Some(best.map_or(score, |b: f32| b.max(score)));
+                        if score >= threshold {
+                            result = Some(Outcome::Match { score, model });
+                            return false;
+                        }
+                    }
+                    true
+                }
+                Ok(_) => true,
+                Err(e) => {
+                    err = Some(e);
+                    false
+                }
+            }
+        });
+        drop(cam);
+        self.done(&mut slot);
+        if let Some(r) = result {
+            return r;
+        }
+        if let Some(e) = err.or(r.err().map(|e| e.to_string())) {
+            return Outcome::Unavail(e);
+        }
+        match best {
+            Some(score) => Outcome::NoMatch { score },
+            None => Outcome::Unavail("no face seen".into()),
+        }
+    }
+
+    /// Capture a new face model for `uid`; `progress(captured, needed, hint)`. Returns the new model's id.
+    pub fn enroll(
+        &self,
+        uid: u32,
+        name: &str,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u32, u32, &str),
+    ) -> Result<String, String> {
+        let deadline = Instant::now() + ENROLL_TIMEOUT;
+        let mut slot = self
+            .lock(Instant::now() + Duration::from_secs(5))
+            .ok_or("the camera is busy")?;
+        self.load(&mut slot)?;
+        let path = camera::find().ok_or("no IR camera")?;
+        let mut cam = Camera::open(&path).map_err(|e| format!("camera: {e}"))?;
+        let rec = &mut slot.as_mut().unwrap().rec;
+        let mut got: Vec<Vec<f32>> = Vec::new();
+        let mut err = None;
+        let mut last_hint = String::new();
+        let mut n = 0;
+        progress(0, ENROLL_FRAMES, "Look at the camera");
+        camera::pairs(&mut cam, deadline, |p| {
+            n += 1;
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            if n <= 3 {
+                return true; // auto exposure
+            }
+            let hint = match rec.analyse(&p.lit, MIN_SCORE) {
+                Err(e) => {
+                    err = Some(e);
+                    return false;
+                }
+                Ok(None) => "Look at the camera",
+                Ok(Some(s)) if s.face.w < MIN_FACE_W => "Move closer",
+                Ok(Some(s)) if !runtime::lit_by_emitter(&p.lit, &p.dark, &s.face) => {
+                    "Face the camera"
+                }
+                Ok(Some(s)) => {
+                    // skip near-duplicates so the model covers some head movement
+                    if got
+                        .last()
+                        .is_none_or(|l| crate::sface::cosine(l, &s.embedding) < 0.98)
+                    {
+                        got.push(s.embedding);
+                        progress(got.len() as u32, ENROLL_FRAMES, "Turn your head a little");
+                    }
+                    return (got.len() as u32) < ENROLL_FRAMES;
+                }
+            };
+            if hint != last_hint {
+                progress(got.len() as u32, ENROLL_FRAMES, hint);
+                last_hint = hint.to_string();
+            }
+            true
+        })
+        .map_err(|e| format!("camera: {e}"))?;
+        drop(cam);
+        self.done(&mut slot);
+        drop(slot);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        if (got.len() as u32) < ENROLL_FRAMES {
+            return Err(format!(
+                "only {} of {ENROLL_FRAMES} good frames in {} s",
+                got.len(),
+                ENROLL_TIMEOUT.as_secs()
+            ));
+        }
+        let mut models = self.store.models(uid)?;
+        let id = new_id();
+        let created = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let name = if name.trim().is_empty() {
+            format!("Face {}", models.len() + 1)
+        } else {
+            name.trim().chars().take(64).collect()
+        };
+        models.push(Model {
+            id: id.clone(),
+            name,
+            created,
+            embeddings: got,
+        });
+        self.store.save_models(uid, &models)?;
+        Ok(id)
+    }
+
+    pub fn rename(&self, uid: u32, id: &str, name: &str) -> Result<(), String> {
+        let mut models = self.store.models(uid)?;
+        let m = models
+            .iter_mut()
+            .find(|m| m.id == id)
+            .ok_or("no such face model")?;
+        m.name = name.trim().chars().take(64).collect();
+        self.store.save_models(uid, &models)
+    }
+
+    pub fn remove(&self, uid: u32, id: &str) -> Result<(), String> {
+        let mut models = self.store.models(uid)?;
+        let before = models.len();
+        models.retain(|m| m.id != id);
+        if models.len() == before {
+            return Err("no such face model".into());
+        }
+        self.store.save_models(uid, &models)
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.store.settings()
+    }
+}
+
+fn new_id() -> String {
+    let mut b = [0u8; 6];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut b);
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}

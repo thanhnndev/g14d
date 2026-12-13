@@ -108,7 +108,11 @@ fn ioctl<T>(fd: i32, req: u64, arg: &mut T) -> io::Result<()> {
 
 /// The IR camera's capture node: the `video4linux` device named "...IR camera" with index 0.
 pub fn find() -> Option<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir("/sys/class/video4linux").ok()?.flatten().map(|e| e.path()).collect();
+    let mut v: Vec<PathBuf> = std::fs::read_dir("/sys/class/video4linux")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
     v.sort();
     v.into_iter().find_map(|d| {
         let name = std::fs::read_to_string(d.join("name")).ok()?;
@@ -134,32 +138,69 @@ unsafe impl Send for Camera {}
 
 impl Camera {
     pub fn open(path: &Path) -> io::Result<Camera> {
-        let file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
         let fd = file.as_raw_fd();
         let mut f = Format {
             type_: BUF_TYPE_VIDEO_CAPTURE,
             _pad: 0,
-            pix: PixFormat { width: W as u32, height: H as u32, pixelformat: PIX_GREY, field: FIELD_NONE, ..Default::default() },
+            pix: PixFormat {
+                width: W as u32,
+                height: H as u32,
+                pixelformat: PIX_GREY,
+                field: FIELD_NONE,
+                ..Default::default()
+            },
             _rest: [0; 152],
         };
         ioctl(fd, VIDIOC_S_FMT, &mut f)?;
-        if (f.pix.width, f.pix.height, f.pix.pixelformat) != (W as u32, H as u32, PIX_GREY) || f.pix.bytesperline != W as u32 {
-            return Err(io::Error::other(format!("camera gives {}x{} format {:#x}, not GREY {W}x{H}", f.pix.width, f.pix.height, f.pix.pixelformat)));
+        if (f.pix.width, f.pix.height, f.pix.pixelformat) != (W as u32, H as u32, PIX_GREY)
+            || f.pix.bytesperline != W as u32
+        {
+            return Err(io::Error::other(format!(
+                "camera gives {}x{} format {:#x}, not GREY {W}x{H}",
+                f.pix.width, f.pix.height, f.pix.pixelformat
+            )));
         }
-        let mut rb = RequestBuffers { count: 4, type_: BUF_TYPE_VIDEO_CAPTURE, memory: MEMORY_MMAP, ..Default::default() };
+        let mut rb = RequestBuffers {
+            count: 4,
+            type_: BUF_TYPE_VIDEO_CAPTURE,
+            memory: MEMORY_MMAP,
+            ..Default::default()
+        };
         ioctl(fd, VIDIOC_REQBUFS, &mut rb)?;
-        let mut cam = Camera { file, bufs: Vec::new() };
+        let mut cam = Camera {
+            file,
+            bufs: Vec::new(),
+        };
         for i in 0..rb.count {
-            let mut b = Buffer { index: i, type_: BUF_TYPE_VIDEO_CAPTURE, memory: MEMORY_MMAP, ..Default::default() };
+            let mut b = Buffer {
+                index: i,
+                type_: BUF_TYPE_VIDEO_CAPTURE,
+                memory: MEMORY_MMAP,
+                ..Default::default()
+            };
             ioctl(fd, VIDIOC_QUERYBUF, &mut b)?;
             // SAFETY: mapping the driver's buffer at the offset it gave, length it gave.
             let ptr = unsafe {
-                libc::mmap(std::ptr::null_mut(), b.length as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, b.offset as libc::off_t)
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    b.length as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    b.offset as libc::off_t,
+                )
             };
             if ptr == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            cam.bufs.push(Mapped { ptr, len: b.length as usize });
+            cam.bufs.push(Mapped {
+                ptr,
+                len: b.length as usize,
+            });
             ioctl(fd, VIDIOC_QBUF, &mut b)?;
         }
         let mut t = BUF_TYPE_VIDEO_CAPTURE as i32;
@@ -170,7 +211,11 @@ impl Camera {
     /// The next frame (W×H GREY) into `out`, waiting at most `timeout`. Returns the driver's sequence number.
     pub fn next(&mut self, out: &mut [u8], timeout: Duration) -> io::Result<u32> {
         let fd = self.file.as_raw_fd();
-        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         // SAFETY: one valid pollfd.
         let r = unsafe { libc::poll(&mut p, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
         if r < 0 {
@@ -179,7 +224,11 @@ impl Camera {
         if r == 0 {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "no camera frame"));
         }
-        let mut b = Buffer { type_: BUF_TYPE_VIDEO_CAPTURE, memory: MEMORY_MMAP, ..Default::default() };
+        let mut b = Buffer {
+            type_: BUF_TYPE_VIDEO_CAPTURE,
+            memory: MEMORY_MMAP,
+            ..Default::default()
+        };
         ioctl(fd, VIDIOC_DQBUF, &mut b)?;
         let m = &self.bufs[b.index as usize];
         let n = (b.bytesused as usize).min(m.len).min(out.len());
@@ -216,7 +265,11 @@ pub struct Pair {
 
 /// Lit / dark pairs, in order, until `f` returns false or `deadline` passes. The first frames after opening are
 /// darker (auto exposure); the caller decides whether to use them.
-pub fn pairs(cam: &mut Camera, deadline: Instant, mut f: impl FnMut(&Pair) -> bool) -> io::Result<()> {
+pub fn pairs(
+    cam: &mut Camera,
+    deadline: Instant,
+    mut f: impl FnMut(&Pair) -> bool,
+) -> io::Result<()> {
     let mut prev: Option<(Vec<u8>, bool)> = None;
     let mut buf = vec![0u8; W * H];
     loop {
@@ -232,7 +285,17 @@ pub fn pairs(cam: &mut Camera, deadline: Instant, mut f: impl FnMut(&Pair) -> bo
         let lit = mean(&buf) > LIT_MEAN;
         match prev.take() {
             Some((p, plit)) if plit != lit => {
-                let pair = if lit { Pair { lit: buf.clone(), dark: p } } else { Pair { lit: p, dark: buf.clone() } };
+                let pair = if lit {
+                    Pair {
+                        lit: buf.clone(),
+                        dark: p,
+                    }
+                } else {
+                    Pair {
+                        lit: p,
+                        dark: buf.clone(),
+                    }
+                };
                 if !f(&pair) {
                     return Ok(());
                 }

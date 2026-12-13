@@ -34,7 +34,10 @@ impl Node {
         self.attrs.get(k).and_then(|a| a.i).unwrap_or(default)
     }
     pub fn ints(&self, k: &str) -> Vec<i64> {
-        self.attrs.get(k).map(|a| a.ints.clone()).unwrap_or_default()
+        self.attrs
+            .get(k)
+            .map(|a| a.ints.clone())
+            .unwrap_or_default()
     }
     pub fn float(&self, k: &str, default: f32) -> f32 {
         self.attrs.get(k).and_then(|a| a.f).unwrap_or(default)
@@ -139,7 +142,8 @@ fn node(b: &[u8]) -> Result<Node, String> {
 }
 
 fn tensor(b: &[u8]) -> Result<(String, Tensor), String> {
-    let (mut name, mut t, mut dt, mut raw, mut fl) = (String::new(), Tensor::default(), 0u64, None, Vec::new());
+    let (mut name, mut t, mut dt, mut raw, mut fl) =
+        (String::new(), Tensor::default(), 0u64, None, Vec::new());
     for (f, v) in fields(b)? {
         match (f, v) {
             (1, Val::Var(x)) => t.dims.push(x as i64),
@@ -147,14 +151,20 @@ fn tensor(b: &[u8]) -> Result<(String, Tensor), String> {
             (2, Val::Var(x)) => dt = x,
             (8, Val::Bytes(s)) => name = string(s),
             (9, Val::Bytes(s)) => raw = Some(s),
-            (4, Val::Bytes(s)) => fl.extend(s.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))),
+            (4, Val::Bytes(s)) => fl.extend(
+                s.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+            ),
             (4, Val::Fixed32(x)) => fl.push(f32::from_le_bytes(x)),
             _ => {}
         }
     }
     if dt == 1 {
         t.data = match raw {
-            Some(r) => r.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            Some(r) => r
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
             None => fl,
         };
     }

@@ -8,11 +8,17 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn main() {
-    let out = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".local/share/g14d/face/npu")
-    });
-    let models = runtime::models_dir().expect("YuNet / SFace ONNX models not found (G14D_FACE_MODELS)");
-    let tc = g14d_npu::toolchain::Toolchain::discover().expect("NPU toolchain (aiecc + Peano) not found");
+    let out = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+                .join(".local/share/g14d/face/npu")
+        });
+    let models =
+        runtime::models_dir().expect("YuNet / SFace ONNX models not found (G14D_FACE_MODELS)");
+    let tc = g14d_npu::toolchain::Toolchain::discover()
+        .expect("NPU toolchain (aiecc + Peano) not found");
     let path = camera::find().expect("no IR camera");
     let mut cam = camera::Camera::open(&path).expect("open the IR camera");
     eprintln!("Look at the camera for 10 seconds, moving your head a little...");
@@ -32,7 +38,11 @@ fn main() {
         eprintln!("setup failed: {e}");
         std::process::exit(1)
     });
-    eprintln!("built {} in {:.0} s", out.display(), t.elapsed().as_secs_f64());
+    eprintln!(
+        "built {} in {:.0} s",
+        out.display(),
+        t.elapsed().as_secs_f64()
+    );
     check(&models, &out, &lit);
 }
 

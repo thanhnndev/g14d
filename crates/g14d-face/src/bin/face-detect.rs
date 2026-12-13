@@ -18,9 +18,20 @@ fn draw(frame: &[u8], faces: &[yunet::Face]) -> Vec<u8> {
             rgb[i..i + 3].copy_from_slice(&c);
         }
     };
-    let cols = [[255, 60, 60], [60, 160, 255], [60, 255, 60], [255, 200, 0], [255, 0, 255]];
+    let cols = [
+        [255, 60, 60],
+        [60, 160, 255],
+        [60, 255, 60],
+        [255, 200, 0],
+        [255, 0, 255],
+    ];
     for f in faces {
-        let (x0, y0, x1, y1) = (f.x as i32, f.y as i32, (f.x + f.w) as i32, (f.y + f.h) as i32);
+        let (x0, y0, x1, y1) = (
+            f.x as i32,
+            f.y as i32,
+            (f.x + f.w) as i32,
+            (f.y + f.h) as i32,
+        );
         for t in 0..2 {
             for x in x0..=x1 {
                 put(x, y0 + t, [0, 255, 0]);
@@ -51,7 +62,11 @@ fn main() {
     let scale: usize = a.get(4).map(|s| s.parse().unwrap()).unwrap_or(1);
     let min_score: f32 = a.get(5).map(|s| s.parse().unwrap()).unwrap_or(0.6);
     let (_, ph, pw) = yunet::prepare(&vec![0; W * H], W, H, scale);
-    println!("steps {}  input {pw}×{ph}  {:.1} MMAC", net.steps.len(), net.macs(ph, pw) as f64 / 1e6);
+    println!(
+        "steps {}  input {pw}×{ph}  {:.1} MMAC",
+        net.steps.len(),
+        net.macs(ph, pw) as f64 / 1e6
+    );
 
     let raw = std::fs::read(&a[2]).expect("frames");
     let lit: Vec<&[u8]> = raw
@@ -73,14 +88,22 @@ fn main() {
         }
         let _ = write!(log, "frame {k}: {} face(s)", faces.len());
         for fc in &faces {
-            let _ = write!(log, "  [score {:.3} box {:.0},{:.0} {:.0}×{:.0}]", fc.score, fc.x, fc.y, fc.w, fc.h);
+            let _ = write!(
+                log,
+                "  [score {:.3} box {:.0},{:.0} {:.0}×{:.0}]",
+                fc.score, fc.x, fc.y, fc.w, fc.h
+            );
         }
         log.push('\n');
         if let Some(best) = faces.first() {
             crops.extend(yunet::align(f, W, H, best));
         }
         if k % (lit.len() / 4).max(1) == 0 || (faces.len() == 1 && crops.len() == 112 * 112) {
-            std::fs::write(out.join(format!("det_{k}.png")), png::encode(W, H, 3, &draw(f, &faces))).unwrap();
+            std::fs::write(
+                out.join(format!("det_{k}.png")),
+                png::encode(W, H, 3, &draw(f, &faces)),
+            )
+            .unwrap();
         }
     }
     std::fs::write(out.join("detect.txt"), &log).unwrap();
@@ -96,10 +119,15 @@ fn main() {
             let (gx, gy) = (i % cols, i / cols);
             for y in 0..n {
                 let dst = (gy * n + y) * cols * n + gx * n;
-                grid[dst..dst + n].copy_from_slice(&crops[i * n * n + y * n..i * n * n + (y + 1) * n]);
+                grid[dst..dst + n]
+                    .copy_from_slice(&crops[i * n * n + y * n..i * n * n + (y + 1) * n]);
             }
         }
-        std::fs::write(out.join("aligned.png"), png::encode(cols * n, rows * n, 1, &grid)).unwrap();
+        std::fs::write(
+            out.join("aligned.png"),
+            png::encode(cols * n, rows * n, 1, &grid),
+        )
+        .unwrap();
     }
     ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
     println!(

@@ -81,12 +81,17 @@ impl YuNet {
         }
         let mut steps: Vec<Step> = Vec::new();
         let mut sigmoid_src: HashMap<String, usize> = HashMap::new();
-        let get = |id: &HashMap<String, usize>, k: &str| id.get(k).copied().ok_or_else(|| format!("unknown tensor {k}"));
+        let get = |id: &HashMap<String, usize>, k: &str| {
+            id.get(k)
+                .copied()
+                .ok_or_else(|| format!("unknown tensor {k}"))
+        };
         for n in &g.nodes {
             match n.op.as_str() {
                 "Conv" => {
                     let w = g.inits.get(&n.inputs[1]).ok_or("conv weight")?;
-                    let (cout, cpg, k) = (w.dims[0] as usize, w.dims[1] as usize, w.dims[2] as usize);
+                    let (cout, cpg, k) =
+                        (w.dims[0] as usize, w.dims[1] as usize, w.dims[2] as usize);
                     let groups = n.int("group", 1) as usize;
                     let b = match n.inputs.get(2) {
                         Some(b) => g.inits.get(b).ok_or("conv bias")?.data.clone(),
@@ -94,7 +99,17 @@ impl YuNet {
                     };
                     let stride = n.ints("strides").first().copied().unwrap_or(1) as usize;
                     let pad = n.ints("pads").first().copied().unwrap_or(0) as usize;
-                    let mut c = YConv { cin: cpg * groups, cout, k, stride, pad, groups, w: w.data.clone(), b, relu: false };
+                    let mut c = YConv {
+                        cin: cpg * groups,
+                        cout,
+                        k,
+                        stride,
+                        pad,
+                        groups,
+                        w: w.data.clone(),
+                        b,
+                        relu: false,
+                    };
                     let src = get(&id, &n.inputs[0])?;
                     if src == 0 {
                         // BGR → grey: the three input planes are equal, so sum the weights over input channels.
@@ -109,14 +124,24 @@ impl YuNet {
                         c.cin = 1;
                         c.w = w1;
                     }
-                    steps.push(Step { op: Op::Conv(c), inputs: vec![src] });
+                    steps.push(Step {
+                        op: Op::Conv(c),
+                        inputs: vec![src],
+                    });
                     id.insert(n.outputs[0].clone(), steps.len());
                 }
                 "Relu" => {
                     let src = get(&id, &n.inputs[0])?;
                     match steps.get_mut(src.wrapping_sub(1)) {
-                        Some(Step { op: Op::Conv(c), .. }) if uses.get(n.inputs[0].as_str()) == Some(&1) => c.relu = true,
-                        _ => return Err(format!("Relu on {} not after a single-use conv", n.inputs[0])),
+                        Some(Step {
+                            op: Op::Conv(c), ..
+                        }) if uses.get(n.inputs[0].as_str()) == Some(&1) => c.relu = true,
+                        _ => {
+                            return Err(format!(
+                                "Relu on {} not after a single-use conv",
+                                n.inputs[0]
+                            ));
+                        }
                     }
                     id.insert(n.outputs[0].clone(), src);
                 }
@@ -124,16 +149,25 @@ impl YuNet {
                     if n.ints("kernel_shape") != [2, 2] || n.ints("strides") != [2, 2] {
                         return Err("MaxPool other than 2×2/2".into());
                     }
-                    steps.push(Step { op: Op::MaxPool2, inputs: vec![get(&id, &n.inputs[0])?] });
+                    steps.push(Step {
+                        op: Op::MaxPool2,
+                        inputs: vec![get(&id, &n.inputs[0])?],
+                    });
                     id.insert(n.outputs[0].clone(), steps.len());
                 }
                 "Resize" => {
-                    steps.push(Step { op: Op::Upsample2, inputs: vec![get(&id, &n.inputs[0])?] });
+                    steps.push(Step {
+                        op: Op::Upsample2,
+                        inputs: vec![get(&id, &n.inputs[0])?],
+                    });
                     id.insert(n.outputs[0].clone(), steps.len());
                 }
                 "Add" => {
                     let ins = vec![get(&id, &n.inputs[0])?, get(&id, &n.inputs[1])?];
-                    steps.push(Step { op: Op::Add, inputs: ins });
+                    steps.push(Step {
+                        op: Op::Add,
+                        inputs: ins,
+                    });
                     id.insert(n.outputs[0].clone(), steps.len());
                 }
                 "Transpose" | "Reshape" => {
@@ -164,7 +198,10 @@ impl YuNet {
             let (c, ih, iw) = shapes[s.inputs[0]];
             let out = match &s.op {
                 Op::Conv(k) => {
-                    let (oh, ow) = ((ih + 2 * k.pad - k.k) / k.stride + 1, (iw + 2 * k.pad - k.k) / k.stride + 1);
+                    let (oh, ow) = (
+                        (ih + 2 * k.pad - k.k) / k.stride + 1,
+                        (iw + 2 * k.pad - k.k) / k.stride + 1,
+                    );
                     total += k.cout * (k.cin / k.groups) * k.k * k.k * oh * ow;
                     (k.cout, oh, ow)
                 }
@@ -179,7 +216,12 @@ impl YuNet {
 
     /// fp32 forward on a grey image (h, w multiples of 32). Returns every tensor (index 0 = input).
     pub fn forward(&self, grey: &[f32], h: usize, w: usize) -> Vec<T> {
-        let mut ts: Vec<T> = vec![T { c: 1, h, w, d: grey.to_vec() }];
+        let mut ts: Vec<T> = vec![T {
+            c: 1,
+            h,
+            w,
+            d: grey.to_vec(),
+        }];
         for s in &self.steps {
             let x = &ts[s.inputs[0]];
             let y = match &s.op {
@@ -189,7 +231,12 @@ impl YuNet {
                 Op::Add => {
                     let b = &ts[s.inputs[1]];
                     assert_eq!((x.c, x.h, x.w), (b.c, b.h, b.w));
-                    T { c: x.c, h: x.h, w: x.w, d: x.d.iter().zip(&b.d).map(|(p, q)| p + q).collect() }
+                    T {
+                        c: x.c,
+                        h: x.h,
+                        w: x.w,
+                        d: x.d.iter().zip(&b.d).map(|(p, q)| p + q).collect(),
+                    }
                 }
             };
             ts.push(y);
@@ -210,7 +257,8 @@ impl YuNet {
             for r in 0..rows {
                 for c in 0..cols {
                     let i = r * cols + c;
-                    let score = (sig(cls.d[i]).clamp(0.0, 1.0) * sig(obj.d[i]).clamp(0.0, 1.0)).sqrt();
+                    let score =
+                        (sig(cls.d[i]).clamp(0.0, 1.0) * sig(obj.d[i]).clamp(0.0, 1.0)).sqrt();
                     if score < min_score {
                         continue;
                     }
@@ -219,9 +267,19 @@ impl YuNet {
                     let (w, h) = (bb.d[2 * n + i].exp() * sf, bb.d[3 * n + i].exp() * sf);
                     let mut kps = [(0f32, 0f32); 5];
                     for (k, p) in kps.iter_mut().enumerate() {
-                        *p = ((c as f32 + kp.d[2 * k * n + i]) * sf, (r as f32 + kp.d[(2 * k + 1) * n + i]) * sf);
+                        *p = (
+                            (c as f32 + kp.d[2 * k * n + i]) * sf,
+                            (r as f32 + kp.d[(2 * k + 1) * n + i]) * sf,
+                        );
                     }
-                    out.push(Face { x: cx - w / 2.0, y: cy - h / 2.0, w, h, score, kps });
+                    out.push(Face {
+                        x: cx - w / 2.0,
+                        y: cy - h / 2.0,
+                        w,
+                        h,
+                        score,
+                        kps,
+                    });
                 }
             }
         }
@@ -230,7 +288,14 @@ impl YuNet {
 
     /// Detect on a grey frame of `fw`×`fh`, downscaled by `scale` (box filter) and zero-padded to multiples of 32.
     /// Coordinates are returned in the original frame.
-    pub fn detect(&self, frame: &[u8], fw: usize, fh: usize, scale: usize, min_score: f32) -> Vec<Face> {
+    pub fn detect(
+        &self,
+        frame: &[u8],
+        fw: usize,
+        fh: usize,
+        scale: usize,
+        min_score: f32,
+    ) -> Vec<Face> {
         let (img, h, w) = prepare(frame, fw, fh, scale);
         let ts = self.forward(&img, h, w);
         let mut f = self.decode(|l, k| ts[self.heads[l][k]].clone(), min_score);
@@ -288,7 +353,10 @@ pub fn nms(mut v: Vec<Face>, thr: f32) -> Vec<Face> {
 
 fn par_channels(cout: usize, n: usize, f: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
     let mut y = vec![0f32; cout * n];
-    let threads = std::thread::available_parallelism().map(|t| t.get()).unwrap_or(4).min(cout);
+    let threads = std::thread::available_parallelism()
+        .map(|t| t.get())
+        .unwrap_or(4)
+        .min(cout);
     let per = cout.div_ceil(threads);
     std::thread::scope(|s| {
         for (t, chunk) in y.chunks_mut(per * n).enumerate() {
@@ -306,7 +374,10 @@ fn par_channels(cout: usize, n: usize, f: impl Fn(usize, &mut [f32]) + Sync) -> 
 /// CHW conv + bias (+ ReLU) in fp32.
 pub fn conv(c: &YConv, x: &T) -> T {
     let (ih, iw, k) = (x.h, x.w, c.k);
-    let (oh, ow) = ((ih + 2 * c.pad - k) / c.stride + 1, (iw + 2 * c.pad - k) / c.stride + 1);
+    let (oh, ow) = (
+        (ih + 2 * c.pad - k) / c.stride + 1,
+        (iw + 2 * c.pad - k) / c.stride + 1,
+    );
     let n = oh * ow;
     let (cpg_in, cpg_out) = (c.cin / c.groups, c.cout / c.groups);
     let d = par_channels(c.cout, n, |o, yo| {
@@ -336,7 +407,8 @@ pub fn conv(c: &YConv, x: &T) -> T {
                                 if ix < 0 || ix >= iw as isize {
                                     continue;
                                 }
-                                acc += wo[(ci * k + ky) * k + kx] * xc[iy as usize * iw + ix as usize];
+                                acc +=
+                                    wo[(ci * k + ky) * k + kx] * xc[iy as usize * iw + ix as usize];
                             }
                         }
                     }
@@ -350,7 +422,12 @@ pub fn conv(c: &YConv, x: &T) -> T {
             }
         }
     });
-    T { c: c.cout, h: oh, w: ow, d }
+    T {
+        c: c.cout,
+        h: oh,
+        w: ow,
+        d,
+    }
 }
 
 pub fn maxpool2(x: &T) -> T {
@@ -381,8 +458,13 @@ pub fn upsample2(x: &T) -> T {
 }
 
 /// SFace's reference landmarks in its 112×112 input (OpenCV `FaceRecognizerSF::alignCrop`).
-pub const REF_112: [(f32, f32); 5] =
-    [(38.2946, 51.6963), (73.5318, 51.5014), (56.0252, 71.7366), (41.5493, 92.3655), (70.7299, 92.2041)];
+pub const REF_112: [(f32, f32); 5] = [
+    (38.2946, 51.6963),
+    (73.5318, 51.5014),
+    (56.0252, 71.7366),
+    (41.5493, 92.3655),
+    (70.7299, 92.2041),
+];
 
 /// Least-squares similarity transform (rotation + uniform scale + shift, no reflection) mapping `src` to `dst`:
 /// returns [a, b, tx, ty] with dst ≈ (a·x − b·y + tx, b·x + a·y + ty).
@@ -400,7 +482,12 @@ pub fn similarity(src: &[(f32, f32); 5], dst: &[(f32, f32); 5]) -> [f32; 4] {
         den += x * x + y * y;
     }
     let (a, b) = (num_a / den, num_b / den);
-    [a, b, md.0 - (a * ms.0 - b * ms.1), md.1 - (b * ms.0 + a * ms.1)]
+    [
+        a,
+        b,
+        md.0 - (a * ms.0 - b * ms.1),
+        md.1 - (b * ms.0 + a * ms.1),
+    ]
 }
 
 /// The 112×112 SFace input for `face`: similarity-warp the frame (bilinear, zero outside).

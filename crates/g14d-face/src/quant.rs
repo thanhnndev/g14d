@@ -33,7 +33,11 @@ pub struct Options {
 }
 
 pub fn rshift_round(v: i64, sh: i32) -> i64 {
-    if sh > 0 { (v + (1i64 << (sh - 1))) >> sh } else { v << (-sh) }
+    if sh > 0 {
+        (v + (1i64 << (sh - 1))) >> sh
+    } else {
+        v << (-sh)
+    }
 }
 
 #[inline]
@@ -50,12 +54,16 @@ pub struct QSFace {
 }
 
 fn act_max(samples: &[&[f32]], clip_fraction: f64) -> f32 {
-    let mut all: Vec<f32> = samples.iter().flat_map(|s| s.iter().map(|v| v.abs())).collect();
+    let mut all: Vec<f32> = samples
+        .iter()
+        .flat_map(|s| s.iter().map(|v| v.abs()))
+        .collect();
     if clip_fraction <= 0.0 {
         return all.iter().cloned().fold(0f32, f32::max);
     }
     let idx = (((all.len() as f64) * (1.0 - clip_fraction)) as usize).min(all.len() - 1);
-    *all.select_nth_unstable_by(idx, |a, b| a.partial_cmp(b).unwrap()).1
+    *all.select_nth_unstable_by(idx, |a, b| a.partial_cmp(b).unwrap())
+        .1
 }
 
 impl QSFace {
@@ -67,33 +75,65 @@ impl QSFace {
             let samples: Vec<&[f32]> = taps.iter().map(|t| t[l].as_slice()).collect();
             let sy = act_max(&samples, opt.clip_fraction).max(1e-6) / 127.0;
             let per = c.w.len() / c.cout;
-            let wmax: Vec<f32> = (0..c.cout).map(|o| c.w[o * per..(o + 1) * per].iter().fold(0f32, |a, v| a.max(v.abs()))).collect();
+            let wmax: Vec<f32> = (0..c.cout)
+                .map(|o| {
+                    c.w[o * per..(o + 1) * per]
+                        .iter()
+                        .fold(0f32, |a, v| a.max(v.abs()))
+                })
+                .collect();
             let sw: Vec<f32> = if opt.per_channel_weights {
                 wmax.iter().map(|m| m.max(1e-12) / 127.0).collect()
             } else {
                 vec![wmax.iter().cloned().fold(0f32, f32::max) / 127.0; c.cout]
             };
-            let w: Vec<i8> = c.w.iter().enumerate().map(|(i, v)| (v / sw[i / per]).round().clamp(-127.0, 127.0) as i8).collect();
+            let w: Vec<i8> =
+                c.w.iter()
+                    .enumerate()
+                    .map(|(i, v)| (v / sw[i / per]).round().clamp(-127.0, 127.0) as i8)
+                    .collect();
             let mut bf: Vec<f64> = c.b.iter().map(|v| *v as f64).collect();
             if l == 0 {
                 // Input is (g − 127.5)/128 = (g − 128)/128 + 1/256: fold the 1/256 into the bias.
                 for o in 0..c.cout {
-                    bf[o] += c.w[o * per..(o + 1) * per].iter().map(|v| *v as f64).sum::<f64>() / 256.0;
+                    bf[o] += c.w[o * per..(o + 1) * per]
+                        .iter()
+                        .map(|v| *v as f64)
+                        .sum::<f64>()
+                        / 256.0;
                 }
             }
-            let b: Vec<i32> = (0..c.cout).map(|o| (bf[o] / (sx as f64 * sw[o] as f64)).round() as i32).collect();
+            let b: Vec<i32> = (0..c.cout)
+                .map(|o| (bf[o] / (sx as f64 * sw[o] as f64)).round() as i32)
+                .collect();
             // Real multipliers per channel for the positive and negative side.
-            let rp: Vec<f64> = (0..c.cout).map(|o| sx as f64 * sw[o] as f64 / sy as f64).collect();
+            let rp: Vec<f64> = (0..c.cout)
+                .map(|o| sx as f64 * sw[o] as f64 / sy as f64)
+                .collect();
             let rn: Vec<f64> = (0..c.cout).map(|o| rp[o] * c.prelu[o] as f64).collect();
             let big = rp.iter().chain(&rn).fold(0f64, |a, v| a.max(v.abs()));
             let shift = ((32767.0 / big).log2().floor() as i32).min(40);
             let q = |r: f64| (r * 2f64.powi(shift)).round().clamp(-32768.0, 32767.0) as i16;
             let mp = rp.iter().map(|r| q(*r)).collect();
             let mn = rn.iter().map(|r| q(*r)).collect();
-            layers.push(QConv { conv: c.clone(), sx, sy, sw, w, b, shift, mp, mn });
+            layers.push(QConv {
+                conv: c.clone(),
+                sx,
+                sy,
+                sw,
+                w,
+                b,
+                shift,
+                mp,
+                mn,
+            });
             sx = sy;
         }
-        QSFace { layers, fc_w: m.fc_w.clone(), fc_b: m.fc_b.clone() }
+        QSFace {
+            layers,
+            fc_w: m.fc_w.clone(),
+            fc_b: m.fc_b.clone(),
+        }
     }
 
     pub fn input(grey: &[u8]) -> Vec<i8> {
@@ -162,7 +202,8 @@ pub fn conv_i8(q: &QConv, x: &[i8]) -> Vec<i8> {
                             if ix < 0 || ix >= hi as isize {
                                 continue;
                             }
-                            acc += wo[(ci * k + ky) * k + kx] as i32 * xc[iy as usize * hi + ix as usize] as i32;
+                            acc += wo[(ci * k + ky) * k + kx] as i32
+                                * xc[iy as usize * hi + ix as usize] as i32;
                         }
                     }
                 }

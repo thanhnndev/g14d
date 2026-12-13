@@ -1,0 +1,523 @@
+//! g14d-faced: the face unlock service (docs/face-unlock.md §4).
+//! - D-Bus `dev.thanhnn.G14d.Face` at `/dev/thanhnn/G14d/Face`, interface `dev.thanhnn.G14d1.Face` (settings UI).
+//! - Unix sockets `root.sock` (0600) and `user.sock` (0666) for `pam_g14face.so`, protocol v1.
+//!
+//! As installed: root, system bus, `/var/lib/g14d/face`, `/run/g14d-face`, polkit checks. For a test as the user
+//! without installing anything: `g14d-faced --user` (session bus, `~/.local/share/g14d/face`,
+//! `$XDG_RUNTIME_DIR/g14d-face`, no polkit; only the user's own uid).
+//! Options: `--state-dir DIR`, `--npu-dir DIR`, `--socket-dir DIR`, `--no-dbus`.
+
+use g14d_face::service::{Config, Core, ENROLL_FRAMES, Outcome};
+use g14d_face::{runtime, store::Settings};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use zbus::{OwnedObjectPath, OwnedVariant as OwnedValue, Variant as Value};
+use zbus::{fdo, interface, message::Header};
+
+const BUS_NAME: &str = "dev.thanhnn.G14d.Face";
+const PATH: &str = "/dev/thanhnn/G14d/Face";
+const JOB_IFACE: &str = "dev.thanhnn.G14d1.Face.Job";
+const ACTION_SELF: &str = "dev.thanhnn.g14d.face.enroll-self";
+const ACTION_CONFIGURE: &str = "dev.thanhnn.g14d.face.configure";
+const MAX_LINE: usize = 512;
+
+/// uid of a user name.
+fn uid_of(user: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(user).ok()?;
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: all pointers valid for the call; `out` points into `pw` or is null.
+    let r = unsafe {
+        libc::getpwnam_r(
+            name.as_ptr(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut out,
+        )
+    };
+    (r == 0 && !out.is_null()).then_some(pw.pw_uid)
+}
+
+fn peer_uid(s: &UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: SO_PEERCRED fills a ucred.
+    let r = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (r == 0).then_some(cred.uid)
+}
+
+/// One PAM request on a socket. `root`: the root-only socket.
+fn serve_pam(core: &Core, mut s: UnixStream, root: bool) {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut line = String::new();
+    let mut r = BufReader::new(s.try_clone().unwrap()).take(MAX_LINE as u64);
+    if r.read_line(&mut line).is_err() {
+        return;
+    }
+    let reply = |s: &mut UnixStream, l: &str| {
+        let _ = s.write_all(format!("{l}\n").as_bytes());
+    };
+    let f: Vec<&str> = line.trim_end().split(' ').collect();
+    let (service, user, timeout) = match f.as_slice() {
+        ["G14FACE1", "AUTH", service, user, t] => (
+            *service,
+            *user,
+            t.parse::<u64>().unwrap_or(2500).clamp(500, 10_000),
+        ),
+        _ => return reply(&mut s, "UNAVAIL bad request"),
+    };
+    let Some(peer) = peer_uid(&s) else {
+        return reply(&mut s, "UNAVAIL no peer credentials");
+    };
+    let Some(uid) = uid_of(user) else {
+        return reply(&mut s, "UNAVAIL unknown user");
+    };
+    if (root && peer != 0) || (!root && peer != uid && peer != 0) {
+        return reply(&mut s, "UNAVAIL refused");
+    }
+    let t = std::time::Instant::now();
+    let mut w = s.try_clone().unwrap();
+    let out = core.authenticate(uid, Duration::from_millis(timeout), &mut |m| {
+        reply(&mut w, &format!("INFO {m}"))
+    });
+    eprintln!(
+        "g14d-faced: pam {service} uid {uid}: {out:?} in {} ms",
+        t.elapsed().as_millis()
+    );
+    match out {
+        Outcome::Match { score, model } => reply(&mut s, &format!("MATCH {score:.4} {model}")),
+        Outcome::NoMatch { score } => reply(&mut s, &format!("NOMATCH {score:.4}")),
+        Outcome::Unavail(r) => reply(&mut s, &format!("UNAVAIL {r}")),
+    }
+}
+
+/// `root.sock` and `user.sock`: from systemd socket activation (LISTEN_FDS, names "root" / "user"), else bound in `dir`.
+fn listeners(dir: &Path, user_mode: bool) -> std::io::Result<Vec<(UnixListener, bool)>> {
+    let pid_ok = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|p| p.parse::<u32>().ok())
+        == Some(std::process::id());
+    if pid_ok
+        && let Some(n) = std::env::var("LISTEN_FDS")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+    {
+        let names: Vec<String> = std::env::var("LISTEN_FDNAMES")
+            .unwrap_or_default()
+            .split(':')
+            .map(String::from)
+            .collect();
+        return Ok((0..n)
+            .map(|i| {
+                // SAFETY: systemd passed these descriptors to us, starting at 3.
+                let l = unsafe { UnixListener::from_raw_fd(3 + i) };
+                (l, names.get(i as usize).is_some_and(|n| n == "root"))
+            })
+            .collect());
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir)?;
+    let mut v = Vec::new();
+    for (name, root, mode) in [("root.sock", true, 0o600), ("user.sock", false, 0o666)] {
+        if user_mode && root {
+            continue;
+        }
+        let p = dir.join(name);
+        let _ = std::fs::remove_file(&p);
+        let l = UnixListener::bind(&p)?;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))?;
+        v.push((l, root));
+    }
+    Ok(v)
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.PolicyKit1.Authority",
+    default_service = "org.freedesktop.PolicyKit1",
+    default_path = "/org/freedesktop/PolicyKit1/Authority"
+)]
+trait Authority {
+    fn check_authorization(
+        &self,
+        subject: &(&str, HashMap<&str, Value<'_>>),
+        action_id: &str,
+        details: HashMap<&str, &str>,
+        flags: u32,
+        cancellation_id: &str,
+    ) -> zbus::Result<(bool, bool, HashMap<String, String>)>;
+}
+
+struct Face {
+    core: Arc<Core>,
+    /// Session-bus test mode: no polkit, the caller is the user running the service.
+    user_mode: bool,
+    jobs: Arc<Mutex<HashMap<String, (u32, Arc<AtomicBool>)>>>,
+    next_job: AtomicU32,
+}
+
+fn failed(e: impl std::fmt::Display) -> fdo::Error {
+    fdo::Error::Failed(e.to_string())
+}
+
+impl Face {
+    async fn caller(&self, conn: &zbus::Connection, hdr: &Header<'_>) -> fdo::Result<u32> {
+        if self.user_mode {
+            // SAFETY: getuid has no preconditions.
+            return Ok(unsafe { libc::getuid() });
+        }
+        let sender = hdr.sender().ok_or_else(|| failed("no sender"))?;
+        fdo::DBusProxy::new(conn)
+            .await?
+            .get_connection_unix_user(sender.clone().into())
+            .await
+    }
+
+    /// The caller's uid, after polkit allows `action` (system bus only).
+    async fn authorize(
+        &self,
+        conn: &zbus::Connection,
+        hdr: &Header<'_>,
+        action: &str,
+    ) -> fdo::Result<u32> {
+        let uid = self.caller(conn, hdr).await?;
+        if self.user_mode {
+            return Ok(uid);
+        }
+        let sender = hdr.sender().ok_or_else(|| failed("no sender"))?.to_string();
+        let subject = (
+            "system-bus-name",
+            HashMap::from([("name", Value::from(sender.as_str()))]),
+        );
+        let (ok, _, _) = AuthorityProxy::new(conn)
+            .await?
+            .check_authorization(&subject, action, HashMap::new(), 1, "")
+            .await
+            .map_err(failed)?;
+        if ok {
+            Ok(uid)
+        } else {
+            Err(fdo::Error::AccessDenied(format!(
+                "not authorized for {action}"
+            )))
+        }
+    }
+}
+
+#[interface(name = "dev.thanhnn.G14d1.Face")]
+impl Face {
+    async fn status(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<HashMap<String, OwnedValue>> {
+        let uid = self.caller(conn, &hdr).await?;
+        let core = self.core.clone();
+        let (st, n) = blocking::unblock(move || {
+            (
+                core.status(),
+                core.store.models(uid).map(|m| m.len()).unwrap_or(0),
+            )
+        })
+        .await;
+        let mut m: HashMap<String, OwnedValue> = HashMap::new();
+        m.insert(
+            "version".into(),
+            Value::from(env!("CARGO_PKG_VERSION")).try_into().unwrap(),
+        );
+        m.insert("camera".into(), Value::from(st.camera).try_into().unwrap());
+        m.insert("npu".into(), Value::from(st.npu).try_into().unwrap());
+        m.insert(
+            "models_ok".into(),
+            Value::from(st.models_ok).try_into().unwrap(),
+        );
+        m.insert(
+            "enrolled_count".into(),
+            Value::from(n as u32).try_into().unwrap(),
+        );
+        m.insert(
+            "backend".into(),
+            Value::from(st.backend).try_into().unwrap(),
+        );
+        Ok(m)
+    }
+
+    async fn list_models(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<Vec<(String, String, u64)>> {
+        let uid = self.caller(conn, &hdr).await?;
+        let m = self.core.store.models(uid).map_err(failed)?;
+        Ok(m.into_iter().map(|m| (m.id, m.name, m.created)).collect())
+    }
+
+    async fn start_enroll(
+        &self,
+        name: String,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<OwnedObjectPath> {
+        let uid = self.authorize(conn, &hdr, ACTION_SELF).await?;
+        let n = self.next_job.fetch_add(1, Ordering::Relaxed);
+        let path = format!("{PATH}/Jobs/{n}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.jobs
+            .lock()
+            .unwrap()
+            .insert(path.clone(), (uid, cancel.clone()));
+        let (core, conn, jobs, p) = (
+            self.core.clone(),
+            conn.clone(),
+            self.jobs.clone(),
+            path.clone(),
+        );
+        std::thread::spawn(move || {
+            // give the caller time to subscribe to the job's signals
+            std::thread::sleep(Duration::from_millis(300));
+            let emit = |member: &str, body: &dyn Fn(&zbus::Connection) -> zbus::Result<()>| {
+                if let Err(e) = body(&conn) {
+                    eprintln!("g14d-faced: {member} signal: {e}");
+                }
+            };
+            let r = core.enroll(uid, &name, &cancel, &mut |c, need, hint| {
+                emit("Progress", &|conn| {
+                    zbus::block_on(conn.emit_signal(
+                        None::<&str>,
+                        p.as_str(),
+                        JOB_IFACE,
+                        "Progress",
+                        &(c, need, hint),
+                    ))
+                });
+            });
+            let (ok, id, err) = match r {
+                Ok(id) => (true, id, String::new()),
+                Err(e) => (false, String::new(), e),
+            };
+            eprintln!("g14d-faced: enroll uid {uid}: ok {ok} {id}{err}");
+            emit("Done", &|conn| {
+                zbus::block_on(conn.emit_signal(
+                    None::<&str>,
+                    p.as_str(),
+                    JOB_IFACE,
+                    "Done",
+                    &(ok, id.as_str(), err.as_str()),
+                ))
+            });
+            jobs.lock().unwrap().remove(&p);
+        });
+        let _ = ENROLL_FRAMES;
+        OwnedObjectPath::try_from(path).map_err(failed)
+    }
+
+    async fn cancel_enroll(
+        &self,
+        job: OwnedObjectPath,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<()> {
+        let uid = self.caller(conn, &hdr).await?;
+        match self.jobs.lock().unwrap().get(job.as_str()) {
+            Some((owner, c)) if *owner == uid || uid == 0 => {
+                c.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            Some(_) => Err(fdo::Error::AccessDenied("not your job".into())),
+            None => Err(failed("no such job")),
+        }
+    }
+
+    async fn rename_model(
+        &self,
+        id: String,
+        name: String,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<()> {
+        let uid = self.authorize(conn, &hdr, ACTION_SELF).await?;
+        self.core.rename(uid, &id, &name).map_err(failed)
+    }
+
+    async fn remove_model(
+        &self,
+        id: String,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<()> {
+        let uid = self.authorize(conn, &hdr, ACTION_SELF).await?;
+        self.core.remove(uid, &id).map_err(failed)
+    }
+
+    /// (matched, score, model id, elapsed ms).
+    async fn test(
+        &self,
+        timeout_ms: u32,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<(bool, f64, String, u32)> {
+        let uid = self.authorize(conn, &hdr, ACTION_SELF).await?;
+        let core = self.core.clone();
+        let t = std::time::Instant::now();
+        let out = blocking::unblock(move || {
+            core.authenticate(
+                uid,
+                Duration::from_millis(timeout_ms.clamp(500, 10_000) as u64),
+                &mut |_| {},
+            )
+        })
+        .await;
+        let ms = t.elapsed().as_millis() as u32;
+        eprintln!("g14d-faced: test uid {uid}: {out:?} in {ms} ms");
+        Ok(match out {
+            Outcome::Match { score, model } => (true, score as f64, model, ms),
+            Outcome::NoMatch { score } => (false, score as f64, String::new(), ms),
+            Outcome::Unavail(r) => return Err(failed(r)),
+        })
+    }
+
+    async fn get_settings(&self) -> HashMap<String, OwnedValue> {
+        let s = self.core.settings();
+        HashMap::from([
+            (
+                "threshold".to_string(),
+                Value::from(s.threshold).try_into().unwrap(),
+            ),
+            (
+                "timeout_ms".to_string(),
+                Value::from(s.timeout_ms).try_into().unwrap(),
+            ),
+            (
+                "warm_minutes".to_string(),
+                Value::from(s.warm_minutes).try_into().unwrap(),
+            ),
+        ])
+    }
+
+    async fn set_settings(
+        &self,
+        settings: HashMap<String, OwnedValue>,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<()> {
+        self.authorize(conn, &hdr, ACTION_CONFIGURE).await?;
+        let mut s: Settings = self.core.settings();
+        for (k, v) in settings {
+            let bad = || fdo::Error::InvalidArgs(format!("bad value for {k}"));
+            match k.as_str() {
+                "threshold" => s.threshold = f64::try_from(v).map_err(|_| bad())?,
+                "timeout_ms" => s.timeout_ms = u32::try_from(v).map_err(|_| bad())?,
+                "warm_minutes" => s.warm_minutes = u32::try_from(v).map_err(|_| bad())?,
+                _ => return Err(fdo::Error::InvalidArgs(format!("unknown setting {k}"))),
+            }
+        }
+        self.core
+            .store
+            .save_settings(&s)
+            .map_err(fdo::Error::InvalidArgs)
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let opt = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from)
+    };
+    let user_mode = args.iter().any(|a| a == "--user");
+    let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let (state_default, sock_default) = if user_mode {
+        let rt = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        (home().join(".local/share/g14d/face"), rt.join("g14d-face"))
+    } else {
+        (
+            PathBuf::from("/var/lib/g14d/face"),
+            PathBuf::from("/run/g14d-face"),
+        )
+    };
+    let state_dir = opt("--state-dir").unwrap_or(state_default);
+    let cfg = Config {
+        npu_dir: opt("--npu-dir").unwrap_or_else(|| state_dir.join("npu")),
+        state_dir,
+        models_dir: runtime::models_dir(),
+    };
+    let sock_dir = opt("--socket-dir").unwrap_or(sock_default);
+    let core = Arc::new(Core::new(cfg).unwrap_or_else(|e| {
+        eprintln!("g14d-faced: state directory: {e}");
+        std::process::exit(1)
+    }));
+
+    for (l, root) in listeners(&sock_dir, user_mode).unwrap_or_else(|e| {
+        eprintln!("g14d-faced: sockets in {}: {e}", sock_dir.display());
+        std::process::exit(1)
+    }) {
+        let core = core.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let core = core.clone();
+                std::thread::spawn(move || serve_pam(&core, s, root));
+            }
+        });
+    }
+    eprintln!("g14d-faced: PAM sockets in {}", sock_dir.display());
+    let reaper = core.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(20));
+            reaper.expire();
+        }
+    });
+
+    if args.iter().any(|a| a == "--no-dbus") {
+        loop {
+            std::thread::park();
+        }
+    }
+    let face = Face {
+        core,
+        user_mode,
+        jobs: Arc::default(),
+        next_job: AtomicU32::new(1),
+    };
+    let served = zbus::block_on(async {
+        let b = if user_mode {
+            zbus::connection::Builder::session()
+        } else {
+            zbus::connection::Builder::system()
+        };
+        let _c = b.name(BUS_NAME).serve_at(PATH, face).build().await?;
+        eprintln!(
+            "g14d-faced: serving {BUS_NAME} on the {} bus",
+            if user_mode { "session" } else { "system" }
+        );
+        std::future::pending::<()>().await;
+        Ok::<(), zbus::Error>(())
+    });
+    if let Err(e) = served {
+        eprintln!("g14d-faced: D-Bus: {e}");
+        std::process::exit(1);
+    }
+}

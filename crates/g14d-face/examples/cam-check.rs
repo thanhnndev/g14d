@@ -5,12 +5,21 @@ fn main() {
     let path = camera::find().expect("no IR camera");
     let t = Instant::now();
     let mut cam = camera::Camera::open(&path).expect("open");
-    println!("{} opened in {:.0} ms", path.display(), t.elapsed().as_secs_f64() * 1e3);
+    println!(
+        "{} opened in {:.0} ms",
+        path.display(),
+        t.elapsed().as_secs_f64() * 1e3
+    );
     let mut n = 0;
     camera::pairs(&mut cam, Instant::now() + Duration::from_secs(3), |p| {
         n += 1;
         if n <= 3 || n % 5 == 0 {
-            println!("pair {n} at {:.0} ms: lit mean {} dark mean {}", t.elapsed().as_secs_f64() * 1e3, camera::mean(&p.lit), camera::mean(&p.dark));
+            println!(
+                "pair {n} at {:.0} ms: lit mean {} dark mean {}",
+                t.elapsed().as_secs_f64() * 1e3,
+                camera::mean(&p.lit),
+                camera::mean(&p.dark)
+            );
         }
         true
     })

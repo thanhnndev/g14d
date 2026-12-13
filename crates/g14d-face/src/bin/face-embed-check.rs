@@ -10,7 +10,10 @@ fn main() {
     let n = sface::INPUT * sface::INPUT;
     let imgs: Vec<&[u8]> = raw.chunks_exact(n).collect();
     let emb: Vec<Vec<f32>> = std::thread::scope(|s| {
-        let hs: Vec<_> = imgs.iter().map(|im| s.spawn(|| m.forward(im, None))).collect();
+        let hs: Vec<_> = imgs
+            .iter()
+            .map(|im| s.spawn(|| m.forward(im, None)))
+            .collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let mut same = Vec::new();
@@ -29,7 +32,9 @@ fn main() {
                 })
                 .collect();
             let e = m.forward(&img, None);
-            emb.iter().map(|x| sface::cosine(x, &e)).fold(f32::MIN, f32::max)
+            emb.iter()
+                .map(|x| sface::cosine(x, &e))
+                .fold(f32::MIN, f32::max)
         })
         .collect();
     same.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -43,5 +48,9 @@ fn main() {
         p(0.1),
         p(0.5)
     );
-    println!("noise vs face, highest of {} noise images: {:.3}", noise.len(), noise.iter().cloned().fold(f32::MIN, f32::max));
+    println!(
+        "noise vs face, highest of {} noise images: {:.3}",
+        noise.len(),
+        noise.iter().cloned().fold(f32::MIN, f32::max)
+    );
 }

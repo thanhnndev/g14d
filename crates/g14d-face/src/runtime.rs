@@ -60,9 +60,14 @@ impl Rd<'_> {
     }
     fn fs(&mut self) -> Result<Vec<f32>, String> {
         let n = self.u()?;
-        let (a, b) = self.0.split_at_checked(n * 4).ok_or("runtime.bin is short")?;
+        let (a, b) = self
+            .0
+            .split_at_checked(n * 4)
+            .ok_or("runtime.bin is short")?;
         self.0 = b;
-        Ok(a.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+        Ok(a.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect())
     }
 }
 
@@ -87,17 +92,32 @@ impl Meta {
         w.0
     }
     pub fn from_bytes(b: &[u8]) -> Result<Meta, String> {
-        let b = b.strip_prefix(MAGIC.as_slice()).ok_or("runtime.bin: not a g14d face artifact")?;
+        let b = b
+            .strip_prefix(MAGIC.as_slice())
+            .ok_or("runtime.bin: not a g14d face artifact")?;
         let mut r = Rd(b);
         let yunet_in = (r.u()?, r.u()?);
         let n = r.u()?;
         let mut heads = Vec::new();
         for _ in 0..n {
-            heads.push(Head { c: r.u()?, h: r.u()?, w: r.u()?, off: r.u()?, scales: r.fs()? });
+            heads.push(Head {
+                c: r.u()?,
+                h: r.u()?,
+                w: r.u()?,
+                off: r.u()?,
+                scales: r.fs()?,
+            });
         }
         let last = (r.u()?, r.u()?, r.u()?);
         let last_sy = *r.fs()?.first().ok_or("runtime.bin: no scale")?;
-        Ok(Meta { yunet_in, heads, last, last_sy, fc_w: r.fs()?, fc_b: r.fs()? })
+        Ok(Meta {
+            yunet_in,
+            heads,
+            last,
+            last_sy,
+            fc_w: r.fs()?,
+            fc_b: r.fs()?,
+        })
     }
 }
 
@@ -111,11 +131,13 @@ pub fn models_dir() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("HOME") {
         c.push(Path::new(&h).join(".local/share/g14d/face/models"));
     }
-    c.into_iter().find(|d| d.join(YUNET_ONNX).is_file() && d.join(SFACE_ONNX).is_file())
+    c.into_iter()
+        .find(|d| d.join(YUNET_ONNX).is_file() && d.join(SFACE_ONNX).is_file())
 }
 
 pub fn load_models(dir: &Path) -> Result<(YuNet, sface::SFace), String> {
-    let rd = |n: &str| std::fs::read(dir.join(n)).map_err(|e| format!("{}: {e}", dir.join(n).display()));
+    let rd =
+        |n: &str| std::fs::read(dir.join(n)).map_err(|e| format!("{}: {e}", dir.join(n).display()));
     let y = YuNet::from_onnx(&onnx::load(&rd(YUNET_ONNX)?)?)?;
     let s = sface::SFace::from_onnx(&onnx::load(&rd(SFACE_ONNX)?)?)?;
     Ok((y, s))
@@ -129,7 +151,13 @@ pub fn largest(mut v: Vec<Face>) -> Option<Face> {
 
 /// Calibrate both int8 models on `lit` frames (lit IR frames with the user's face in view), build the two NPU
 /// designs into `out` with the native toolchain, and write `runtime.bin`. Returns a short report.
-pub fn setup(models: &Path, lit: &[Vec<u8>], out: &Path, tc: &g14d_npu::toolchain::Toolchain, log: &mut dyn FnMut(&str)) -> Result<(), String> {
+pub fn setup(
+    models: &Path,
+    lit: &[Vec<u8>],
+    out: &Path,
+    tc: &g14d_npu::toolchain::Toolchain,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
     let (net, sf) = load_models(models)?;
     // YuNet: calibrate on (up to 40 of) the frames
     let g = NGraph::from_yunet(&net);
@@ -146,10 +174,22 @@ pub fn setup(models: &Path, lit: &[Vec<u8>], out: &Path, tc: &g14d_npu::toolchai
     let (_, ph, pw) = yunet::prepare(&lit[0], W, H, SCALE);
     let yp = npu::plan_yunet(&qy, ph, pw)?;
     // SFace: calibrate on aligned crops of the faces fp32 YuNet finds
-    let crops: Vec<Vec<u8>> = lit.iter().filter_map(|f| largest(net.detect(f, W, H, SCALE, 0.8)).map(|fc| yunet::align(f, W, H, &fc))).collect();
-    log(&format!("{} frames, face found on {}", lit.len(), crops.len()));
+    let crops: Vec<Vec<u8>> = lit
+        .iter()
+        .filter_map(|f| {
+            largest(net.detect(f, W, H, SCALE, 0.8)).map(|fc| yunet::align(f, W, H, &fc))
+        })
+        .collect();
+    log(&format!(
+        "{} frames, face found on {}",
+        lit.len(),
+        crops.len()
+    ));
     if crops.len() < 10 {
-        return Err(format!("only {} frames with a face; keep your face in front of the camera", crops.len()));
+        return Err(format!(
+            "only {} frames with a face; keep your face in front of the camera",
+            crops.len()
+        ));
     }
     let staps: Vec<Vec<Vec<f32>>> = crops
         .iter()
@@ -160,13 +200,24 @@ pub fn setup(models: &Path, lit: &[Vec<u8>], out: &Path, tc: &g14d_npu::toolchai
             t
         })
         .collect();
-    let qs = quant::QSFace::calibrate(&sf, &staps, quant::Options { per_channel_weights: true, clip_fraction: 1e-4 });
+    let qs = quant::QSFace::calibrate(
+        &sf,
+        &staps,
+        quant::Options {
+            per_channel_weights: true,
+            clip_fraction: 1e-4,
+        },
+    );
     let sp = npu::plan(&qs, 0, qs.layers.len())?;
 
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let (yd, sd) = (out.join("yunet"), out.join("sface"));
     log("building the YuNet design (about 30 s)");
-    let opt = npu_flow::FlowOptions { skip_depth: [(17, 24), (22, 12)].into_iter().collect(), split: false, target: "npu2_5col".into() };
+    let opt = npu_flow::FlowOptions {
+        skip_depth: [(17, 24), (22, 12)].into_iter().collect(),
+        split: false,
+        target: "npu2_5col".into(),
+    };
     std::fs::create_dir_all(&yd).map_err(|e| e.to_string())?;
     npu_flow::build(&qy, &yp, &opt, &yd, tc)?;
     write_design(&yd, &yp.plan)?;
@@ -182,7 +233,13 @@ pub fn setup(models: &Path, lit: &[Vec<u8>], out: &Path, tc: &g14d_npu::toolchai
             .iter()
             .map(|&t| {
                 let (c, h, w) = yp.shapes[t];
-                Head { c, h, w, off: yp.locs[t].off, scales: qy.scales[t].clone() }
+                Head {
+                    c,
+                    h,
+                    w,
+                    off: yp.locs[t].off,
+                    scales: qy.scales[t].clone(),
+                }
             })
             .collect(),
         last: (last.cout(), last.ho(), last.wo()),
@@ -197,7 +254,11 @@ pub fn setup(models: &Path, lit: &[Vec<u8>], out: &Path, tc: &g14d_npu::toolchai
             let n = e.file_name();
             if !["design.elf", "params.bin", "sizes.txt"].contains(&n.to_string_lossy().as_ref()) {
                 let p = e.path();
-                let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                let _ = if p.is_dir() {
+                    std::fs::remove_dir_all(&p)
+                } else {
+                    std::fs::remove_file(&p)
+                };
             }
         }
     }
@@ -207,7 +268,11 @@ pub fn setup(models: &Path, lit: &[Vec<u8>], out: &Path, tc: &g14d_npu::toolchai
 fn write_design(dir: &Path, p: &npu::Plan) -> Result<(), String> {
     let sz = p.sizes();
     std::fs::write(dir.join("params.bin"), &p.params).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("sizes.txt"), format!("{} {} {} {}\n", sz.input, sz.params, sz.out, sz.scratch)).map_err(|e| e.to_string())
+    std::fs::write(
+        dir.join("sizes.txt"),
+        format!("{} {} {} {}\n", sz.input, sz.params, sz.out, sz.scratch),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// One frame's result.
@@ -242,10 +307,15 @@ impl Recognizer for Cpu {
         "cpu"
     }
     fn analyse(&mut self, lit: &[u8], min_score: f32) -> Result<Option<Seen>, String> {
-        Ok(largest(self.net.detect(lit, W, H, SCALE, min_score)).map(|face| {
-            let crop = yunet::align(lit, W, H, &face);
-            Seen { embedding: self.sf.forward(&crop, None), face }
-        }))
+        Ok(
+            largest(self.net.detect(lit, W, H, SCALE, min_score)).map(|face| {
+                let crop = yunet::align(lit, W, H, &face);
+                Seen {
+                    embedding: self.sf.forward(&crop, None),
+                    face,
+                }
+            }),
+        )
     }
 }
 
@@ -258,12 +328,17 @@ mod npu_engine {
     use g14d_npu::xrt::Design;
 
     fn open(dir: &Path) -> Result<Design, String> {
-        let sizes = std::fs::read_to_string(dir.join("sizes.txt")).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let v: Vec<usize> = sizes.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+        let sizes = std::fs::read_to_string(dir.join("sizes.txt"))
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let v: Vec<usize> = sizes
+            .split_whitespace()
+            .filter_map(|s| s.parse().ok())
+            .collect();
         if v.len() != 4 {
             return Err(format!("{}/sizes.txt is malformed", dir.display()));
         }
-        let mut d = Design::full_elf(&dir.join("design.elf"), "main:run").map_err(|e| format!("{}: {e:?}", dir.display()))?;
+        let mut d = Design::full_elf(&dir.join("design.elf"), "main:run")
+            .map_err(|e| format!("{}: {e:?}", dir.display()))?;
         for &n in &v {
             d.add_buffer(n).map_err(|e| format!("{e:?}"))?;
         }
@@ -289,8 +364,17 @@ mod npu_engine {
 
     impl Npu {
         pub fn load(dir: &Path) -> Result<Npu, String> {
-            let meta = Meta::from_bytes(&std::fs::read(dir.join("runtime.bin")).map_err(|e| format!("{}: {e}", dir.display()))?)?;
-            Ok(Npu { y: open(&dir.join("yunet"))?, s: open(&dir.join("sface"))?, meta, first_y: true, first_s: true })
+            let meta = Meta::from_bytes(
+                &std::fs::read(dir.join("runtime.bin"))
+                    .map_err(|e| format!("{}: {e}", dir.display()))?,
+            )?;
+            Ok(Npu {
+                y: open(&dir.join("yunet"))?,
+                s: open(&dir.join("sface"))?,
+                meta,
+                first_y: true,
+                first_s: true,
+            })
         }
     }
 
@@ -312,7 +396,9 @@ mod npu_engine {
             for (d, s) in self.y.buffer_mut(0).iter_mut().zip(&xin) {
                 *d = *s as u8;
             }
-            self.y.dispatch(if self.first_y { IN | PRM } else { IN }, OUT, 2000).map_err(|e| format!("YuNet dispatch: {e:?}"))?;
+            self.y
+                .dispatch(if self.first_y { IN | PRM } else { IN }, OUT, 2000)
+                .map_err(|e| format!("YuNet dispatch: {e:?}"))?;
             self.first_y = false;
             let out = self.y.buffer(2);
             let heads: Vec<yunet::T> = self
@@ -320,13 +406,27 @@ mod npu_engine {
                 .heads
                 .iter()
                 .map(|hd| {
-                    let bytes: Vec<i8> = out[hd.off..hd.off + hd.h * hd.c * npu::wp(hd.w)].iter().map(|&v| v as i8).collect();
+                    let bytes: Vec<i8> = out[hd.off..hd.off + hd.h * hd.c * npu::wp(hd.w)]
+                        .iter()
+                        .map(|&v| v as i8)
+                        .collect();
                     let chw = npu::from_layout(&bytes, hd.c, hd.h, hd.w);
                     let n = hd.h * hd.w;
-                    yunet::T { c: hd.c, h: hd.h, w: hd.w, d: chw.iter().enumerate().map(|(j, &v)| v as f32 * hd.scales[j / n]).collect() }
+                    yunet::T {
+                        c: hd.c,
+                        h: hd.h,
+                        w: hd.w,
+                        d: chw
+                            .iter()
+                            .enumerate()
+                            .map(|(j, &v)| v as f32 * hd.scales[j / n])
+                            .collect(),
+                    }
                 })
                 .collect();
-            let heads: [yunet::T; 3] = heads.try_into().map_err(|_| "runtime.bin: expected 3 heads".to_string())?;
+            let heads: [yunet::T; 3] = heads
+                .try_into()
+                .map_err(|_| "runtime.bin: expected 3 heads".to_string())?;
             let mut faces = NGraph::decode(&heads, min_score);
             let s = SCALE as f32;
             for fc in &mut faces {
@@ -335,18 +435,31 @@ mod npu_engine {
                     (p.0, p.1) = (p.0 * s, p.1 * s);
                 }
             }
-            let Some(face) = largest(faces) else { return Ok(None) };
+            let Some(face) = largest(faces) else {
+                return Ok(None);
+            };
             let crop = yunet::align(lit, W, H, &face);
             let xs = npu::im2col(&crop);
             for (d, s) in self.s.buffer_mut(0).iter_mut().zip(&xs) {
                 *d = *s as u8;
             }
-            self.s.dispatch(if self.first_s { IN | PRM } else { IN }, OUT, 2000).map_err(|e| format!("SFace dispatch: {e:?}"))?;
+            self.s
+                .dispatch(if self.first_s { IN | PRM } else { IN }, OUT, 2000)
+                .map_err(|e| format!("SFace dispatch: {e:?}"))?;
             self.first_s = false;
             let (c, h, w) = self.meta.last;
-            let lastb: Vec<i8> = self.s.buffer(2)[..h * c * npu::wp(w)].iter().map(|&v| v as i8).collect();
-            let xf: Vec<f32> = npu::from_layout(&lastb, c, h, w).iter().map(|&v| v as f32 * self.meta.last_sy).collect();
-            Ok(Some(Seen { face, embedding: sface::fc_f32(&self.meta.fc_w, &self.meta.fc_b, &xf) }))
+            let lastb: Vec<i8> = self.s.buffer(2)[..h * c * npu::wp(w)]
+                .iter()
+                .map(|&v| v as i8)
+                .collect();
+            let xf: Vec<f32> = npu::from_layout(&lastb, c, h, w)
+                .iter()
+                .map(|&v| v as f32 * self.meta.last_sy)
+                .collect();
+            Ok(Some(Seen {
+                face,
+                embedding: sface::fc_f32(&self.meta.fc_w, &self.meta.fc_b, &xf),
+            }))
         }
     }
 }

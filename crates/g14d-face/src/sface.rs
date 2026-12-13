@@ -50,15 +50,33 @@ pub struct SFace {
 }
 
 fn get<'a>(g: &'a Graph, name: &str) -> Result<&'a Tensor, String> {
-    g.inits.get(name).ok_or_else(|| format!("missing initializer {name}"))
+    g.inits
+        .get(name)
+        .ok_or_else(|| format!("missing initializer {name}"))
 }
 
 /// BN as y = x·s + t.
 fn bn(g: &Graph, n: &Node) -> Result<(Vec<f32>, Vec<f32>), String> {
     let eps = n.float("epsilon", 1e-5);
-    let (gam, bet, mean, var) = (get(g, &n.inputs[1])?, get(g, &n.inputs[2])?, get(g, &n.inputs[3])?, get(g, &n.inputs[4])?);
-    let s: Vec<f32> = gam.data.iter().zip(&var.data).map(|(g, v)| g / (v + eps).sqrt()).collect();
-    let t = bet.data.iter().zip(&mean.data).zip(&s).map(|((b, m), s)| b - m * s).collect();
+    let (gam, bet, mean, var) = (
+        get(g, &n.inputs[1])?,
+        get(g, &n.inputs[2])?,
+        get(g, &n.inputs[3])?,
+        get(g, &n.inputs[4])?,
+    );
+    let s: Vec<f32> = gam
+        .data
+        .iter()
+        .zip(&var.data)
+        .map(|(g, v)| g / (v + eps).sqrt())
+        .collect();
+    let t = bet
+        .data
+        .iter()
+        .zip(&mean.data)
+        .zip(&s)
+        .map(|((b, m), s)| b - m * s)
+        .collect();
     Ok((s, t))
 }
 
@@ -85,7 +103,11 @@ impl SFace {
         while ops.get(i).map(|n| n.op.as_str()) == Some("Conv") {
             let c = expect(i, "Conv")?;
             let wt = get(g, &c.inputs[1])?;
-            let (cout, cpg, k) = (wt.dims[0] as usize, wt.dims[1] as usize, wt.dims[2] as usize);
+            let (cout, cpg, k) = (
+                wt.dims[0] as usize,
+                wt.dims[1] as usize,
+                wt.dims[2] as usize,
+            );
             let groups = c.int("group", 1) as usize;
             let stride = c.ints("strides").first().copied().unwrap_or(1) as usize;
             let pad = c.ints("pads").first().copied().unwrap_or(0) as usize;
@@ -101,7 +123,18 @@ impl SFace {
                     *v *= s[o];
                 }
             }
-            let mut conv = Conv { cin, cout, k, stride, pad, groups, w, b: t, prelu, hw_in: hw };
+            let mut conv = Conv {
+                cin,
+                cout,
+                k,
+                stride,
+                pad,
+                groups,
+                w,
+                b: t,
+                prelu,
+                hw_in: hw,
+            };
             if convs.is_empty() {
                 // Grey input replicated to 3 channels: fold to one input channel.
                 let mut w1 = vec![0f32; cout * k * k];
@@ -153,13 +186,21 @@ impl SFace {
             }
             fc_b[o] = fc_b[o] * s2[o] + t2[o];
         }
-        Ok(SFace { convs, fc_w, fc_b, fc_in: nin })
+        Ok(SFace {
+            convs,
+            fc_w,
+            fc_b,
+            fc_in: nin,
+        })
     }
 
     /// fp32 reference. `grey` is a 112×112 grey image (0..255), row-major. Returns the raw 128-d embedding and,
     /// if `taps` is given, every conv layer's output (after PReLU) for calibration.
     pub fn forward(&self, grey: &[u8], mut taps: Option<&mut Vec<Vec<f32>>>) -> Vec<f32> {
-        let mut x: Vec<f32> = grey.iter().map(|&v| (v as f32 - 127.5) * 0.0078125).collect();
+        let mut x: Vec<f32> = grey
+            .iter()
+            .map(|&v| (v as f32 - 127.5) * 0.0078125)
+            .collect();
         for c in &self.convs {
             x = conv_f32(c, &x);
             if let Some(t) = taps.as_deref_mut() {
@@ -227,14 +268,21 @@ pub fn conv_f32(c: &Conv, x: &[f32]) -> Vec<f32> {
 
 pub fn fc_f32(w: &[f32], b: &[f32], x: &[f32]) -> Vec<f32> {
     let n = x.len();
-    (0..b.len()).map(|o| b[o] + dot(&w[o * n..(o + 1) * n], x)).collect()
+    (0..b.len())
+        .map(|o| b[o] + dot(&w[o * n..(o + 1) * n], x))
+        .collect()
 }
 
 /// Dot product with 16 independent partial sums, so it compiles to SIMD (a plain `sum()` is a serial chain).
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 16];
     let (ac, bc) = (a.chunks_exact(16), b.chunks_exact(16));
-    let tail: f32 = ac.remainder().iter().zip(bc.remainder()).map(|(x, y)| x * y).sum();
+    let tail: f32 = ac
+        .remainder()
+        .iter()
+        .zip(bc.remainder())
+        .map(|(x, y)| x * y)
+        .sum();
     for (x, y) in ac.zip(bc) {
         for k in 0..16 {
             acc[k] += x[k] * y[k];

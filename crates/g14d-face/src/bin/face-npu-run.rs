@@ -12,7 +12,12 @@ fn main() {
     let runs: usize = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(300);
     let meta = std::fs::read_to_string(d.join("meta.txt")).unwrap();
     let mut lines = meta.lines();
-    let v: Vec<usize> = lines.next().unwrap().split(' ').map(|s| s.parse().unwrap()).collect();
+    let v: Vec<usize> = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .map(|s| s.parse().unwrap())
+        .collect();
     let tests: Vec<usize> = lines.map(|l| l.parse().unwrap()).collect();
     let mask = std::fs::read(d.join("mask.bin")).unwrap();
 
@@ -33,7 +38,8 @@ fn main() {
         let x = std::fs::read(d.join(format!("input_{k}.bin"))).unwrap();
         npu.buffer_mut(0)[..x.len()].copy_from_slice(&x);
         let t = Instant::now();
-        npu.dispatch(if first { IN | PRM } else { IN }, OUT, 5000).expect("dispatch");
+        npu.dispatch(if first { IN | PRM } else { IN }, OUT, 5000)
+            .expect("dispatch");
         let us = t.elapsed().as_secs_f64() * 1e6;
         first = false;
         let exp = std::fs::read(d.join(format!("expect_{k}.bin"))).unwrap();
@@ -41,9 +47,16 @@ fn main() {
         let idx: Vec<usize> = (0..exp.len()).filter(|&i| mask[i] != 0).collect();
         let bad: Vec<usize> = idx.iter().cloned().filter(|&i| out[i] != exp[i]).collect();
         bad_total += bad.len();
-        println!("image {k}: {} / {} values differ, run {us:.0} us", bad.len(), idx.len());
+        println!(
+            "image {k}: {} / {} values differ, run {us:.0} us",
+            bad.len(),
+            idx.len()
+        );
         if let Some(&i) = bad.first() {
-            println!("  first at byte {i}: npu {} expected {}", out[i] as i8, exp[i] as i8);
+            println!(
+                "  first at byte {i}: npu {} expected {}",
+                out[i] as i8, exp[i] as i8
+            );
         }
     }
     let mut ts = Vec::with_capacity(runs);
@@ -61,5 +74,12 @@ fn main() {
         ts[0],
         ts[ts.len() - 1]
     );
-    println!("{}", if bad_total == 0 { "bit-exact on all test images" } else { "MISMATCH" });
+    println!(
+        "{}",
+        if bad_total == 0 {
+            "bit-exact on all test images"
+        } else {
+            "MISMATCH"
+        }
+    );
 }

@@ -21,7 +21,11 @@ pub enum Input {
     /// 2×2 max-pool of a tensor (step index of the pool).
     Pool { t: usize, step: usize },
     /// up2(low) + high (step index of the UpAdd).
-    UpAdd { low: usize, high: usize, step: usize },
+    UpAdd {
+        low: usize,
+        high: usize,
+        step: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -49,11 +53,18 @@ pub fn workers(q: &QYuNet, split: bool) -> Result<Vec<Worker>, String> {
         let input = match s.op {
             NOp::MaxPool2 => {
                 i += 1;
-                Input::Pool { t: s.inputs[0], step: i - 1 }
+                Input::Pool {
+                    t: s.inputs[0],
+                    step: i - 1,
+                }
             }
             NOp::UpAdd => {
                 i += 1;
-                Input::UpAdd { low: s.inputs[0], high: s.inputs[1], step: i - 1 }
+                Input::UpAdd {
+                    low: s.inputs[0],
+                    high: s.inputs[1],
+                    step: i - 1,
+                }
             }
             NOp::Conv(_) => Input::Rows(s.inputs[0]),
         };
@@ -71,10 +82,22 @@ pub fn workers(q: &QYuNet, split: bool) -> Result<Vec<Worker>, String> {
             return Err(format!("step {i}: worker without a pointwise conv"));
         }
         if split && pws.len() > 1 {
-            out.push(Worker { input, pws: vec![pws[0]], dw: None });
-            out.push(Worker { input: Input::Rows(pws[0] + 1), pws: pws[1..].to_vec(), dw: Some(i) });
+            out.push(Worker {
+                input,
+                pws: vec![pws[0]],
+                dw: None,
+            });
+            out.push(Worker {
+                input: Input::Rows(pws[0] + 1),
+                pws: pws[1..].to_vec(),
+                dw: Some(i),
+            });
         } else {
-            out.push(Worker { input, pws, dw: Some(i) });
+            out.push(Worker {
+                input,
+                pws,
+                dw: Some(i),
+            });
         }
         i += 1;
     }
@@ -111,7 +134,10 @@ pub fn mlir(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions) -> Result<String, String
     let layers: &[Layer] = &yp.plan.layers;
     for l in layers {
         if l.blocks() != 1 {
-            return Err(format!("{:?}: channel blocks are not supported in the dataflow design", l.kind));
+            return Err(format!(
+                "{:?}: channel blocks are not supported in the dataflow design",
+                l.kind
+            ));
         }
     }
     let row_bytes = |t: usize| {
@@ -150,8 +176,13 @@ pub fn mlir(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions) -> Result<String, String
     let mut mt = 0;
     for &t in &tensors {
         let ty = format!("!aie.objectfifo<{}>", memref(row_bytes(t), "i8"));
-        let prod = if t == 0 { "%shim_in".to_string() } else {
-            let k = ws.iter().position(|w| w.out() == t).ok_or(format!("tensor {t} has no producer"))?;
+        let prod = if t == 0 {
+            "%shim_in".to_string()
+        } else {
+            let k = ws
+                .iter()
+                .position(|w| w.out() == t)
+                .ok_or(format!("tensor {t} has no producer"))?;
             format!("%core{k}")
         };
         let mut cons: Vec<String> = Vec::new();
@@ -181,9 +212,17 @@ pub fn mlir(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions) -> Result<String, String
             depths.push(2);
         }
         let d: Vec<String> = depths.iter().map(|d| d.to_string()).collect();
-        let _ = writeln!(s, "    aie.objectfifo @t{t}({prod}, {{{}}}, [{}]) : {ty}", cons.join(", "), d.join(", "));
+        let _ = writeln!(
+            s,
+            "    aie.objectfifo @t{t}({prod}, {{{}}}, [{}]) : {ty}",
+            cons.join(", "),
+            d.join(", ")
+        );
         if let Some((k, d)) = hold {
-            let _ = writeln!(s, "    aie.objectfifo @t{t}_h(%mt{mt}, {{%core{k}}}, [{d}, 2]) : {ty}");
+            let _ = writeln!(
+                s,
+                "    aie.objectfifo @t{t}_h(%mt{mt}, {{%core{k}}}, [{d}, 2]) : {ty}"
+            );
             let _ = writeln!(s, "    aie.objectfifo.link [@t{t}] -> [@t{t}_h] ([] [])");
             mt += 1;
         }
@@ -195,7 +234,11 @@ pub fn mlir(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions) -> Result<String, String
         let last_pw = *w.pws.last().unwrap();
         let mid_bytes = row_bytes(last_pw + 1); // output of the last pw (the dw input)
         if w.dw.is_some() {
-            let _ = writeln!(s, "    aie.objectfifo @m{k}(%core{k}, {{%core{k}}}, 4 : i32) : !aie.objectfifo<{}>", memref(mid_bytes, "i8"));
+            let _ = writeln!(
+                s,
+                "    aie.objectfifo @m{k}(%core{k}, {{%core{k}}}, 4 : i32) : !aie.objectfifo<{}>",
+                memref(mid_bytes, "i8")
+            );
         }
         // weights, and scratch rows for the pool / up-add output and between pws
         let mut decl = String::new();
@@ -216,11 +259,19 @@ pub fn mlir(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions) -> Result<String, String
             Input::Pool { step, .. } | Input::UpAdd { step, .. } => Some(row_bytes(step + 1)),
         };
         if let Some(n) = first_in {
-            let _ = writeln!(decl, "    %x{k} = aie.buffer(%core{k}) {{sym_name = \"x{k}\"}} : {}", memref(n, "i8"));
+            let _ = writeln!(
+                decl,
+                "    %x{k} = aie.buffer(%core{k}) {{sym_name = \"x{k}\"}} : {}",
+                memref(n, "i8")
+            );
         }
         for &st in &w.pws[..w.pws.len() - 1] {
             let n = row_bytes(st + 1);
-            let _ = writeln!(decl, "    %p{st} = aie.buffer(%core{k}) {{sym_name = \"p{st}\"}} : {}", memref(n, "i8"));
+            let _ = writeln!(
+                decl,
+                "    %p{st} = aie.buffer(%core{k}) {{sym_name = \"p{st}\"}} : {}",
+                memref(n, "i8")
+            );
         }
         s += &decl;
         // kernel declarations
@@ -239,15 +290,29 @@ pub fn mlir(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions) -> Result<String, String
             let wm = memref(l.prm_len.max(1), "i8");
             let sig = match l.kind {
                 Kind::Pw { .. } => format!("{}, {wm}, {}, i32", m(l_in(q, st)), m(st + 1)),
-                Kind::Dw { .. } => format!("{0}, {0}, {0}, {wm}, {1}, i32, i32", m(l_in(q, st)), m(st + 1)),
+                Kind::Dw { .. } => format!(
+                    "{0}, {0}, {0}, {wm}, {1}, i32, i32",
+                    m(l_in(q, st)),
+                    m(st + 1)
+                ),
                 Kind::MaxPool { .. } => format!("{0}, {0}, {1}", m(l_in(q, st)), m(st + 1)),
                 Kind::UpAdd { .. } => {
-                    let NOp::UpAdd = q.steps[st].op else { unreachable!() };
-                    format!("{}, {}, {}, i32, i32, i32", m(q.steps[st].inputs[0]), m(q.steps[st].inputs[1]), m(st + 1))
+                    let NOp::UpAdd = q.steps[st].op else {
+                        unreachable!()
+                    };
+                    format!(
+                        "{}, {}, {}, i32, i32, i32",
+                        m(q.steps[st].inputs[0]),
+                        m(q.steps[st].inputs[1]),
+                        m(st + 1)
+                    )
                 }
             };
             let sym = l.symbol(st);
-            let _ = writeln!(s, "    func.func private @{sym}({sig}) attributes {{link_with = \"{sym}.o\"}}");
+            let _ = writeln!(
+                s,
+                "    func.func private @{sym}({sig}) attributes {{link_with = \"{sym}.o\"}}"
+            );
             sigs.insert(st, sig);
         }
 
@@ -257,11 +322,20 @@ pub fn mlir(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions) -> Result<String, String
         let _ = writeln!(b, "    %cp{k} = aie.core(%core{k}) {{");
         b += "      %c0 = arith.constant 0 : index\n      %c1 = arith.constant 1 : index\n      %c2 = arith.constant 2 : index\n";
         for &st in &all_steps {
-            let _ = writeln!(b, "      %sh{st} = arith.constant {} : i32", layers[st].shift);
+            let _ = writeln!(
+                b,
+                "      %sh{st} = arith.constant {} : i32",
+                layers[st].shift
+            );
         }
         if let Input::UpAdd { step, .. } = w.input {
-            let Kind::UpAdd { ma, mb, .. } = layers[step].kind else { unreachable!() };
-            let _ = writeln!(b, "      %ma = arith.constant {ma} : i32\n      %mb = arith.constant {mb} : i32");
+            let Kind::UpAdd { ma, mb, .. } = layers[step].kind else {
+                unreachable!()
+            };
+            let _ = writeln!(
+                b,
+                "      %ma = arith.constant {ma} : i32\n      %mb = arith.constant {mb} : i32"
+            );
         }
         b += "      scf.while : () -> () {\n        %true = arith.constant true\n        scf.condition(%true)\n      } do {\n";
         let ind = "        ";
@@ -270,23 +344,43 @@ pub fn mlir(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions) -> Result<String, String
             let x = match w.input {
                 Input::Rows(t) => {
                     let v = n.next("in");
-                    let _ = writeln!(b, "{ind}{v} = aie.objectfifo.acquire @t{t}(Consume, 1) : {}", memref(row_bytes(t), "i8"));
+                    let _ = writeln!(
+                        b,
+                        "{ind}{v} = aie.objectfifo.acquire @t{t}(Consume, 1) : {}",
+                        memref(row_bytes(t), "i8")
+                    );
                     v
                 }
                 Input::Pool { t, step } => {
                     let (a, c) = (n.next("pa"), n.next("pb"));
                     let ty = memref(row_bytes(t), "i8");
-                    let _ = writeln!(b, "{ind}{a}, {c} = aie.objectfifo.acquire @t{t}(Consume, 2) : {ty}, {ty}");
-                    let _ = writeln!(b, "{ind}func.call @{}({a}, {c}, %x{k}) : ({}) -> ()", layers[step].symbol(step), sigs[&step]);
+                    let _ = writeln!(
+                        b,
+                        "{ind}{a}, {c} = aie.objectfifo.acquire @t{t}(Consume, 2) : {ty}, {ty}"
+                    );
+                    let _ = writeln!(
+                        b,
+                        "{ind}func.call @{}({a}, {c}, %x{k}) : ({}) -> ()",
+                        layers[step].symbol(step),
+                        sigs[&step]
+                    );
                     let _ = writeln!(b, "{ind}aie.objectfifo.release @t{t}(Consume, 2)");
                     format!("%x{k}")
                 }
                 Input::UpAdd { low, high, step } => {
                     let p = parity.expect("up-add rows come in pairs");
                     let lo = n.next("lo");
-                    let _ = writeln!(b, "{ind}{lo} = aie.objectfifo.acquire @t{low}(Consume, 1) : {}", memref(row_bytes(low), "i8"));
+                    let _ = writeln!(
+                        b,
+                        "{ind}{lo} = aie.objectfifo.acquire @t{low}(Consume, 1) : {}",
+                        memref(row_bytes(low), "i8")
+                    );
                     let hi = n.next("hi");
-                    let _ = writeln!(b, "{ind}{hi} = aie.objectfifo.acquire @t{high}_h(Consume, 1) : {}", memref(row_bytes(high), "i8"));
+                    let _ = writeln!(
+                        b,
+                        "{ind}{hi} = aie.objectfifo.acquire @t{high}_h(Consume, 1) : {}",
+                        memref(row_bytes(high), "i8")
+                    );
                     let _ = writeln!(
                         b,
                         "{ind}func.call @{}({lo}, {hi}, %x{k}, %ma, %mb, %sh{step}) : ({}) -> ()",
@@ -303,15 +397,29 @@ pub fn mlir(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions) -> Result<String, String
             let mut x = x;
             for (j, &st) in w.pws.iter().enumerate() {
                 let last = j + 1 == w.pws.len();
-                let fifo = if w.dw.is_some() { format!("m{k}") } else { format!("t{}", w.out()) };
+                let fifo = if w.dw.is_some() {
+                    format!("m{k}")
+                } else {
+                    format!("t{}", w.out())
+                };
                 let dst = if last {
                     let m = n.next("mo");
-                    let _ = writeln!(b, "{ind}{m} = aie.objectfifo.acquire @{fifo}(Produce, 1) : {}", memref(mid_bytes, "i8"));
+                    let _ = writeln!(
+                        b,
+                        "{ind}{m} = aie.objectfifo.acquire @{fifo}(Produce, 1) : {}",
+                        memref(mid_bytes, "i8")
+                    );
                     m
                 } else {
                     format!("%p{st}")
                 };
-                let _ = writeln!(b, "{ind}func.call @{}({x}, {}, {dst}, %sh{st}) : ({}) -> ()", layers[st].symbol(st), wbuf[&st], sigs[&st]);
+                let _ = writeln!(
+                    b,
+                    "{ind}func.call @{}({x}, {}, {dst}, %sh{st}) : ({}) -> ()",
+                    layers[st].symbol(st),
+                    wbuf[&st],
+                    sigs[&st]
+                );
                 if last {
                     let _ = writeln!(b, "{ind}aie.objectfifo.release @{fifo}(Produce, 1)");
                 }
@@ -324,32 +432,42 @@ pub fn mlir(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions) -> Result<String, String
         let ot = w.out();
         let dws = w.dw.unwrap_or(0);
         let dwl = &layers[dws];
-        let consume = |b: &mut String, n: &mut Names, ind: &str, rows: usize, flags: u32, release: usize| {
-            let ty = memref(mid_bytes, "i8");
-            let names: Vec<String> = (0..rows).map(|_| n.next("r")).collect();
-            let _ = writeln!(b, "{ind}{} = aie.objectfifo.acquire @m{k}(Consume, {rows}) : {}", names.join(", "), vec![ty.as_str(); rows].join(", "));
-            let (t, m, bo) = match rows {
-                2 if flags == 1 => (&names[0], &names[0], &names[1]),
-                2 => (&names[0], &names[1], &names[1]),
-                _ => (&names[0], &names[1], &names[2]),
+        let consume =
+            |b: &mut String, n: &mut Names, ind: &str, rows: usize, flags: u32, release: usize| {
+                let ty = memref(mid_bytes, "i8");
+                let names: Vec<String> = (0..rows).map(|_| n.next("r")).collect();
+                let _ = writeln!(
+                    b,
+                    "{ind}{} = aie.objectfifo.acquire @m{k}(Consume, {rows}) : {}",
+                    names.join(", "),
+                    vec![ty.as_str(); rows].join(", ")
+                );
+                let (t, m, bo) = match rows {
+                    2 if flags == 1 => (&names[0], &names[0], &names[1]),
+                    2 => (&names[0], &names[1], &names[1]),
+                    _ => (&names[0], &names[1], &names[2]),
+                };
+                let o = n.next("o");
+                let f = n.next("f");
+                let _ = writeln!(
+                    b,
+                    "{ind}{o} = aie.objectfifo.acquire @t{ot}(Produce, 1) : {}",
+                    memref(row_bytes(ot), "i8")
+                );
+                let _ = writeln!(b, "{ind}{f} = arith.constant {flags} : i32");
+                let _ = writeln!(
+                    b,
+                    "{ind}func.call @{}({t}, {m}, {bo}, {}, {o}, %sh{}, {f}) : ({}) -> ()",
+                    dwl.symbol(dws),
+                    wbuf[&dws],
+                    dws,
+                    sigs[&dws]
+                );
+                let _ = writeln!(b, "{ind}aie.objectfifo.release @t{ot}(Produce, 1)");
+                if release > 0 {
+                    let _ = writeln!(b, "{ind}aie.objectfifo.release @m{k}(Consume, {release})");
+                }
             };
-            let o = n.next("o");
-            let f = n.next("f");
-            let _ = writeln!(b, "{ind}{o} = aie.objectfifo.acquire @t{ot}(Produce, 1) : {}", memref(row_bytes(ot), "i8"));
-            let _ = writeln!(b, "{ind}{f} = arith.constant {flags} : i32");
-            let _ = writeln!(
-                b,
-                "{ind}func.call @{}({t}, {m}, {bo}, {}, {o}, %sh{}, {f}) : ({}) -> ()",
-                dwl.symbol(dws),
-                wbuf[&dws],
-                dws,
-                sigs[&dws]
-            );
-            let _ = writeln!(b, "{ind}aie.objectfifo.release @t{ot}(Produce, 1)");
-            if release > 0 {
-                let _ = writeln!(b, "{ind}aie.objectfifo.release @m{k}(Consume, {release})");
-            }
-        };
         let paired = matches!(w.input, Input::UpAdd { .. });
         if paired && h % 2 != 0 {
             return Err(format!("worker {k}: up-add needs an even height"));
@@ -426,7 +544,12 @@ pub fn mlir(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions) -> Result<String, String
     s += "    }\n  }\n";
     // the entry device configures the dataflow device once and runs its sequence (a main device with cores of its
     // own is not loaded by the full-ELF flow)
-    let types = [memref(sz.input, "i8"), memref(sz.params, "i8"), memref(sz.out, "i8"), memref(sz.scratch, "i8")];
+    let types = [
+        memref(sz.input, "i8"),
+        memref(sz.params, "i8"),
+        memref(sz.out, "i8"),
+        memref(sz.scratch, "i8"),
+    ];
     let mut chain = g14d_npu::mlir::Chain::new();
     chain.stage("flow", "s0", &s, &["%in", "%prm", "%out", "%scr"], &types);
     let names = ["%in", "%prm", "%out", "%scr"];
@@ -440,7 +563,13 @@ fn l_in(q: &QYuNet, st: usize) -> usize {
 }
 
 /// Compile the kernels and the dataflow module into `dir/design.elf`.
-pub fn build(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions, dir: &std::path::Path, tc: &g14d_npu::toolchain::Toolchain) -> Result<std::path::PathBuf, String> {
+pub fn build(
+    q: &QYuNet,
+    yp: &YuPlan,
+    opt: &FlowOptions,
+    dir: &std::path::Path,
+    tc: &g14d_npu::toolchain::Toolchain,
+) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("design.mlir"), mlir(q, yp, opt)?).map_err(|e| e.to_string())?;
     std::thread::scope(|s| {
@@ -456,7 +585,11 @@ pub fn build(q: &QYuNet, yp: &YuPlan, opt: &FlowOptions, dir: &std::path::Path, 
                     if let Ok(more) = std::env::var("G14D_NPU_KERNEL_DEFS") {
                         extra.extend(more.split_whitespace().map(String::from));
                     }
-                    tc.compile_kernel(&crate::npu::kernel_dir().join(src), &dir.join(format!("{}.o", l.symbol(i))), &extra)
+                    tc.compile_kernel(
+                        &crate::npu::kernel_dir().join(src),
+                        &dir.join(format!("{}.o", l.symbol(i))),
+                        &extra,
+                    )
                 })
             })
             .collect();

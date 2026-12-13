@@ -14,16 +14,23 @@ const H: usize = 400;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let net = yunet::YuNet::from_onnx(&onnx::load(&std::fs::read(&a[1]).unwrap()).unwrap()).unwrap();
+    let net =
+        yunet::YuNet::from_onnx(&onnx::load(&std::fs::read(&a[1]).unwrap()).unwrap()).unwrap();
     let raw = std::fs::read(&a[2]).unwrap();
     let out = std::path::PathBuf::from(&a[3]);
     std::fs::create_dir_all(&out).unwrap();
     let scale: usize = a.get(4).map(|s| s.parse().unwrap()).unwrap_or(2);
     let g = NGraph::from_yunet(&net);
-    let lit: Vec<&[u8]> =
-        raw.chunks_exact(W * H).filter(|f| f.iter().map(|&v| v as u64).sum::<u64>() / (W * H) as u64 > 20).collect();
+    let lit: Vec<&[u8]> = raw
+        .chunks_exact(W * H)
+        .filter(|f| f.iter().map(|&v| v as u64).sum::<u64>() / (W * H) as u64 > 20)
+        .collect();
     let (cal, test) = lit.split_at(lit.len() / 2);
-    let cal: Vec<&[u8]> = cal.iter().step_by((cal.len() / 40).max(1)).cloned().collect();
+    let cal: Vec<&[u8]> = cal
+        .iter()
+        .step_by((cal.len() / 40).max(1))
+        .cloned()
+        .collect();
     let taps: Vec<Vec<yunet::T>> = cal
         .iter()
         .map(|f| {
@@ -35,7 +42,11 @@ fn main() {
     drop(taps);
     // optional prefix (debugging): the last kept step's output becomes the only "head"
     let flow = a.get(6).map(|s| s == "flow").unwrap_or(false);
-    let group: usize = if flow { 1 } else { a.get(6).map(|s| s.parse().unwrap()).unwrap_or(1) };
+    let group: usize = if flow {
+        1
+    } else {
+        a.get(6).map(|s| s.parse().unwrap()).unwrap_or(1)
+    };
     if let Some(n) = a.get(5).and_then(|s| s.parse::<usize>().ok()) {
         q.steps.truncate(n);
         q.heads = [n; 3];
@@ -44,27 +55,55 @@ fn main() {
     let yp = npu::plan_yunet(&q, h, w).unwrap();
     let p = &yp.plan;
     for (i, l) in p.layers.iter().enumerate() {
-        eprintln!("L{i:2} {:?} {}x{} -> {}x{} blocks {} shift {} src {:?} dst {:?}", l.kind, l.h, l.w, l.ho(), l.wo(), l.blocks(), l.shift, l.src, l.dst);
+        eprintln!(
+            "L{i:2} {:?} {}x{} -> {}x{} blocks {} shift {} src {:?} dst {:?}",
+            l.kind,
+            l.h,
+            l.w,
+            l.ho(),
+            l.wo(),
+            l.blocks(),
+            l.shift,
+            l.src,
+            l.dst
+        );
     }
     std::fs::write(out.join("params.bin"), &p.params).unwrap();
     let tc = g14d_npu::toolchain::Toolchain::discover().expect("NPU toolchain");
     let t = std::time::Instant::now();
     let elf = if flow {
         let mut skip = std::collections::HashMap::new();
-        for kv in std::env::var("G14D_FLOW_SKIP").unwrap_or_default().split(',').filter(|v| !v.is_empty()) {
+        for kv in std::env::var("G14D_FLOW_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|v| !v.is_empty())
+        {
             let (k, v) = kv.split_once(':').unwrap();
             skip.insert(k.parse().unwrap(), v.parse().unwrap());
         }
         let split = std::env::var("G14D_FLOW_SPLIT").is_ok();
-        let opt = g14d_face::npu_flow::FlowOptions { skip_depth: skip, split, target: std::env::var("G14D_FLOW_TARGET").unwrap_or("npu2".into()) };
-        for (k, w) in g14d_face::npu_flow::workers(&q, split).unwrap().iter().enumerate() {
+        let opt = g14d_face::npu_flow::FlowOptions {
+            skip_depth: skip,
+            split,
+            target: std::env::var("G14D_FLOW_TARGET").unwrap_or("npu2".into()),
+        };
+        for (k, w) in g14d_face::npu_flow::workers(&q, split)
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
             eprintln!("W{k}: {w:?}");
         }
         g14d_face::npu_flow::build(&q, &yp, &opt, &out, &tc)
     } else {
         npu::build_grouped(p, &out, &tc, group)
-    }.unwrap_or_else(|e| panic!("build: {e} (see {}/aiecc.log)", out.display()));
-    eprintln!("built {} in {:.1} s", elf.display(), t.elapsed().as_secs_f64());
+    }
+    .unwrap_or_else(|e| panic!("build: {e} (see {}/aiecc.log)", out.display()));
+    eprintln!(
+        "built {} in {:.1} s",
+        elf.display(),
+        t.elapsed().as_secs_f64()
+    );
 
     let sz = p.sizes();
     let mut meta = format!("{} {} {} {}\n", sz.input, sz.params, sz.out, sz.scratch);
@@ -79,11 +118,19 @@ fn main() {
         }
     }
     std::fs::write(out.join("mask.bin"), &mask).unwrap();
-    for (j, f) in test.iter().step_by((test.len() / 8).max(1)).take(8).enumerate() {
+    for (j, f) in test
+        .iter()
+        .step_by((test.len() / 8).max(1))
+        .take(8)
+        .enumerate()
+    {
         let (img, hh, ww) = yunet::prepare(f, W, H, scale);
         let x0 = im2col(&img, hh, ww);
         let ts = q.forward(&x0);
-        let xin: Vec<u8> = npu::to_layout(&x0.d, x0.c, x0.h, x0.w).iter().map(|&v| v as u8).collect();
+        let xin: Vec<u8> = npu::to_layout(&x0.d, x0.c, x0.h, x0.w)
+            .iter()
+            .map(|&v| v as u8)
+            .collect();
         std::fs::write(out.join(format!("input_{j}.bin")), &xin).unwrap();
         let mut y = vec![0u8; p.out_bytes];
         for &t in &heads {

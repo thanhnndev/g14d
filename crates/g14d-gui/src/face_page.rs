@@ -16,7 +16,9 @@ use iced::{Border, Element, Fill, Font, Point, Rectangle, Renderer, Size, Theme}
 use super::{App, Message, Page};
 use crate::ui;
 use g14d_gui::dbus::Unavailable;
-use g14d_gui::face::{FaceCall, FaceState, Frame, Settings, Target, TestResult};
+use g14d_gui::face::{self as face, FaceCall, FaceState, Frame, Settings, Target, TestResult};
+use g14d_gui::keyring::{self, DisableError};
+use iced::Task;
 
 /// The service keeps about five faces per user.
 pub const MAX_FACES: usize = 5;
@@ -119,6 +121,7 @@ impl App {
             self.face_status(s),
             self.faces(s),
             self.targets(),
+            self.keyring_section(s).unwrap_or_else(|| column![].into()),
             self.recognition(s),
             ui::section(
                 "Good to know",
@@ -902,6 +905,349 @@ fn unavailable(why: &Unavailable) -> Element<'_, Message> {
     ]
     .spacing(10);
     ui::section("Face unlock", Some(ui::status(false, state)), body)
+}
+
+/// The login keyring section's state: what is open and what is being typed.
+#[derive(Debug, Clone, Default)]
+pub struct Keyring {
+    pub step: KeyringStep,
+    pub error: Option<String>,
+    pub pam_open: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum KeyringStep {
+    #[default]
+    Idle,
+    /// Moving to face login: the keyring's current password.
+    Enable {
+        password: String,
+    },
+    /// Moving back: the new password, twice.
+    Disable {
+        password: String,
+        again: String,
+    },
+    Working(&'static str),
+    /// The recovery key on screen.
+    Key(String),
+    /// Moving back failed after the service forgot the sealed password: this is the only copy.
+    OnlyCopy(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum KeyringMsg {
+    ShowKey,
+    StartEnable,
+    StartDisable,
+    Password(String),
+    Again(String),
+    Submit,
+    Close,
+    TogglePam,
+    KeyShown(Result<String, String>),
+    Enabled(Result<String, String>),
+    Disabled(Result<(), DisableError>),
+}
+
+impl App {
+    pub(super) fn keyring_update(&mut self, m: KeyringMsg) -> Task<Message> {
+        let k = &mut self.keyring;
+        let wrap = |m: KeyringMsg| Message::Keyring(m);
+        let buses = self
+            .buses
+            .as_ref()
+            .map(|b| (face::bus(b), b.session.clone()));
+        match m {
+            KeyringMsg::TogglePam => k.pam_open = !k.pam_open,
+            KeyringMsg::Close => {
+                k.step = KeyringStep::Idle;
+                k.error = None;
+            }
+            KeyringMsg::StartEnable => {
+                k.step = KeyringStep::Enable {
+                    password: String::new(),
+                };
+                k.error = None;
+            }
+            KeyringMsg::StartDisable => {
+                k.step = KeyringStep::Disable {
+                    password: String::new(),
+                    again: String::new(),
+                };
+                k.error = None;
+            }
+            KeyringMsg::Password(p) => match &mut k.step {
+                KeyringStep::Enable { password } | KeyringStep::Disable { password, .. } => {
+                    *password = p;
+                }
+                _ => {}
+            },
+            KeyringMsg::Again(p) => {
+                if let KeyringStep::Disable { again, .. } = &mut k.step {
+                    *again = p;
+                }
+            }
+            KeyringMsg::ShowKey => {
+                let Some((sys, _)) = buses else {
+                    return Task::none();
+                };
+                k.error = None;
+                k.step = KeyringStep::Working("Asking g14d-faced for the recovery key…");
+                return Task::perform(keyring::recovery_key(sys), move |r| {
+                    wrap(KeyringMsg::KeyShown(r))
+                });
+            }
+            KeyringMsg::Submit => {
+                let Some((sys, ses)) = buses else {
+                    return Task::none();
+                };
+                match std::mem::take(&mut k.step) {
+                    KeyringStep::Enable { password } if !password.is_empty() => {
+                        k.error = None;
+                        k.step = KeyringStep::Working("Moving the keyring to face login…");
+                        return Task::perform(keyring::enable(sys, ses, password), move |r| {
+                            wrap(KeyringMsg::Enabled(r))
+                        });
+                    }
+                    KeyringStep::Disable { password, again }
+                        if password.is_empty() || password != again =>
+                    {
+                        k.error = Some("The two passwords differ.".into());
+                        k.step = KeyringStep::Disable { password, again };
+                    }
+                    KeyringStep::Disable { password, .. } => {
+                        k.error = None;
+                        k.step = KeyringStep::Working("Moving the keyring back to your password…");
+                        return Task::perform(keyring::disable(sys, ses, password), move |r| {
+                            wrap(KeyringMsg::Disabled(r))
+                        });
+                    }
+                    other => k.step = other,
+                }
+            }
+            KeyringMsg::KeyShown(r) | KeyringMsg::Enabled(r) => {
+                let enabled = matches!(k.step, KeyringStep::Working(w) if w.starts_with("Moving"));
+                match r {
+                    Ok(key) => k.step = KeyringStep::Key(key),
+                    Err(e) => {
+                        k.step = KeyringStep::Idle;
+                        k.error = Some(e);
+                    }
+                }
+                if enabled {
+                    return self.reload(super::Reload::Face);
+                }
+            }
+            KeyringMsg::Disabled(r) => {
+                match r {
+                    Ok(()) => k.step = KeyringStep::Idle,
+                    Err(e) => {
+                        k.error = Some(e.message);
+                        k.step = match e.only_copy {
+                            Some(key) => KeyringStep::OnlyCopy(key),
+                            None => KeyringStep::Idle,
+                        };
+                    }
+                }
+                return self.reload(super::Reload::Face);
+            }
+        }
+        Task::none()
+    }
+
+    pub(super) fn keyring_section<'a>(&'a self, s: &'a FaceState) -> Option<Element<'a, Message>> {
+        let on = s.keyring?;
+        let k = &self.keyring;
+        let msg = Message::Keyring;
+        let in_pam = keyring::in_greetd();
+        let mut body = Column::new().spacing(10).push(ui::fact(
+            "Now",
+            ui::status(
+                on,
+                if on {
+                    "opens with your face login (TPM)"
+                } else {
+                    "opens with your password"
+                },
+            ),
+        ));
+        body = body.push(ui::note(
+            "The GNOME keyring holds saved passwords (browsers, Wi-Fi, apps). On face login it gets a long random password that g14d-faced keeps sealed in this laptop's TPM, so a face login can open it too. It stays the same keyring.",
+        ));
+        if on && !in_pam {
+            body = body.push(
+                text(
+                    "/etc/pam.d/greetd does not pass the sealed password on yet, so at the next login the keyring will ask for a password: type the recovery key. Set up login below to fix it.",
+                )
+                .size(13)
+                .color(ui::BAD),
+            );
+        }
+        let secure = |placeholder: &'a str, value: &'a str, on_input: fn(String) -> KeyringMsg| {
+            text_input(placeholder, value)
+                .secure(true)
+                .size(13)
+                .on_input(move |v| Message::Keyring(on_input(v)))
+                .on_submit(Message::Keyring(KeyringMsg::Submit))
+        };
+        match &k.step {
+            KeyringStep::Idle => {
+                let mut actions = row![].spacing(14).align_y(iced::Center);
+                if on {
+                    actions = actions
+                        .push(ui::secondary("Show recovery key", msg(KeyringMsg::ShowKey)))
+                        .push(ui::link(
+                            "Move back to a password",
+                            msg(KeyringMsg::StartDisable),
+                        ));
+                } else {
+                    actions = actions.push(ui::secondary(
+                        "Use with face login",
+                        msg(KeyringMsg::StartEnable),
+                    ));
+                }
+                body = body.push(actions);
+            }
+            KeyringStep::Enable { password } => {
+                body = body
+                    .push(ui::label("The keyring's password now (usually your login password)"))
+                    .push(secure("Keyring password", password, KeyringMsg::Password))
+                    .push(ui::note(
+                        "It is checked first; nothing changes if it is wrong. Then you are asked to authenticate for g14d-faced.",
+                    ))
+                    .push(
+                        row![
+                            ui::secondary("Use with face login", msg(KeyringMsg::Submit)),
+                            ui::link("Cancel", msg(KeyringMsg::Close)),
+                        ]
+                        .spacing(14)
+                        .align_y(iced::Center),
+                    );
+            }
+            KeyringStep::Disable { password, again } => {
+                body = body
+                    .push(ui::label("New keyring password"))
+                    .push(secure("New password", password, KeyringMsg::Password))
+                    .push(secure("Again", again, KeyringMsg::Again))
+                    .push(ui::note(
+                        "Use your login password, so a password login keeps opening the keyring. g14d-faced then forgets the sealed one.",
+                    ))
+                    .push(
+                        row![
+                            ui::secondary("Move back to this password", msg(KeyringMsg::Submit)),
+                            ui::link("Cancel", msg(KeyringMsg::Close)),
+                        ]
+                        .spacing(14)
+                        .align_y(iced::Center),
+                    );
+            }
+            KeyringStep::Working(what) => body = body.push(ui::note(*what)),
+            KeyringStep::Key(key) => {
+                body = body
+                    .push(ui::label("Recovery key"))
+                    .push(key_box(key))
+                    .push(ui::note(
+                        "Keep it in a password manager or on paper. If the TPM is cleared, type it at the keyring prompt.",
+                    ))
+                    .push(
+                        row![
+                            ui::secondary("Copy", Message::Copy(key.clone())),
+                            ui::link("Hide", msg(KeyringMsg::Close)),
+                        ]
+                        .spacing(14)
+                        .align_y(iced::Center),
+                    );
+            }
+            KeyringStep::OnlyCopy(key) => {
+                body = body
+                    .push(
+                        text("The keyring did not change, and g14d-faced has already forgotten its password. This is now the only copy: save it before closing.")
+                            .size(14)
+                            .color(ui::BAD),
+                    )
+                    .push(key_box(key))
+                    .push(ui::note(
+                        "The keyring opens with it. Change it later in Seahorse (Passwords and Keys), or try again here once it is saved.",
+                    ))
+                    .push(
+                        row![
+                            ui::secondary("Copy", Message::Copy(key.clone())),
+                            ui::link("I saved it", msg(KeyringMsg::Close)),
+                        ]
+                        .spacing(14)
+                        .align_y(iced::Center),
+                    );
+            }
+        }
+        if let Some(e) = &k.error {
+            body = body.push(text(e.as_str()).size(13).color(ui::BAD));
+        }
+        // The greeter's PAM file, like the rows above.
+        body = body.push(
+            row![
+                column![
+                    text("Login (greetd) hands the password to the keyring").size(13),
+                    ui::note("/etc/pam.d/greetd needs the g14d lines (packaging/face/greetd.pam)"),
+                ]
+                .spacing(2)
+                .width(Fill),
+                ui::status(in_pam, if in_pam { "On" } else { "Off" }),
+                ui::link(
+                    if k.pam_open {
+                        "Hide"
+                    } else if in_pam {
+                        "Show"
+                    } else {
+                        "How to turn on"
+                    },
+                    msg(KeyringMsg::TogglePam)
+                ),
+            ]
+            .spacing(16)
+            .align_y(iced::Center),
+        );
+        if k.pam_open {
+            let how = Target::Greeter.instructions();
+            body = body.push(
+                container(
+                    column![
+                        text(how.clone()).size(12).font(Font::MONOSPACE),
+                        ui::link("Copy", Message::Copy(how)),
+                    ]
+                    .spacing(8),
+                )
+                .padding(10)
+                .width(Fill)
+                .style(|_| container::Style {
+                    background: Some(ui::BG.into()),
+                    border: Border {
+                        radius: 8.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+        Some(ui::section("Login keyring", None, body))
+    }
+}
+
+/// A secret in a monospace box, large enough to copy by hand.
+fn key_box(key: &str) -> Element<'_, Message> {
+    container(text(key).size(15).font(Font::MONOSPACE))
+        .padding([10, 12])
+        .width(Fill)
+        .style(|_| container::Style {
+            background: Some(ui::BG.into()),
+            border: Border {
+                radius: 8.0.into(),
+                color: ui::LINE,
+                width: 1.0,
+            },
+            ..container::Style::default()
+        })
+        .into()
 }
 
 #[cfg(test)]

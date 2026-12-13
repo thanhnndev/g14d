@@ -50,6 +50,15 @@ pub trait Face {
     #[zbus(allow_interactive_auth)]
     fn test(&self, timeout_ms: u32) -> zbus::Result<(bool, f64, String, u32)>;
     fn get_settings(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    /// The login keyring's sealed password (the recovery key).
+    #[zbus(allow_interactive_auth)]
+    fn get_keyring_secret(&self) -> zbus::Result<Vec<u8>>;
+    /// The same, and the service forgets it.
+    #[zbus(allow_interactive_auth)]
+    fn take_keyring_secret(&self) -> zbus::Result<Vec<u8>>;
+    /// Seal a new keyring password (16–256 printable ASCII, no spaces).
+    #[zbus(allow_interactive_auth)]
+    fn set_keyring_secret(&self, secret: &[u8]) -> zbus::Result<()>;
     #[zbus(allow_interactive_auth)]
     fn set_settings(&self, settings: HashMap<&str, Value<'_>>) -> zbus::Result<()>;
 }
@@ -79,6 +88,8 @@ pub struct FaceState {
     pub models_ok: bool,
     /// Recognizer loaded now ("npu", "cpu"…); empty when it loads on first use.
     pub backend: String,
+    /// The caller's login keyring is on face login; `None` from a service without the keyring feature.
+    pub keyring: Option<bool>,
     pub models: Vec<Model>,
     pub settings: Option<Settings>,
 }
@@ -113,6 +124,7 @@ pub async fn load(conn: Connection) -> Result<FaceState, Unavailable> {
         npu: get(&status, "npu").unwrap_or(false),
         models_ok: get(&status, "models_ok").unwrap_or(false),
         backend: get(&status, "backend").unwrap_or_default(),
+        keyring: get(&status, "keyring"),
         models,
         settings,
     })
@@ -366,17 +378,12 @@ impl Target {
                  sudo cp /usr/lib/pam.d/polkit-1 /etc/pam.d/polkit-1\n\
                  # then put this line above its first `auth` line:\n{LINE}"
             ),
-            Self::Greeter => "# /etc/pam.d/greetd: face skips the password stack but still unlocks the keyring.\n\
-                 #%PAM-1.0\n\
-                 auth       required     pam_securetty.so\n\
-                 auth       requisite    pam_nologin.so\n\
-                 auth       [success=1 default=ignore]  pam_g14face.so\n\
-                 auth       substack     system-local-login\n\
-                 auth       optional     pam_gnome_keyring.so\n\
-                 account    include      system-local-login\n\
-                 session    include      system-local-login\n\
-                 session    optional     pam_gnome_keyring.so auto_start"
-                .to_string(),
+            Self::Greeter => format!(
+                "# Replace /etc/pam.d/greetd with this (keep a backup: sudo cp /etc/pam.d/greetd /etc/pam.d/greetd.bak).\n\
+                 # Face first; no face in time means the password as before. The keyring line opens the login\n\
+                 # keyring after either, once it is on face login (Login keyring below).\n{}",
+                crate::keyring::GREETD_PAM
+            ),
         }
     }
 }
@@ -389,6 +396,7 @@ pub fn demo() -> FaceState {
         npu: true,
         models_ok: true,
         backend: "npu".into(),
+        keyring: Some(true),
         models: vec![
             Model {
                 id: "a1".into(),

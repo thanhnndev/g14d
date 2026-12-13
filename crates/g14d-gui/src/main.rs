@@ -5,7 +5,7 @@
 //!
 //! Development aids (environment): `G14D_GUI_PAGE=<page name>` opens that page, `G14D_GUI_SCREENSHOT=<file.ppm>` saves
 //! the window as rendered once, 2 s after start (`G14D_GUI_SHOT_DELAY=<s>` for later), `G14D_GUI_DEMO=1` (or
-//! `name`, `enroll`, `check`) shows sample microphone and face unlock state, `G14D_GUI_FACE_CHECK=1` starts a camera
+//! `name`, `enroll`, `check`, `keyring`, `keyring-lost`, `keyring-off`) shows sample microphone and face unlock state, `G14D_GUI_FACE_CHECK=1` starts a camera
 //! check against the real face service.
 
 use g14d_gui::dbus;
@@ -182,6 +182,7 @@ enum Message {
     FaceSettings(Settings),
     FaceDraftRelease,
     FaceAdvanced,
+    Keyring(face_page::KeyringMsg),
 }
 
 struct App {
@@ -210,6 +211,7 @@ struct App {
     face_test: Option<Result<TestResult, String>>,
     /// Successful tests this run, oldest first.
     face_history: Vec<TestResult>,
+    keyring: face_page::Keyring,
     enroll: Option<face_page::Enroll>,
     face_rename: Option<(String, String)>,
     face_remove: Option<String>,
@@ -276,6 +278,23 @@ impl App {
                     })
                 }),
                 face_history: Vec::new(),
+                keyring: face_page::Keyring {
+                    step: match demo.as_deref() {
+                        Some("keyring") => face_page::KeyringStep::Key(
+                            "q7Vd0dPpY1m3Xk2mJb6H5sL9tR4wZcA8eN1uGfOiK3o=".into(),
+                        ),
+                        Some("keyring-lost") => face_page::KeyringStep::OnlyCopy(
+                            "q7Vd0dPpY1m3Xk2mJb6H5sL9tR4wZcA8eN1uGfOiK3o=".into(),
+                        ),
+                        Some("keyring-off") => face_page::KeyringStep::Disable {
+                            password: "secret".into(),
+                            again: String::new(),
+                        },
+                        _ => face_page::KeyringStep::Idle,
+                    },
+                    error: None,
+                    pam_open: false,
+                },
                 enroll: match demo.as_deref() {
                     Some("enroll") => Some(face_page::Enroll {
                         name: "Glasses".into(),
@@ -306,9 +325,9 @@ impl App {
                 face_rename: None,
                 face_remove: None,
                 face_draft: None,
-                face_advanced: demo.is_some(),
+                face_advanced: demo.as_deref() == Some("1"),
                 pam: read_pam(),
-                pam_open: demo.is_some().then_some(Target::Sudo),
+                pam_open: (demo.as_deref() == Some("1")).then_some(Target::Sudo),
             },
             Task::perform(dbus::connect(), Message::Connected),
         )
@@ -700,6 +719,7 @@ impl App {
                 }
             }
             Message::FaceAdvanced => self.face_advanced = !self.face_advanced,
+            Message::Keyring(m) => return self.keyring_update(m),
             Message::TakeScreenshot => {
                 return window::latest()
                     .and_then(window::screenshot)

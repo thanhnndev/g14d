@@ -307,7 +307,14 @@ pub struct Design {
     /// Arena bytes (the same on every core).
     pub arena: usize,
     pub stack: usize,
+    /// Column cap: at most this many of the NPU's columns (`aie.device(npu2_<n>col)`), so another user (face unlock
+    /// and the mic share Strix's 8) can be placed beside it; 0 = the whole array. See [`Design::cap_columns`].
+    pub max_columns: usize,
 }
+
+/// Columns of the XDNA2 array (Strix), and core tiles per column.
+pub const COLUMNS: usize = 8;
+pub const CORES_PER_COLUMN: usize = 4;
 
 /// Byte layout of the three host buffers: inputs, weights, outputs.
 #[derive(Debug, Clone)]
@@ -325,6 +332,35 @@ pub struct HostLayout {
 }
 
 impl Design {
+    /// Cap the design at `n` columns (0 or ≥ 8: no cap). Fails when its cores do not fit.
+    pub fn cap_columns(&mut self, n: usize) -> Result<(), String> {
+        let n = if n >= COLUMNS { 0 } else { n };
+        if n > 0 && self.workers.len() > n * CORES_PER_COLUMN {
+            return Err(format!("{} cores do not fit in {n} columns ({CORES_PER_COLUMN} cores each)", self.workers.len()));
+        }
+        self.max_columns = n;
+        Ok(())
+    }
+
+    /// Fewest columns that can hold this design: its cores (4 per column), its memory tiles (1 per column) and its
+    /// shim DMA channels (2 host → array and 2 array → host per column: one per host FIFO each way, plus per worker
+    /// the weight stream down and the state back up).
+    pub fn min_columns(&self) -> usize {
+        let n_mem = self.fifos.iter().flat_map(|f| f.to.iter().chain([&f.from])).filter_map(|e| if let End::Mem(i) = e { Some(i + 1) } else { None }).max().unwrap_or(0);
+        let down = self.fifos.iter().filter(|f| f.from == End::Host).count()
+            + self.workers.iter().filter(|w| !w.stream.is_empty() || w.state > 0).count();
+        let up = self.fifos.iter().filter(|f| f.to.contains(&End::Host)).count() + self.workers.iter().filter(|w| w.state > 0).count();
+        [self.workers.len().div_ceil(CORES_PER_COLUMN), n_mem, down.div_ceil(2), up.div_ceil(2), 1].into_iter().max().unwrap_or(1)
+    }
+
+    /// The `aie.device` this design targets.
+    pub fn device(&self) -> String {
+        match self.max_columns {
+            0 => "npu2".into(),
+            n => format!("npu2_{n}col"),
+        }
+    }
+
     /// One design running `parts` side by side in one dispatch; returns it and each part's first FIFO index (a
     /// part's FIFO `i` is `base + i` in the result). Workers and memory tiles are renumbered the same way.
     pub fn combine(parts: Vec<Design>) -> (Design, Vec<usize>) {
@@ -362,7 +398,7 @@ impl Design {
             mem_base += n_mem;
             bases.push(fb);
         }
-        (Design { fifos, links, workers, arena, stack }, bases)
+        (Design { fifos, links, workers, arena, stack, max_columns: 0 }, bases)
     }
 
     /// Feed host input FIFO `input` from host output FIFO `output` instead (same element size and count): `output`
@@ -461,7 +497,7 @@ impl Design {
         let el = |i: usize| memref(HDR + self.fifos[i].bytes, "i8");
         let lay = self.host_layout();
         let mut m = String::new();
-        let _ = writeln!(m, "module {{\n  aie.device(npu2) {{");
+        let _ = writeln!(m, "module {{\n  aie.device({}) {{", self.device());
         for k in 0..self.workers.len() {
             let _ = writeln!(m, "    %core{k} = aie.logical_tile<CoreTile>(?, ?)");
         }

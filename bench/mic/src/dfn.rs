@@ -164,7 +164,7 @@ impl Dpdfnet {
         let mut d = Self::structured(model, true);
         if let Backend::St(e) = &mut d.s {
             let tc = g14d_npu::toolchain::Toolchain::discover().expect("NPU toolchain");
-            let cache = std::env::temp_dir().join("g14d-dpdf-cache");
+            let cache = std::env::var_os("G14D_NPU_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("g14d-dpdf-cache"));
             e.open_npu(&g14d_denoise::dpdf::Builds { cache: &cache, tc: Some(&tc) }).expect("NPU designs");
         }
         d

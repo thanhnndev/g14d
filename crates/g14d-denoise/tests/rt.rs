@@ -135,7 +135,11 @@ fn threaded_npu_keeps_up() {
     let mut pos = 0;
     while pos < x.len() {
         let n = block.min(x.len() - pos);
+        let l0 = t.status().late_hops();
         t.run(&x[pos..pos + n], &mut y[pos..pos + n]);
+        if t.status().late_hops() != l0 && std::env::var_os("G14D_DEBUG_LATE").is_some() {
+            eprintln!("late at {:.3} s (+{})", pos as f64 / 48_000.0, t.status().late_hops() - l0);
+        }
         pos += n;
         let due = start + Duration::from_secs_f64(pos as f64 / 48_000.0);
         if let Some(d) = due.checked_duration_since(Instant::now()) {

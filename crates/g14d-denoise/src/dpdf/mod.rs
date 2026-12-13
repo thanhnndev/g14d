@@ -36,9 +36,20 @@ pub struct Builds<'a> {
     pub tc: Option<&'a g14d_npu::toolchain::Toolchain>,
 }
 
+/// Cap each design at the columns it needs (default on; `G14D_NPU_NO_COLUMN_CAP` turns it off, for comparison).
+#[cfg(feature = "npu")]
+pub static COLUMN_CAP: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    std::sync::LazyLock::new(|| std::sync::atomic::AtomicBool::new(std::env::var_os("G14D_NPU_NO_COLUMN_CAP").is_none()));
+
 #[cfg(feature = "npu")]
 impl Builds<'_> {
+    /// Build (or find) `d`, packed into the fewest columns that hold its cores ([`COLUMN_CAP`]), so the rest of the
+    /// array stays free for face unlock.
     pub fn get(&self, d: &g14d_npu::ops::worker::Design) -> std::result::Result<(std::path::PathBuf, std::path::PathBuf), String> {
+        let mut d = d.clone();
+        if COLUMN_CAP.load(std::sync::atomic::Ordering::Relaxed) {
+            d.cap_columns(d.min_columns())?;
+        }
         d.cached_build(self.cache, self.tc)
     }
 }

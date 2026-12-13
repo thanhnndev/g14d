@@ -76,7 +76,7 @@ pub fn design(m: &Model) -> Design {
     let (w2, a2) = b.finish();
     if super::verbose() { eprintln!("dpdf-npu mid arenas: {a0} {a1} {a2}"); }
     let arena = a0.max(a1).max(a2).div_ceil(1024) * 1024;
-    Design { links: vec![], fifos, workers: vec![w0, w1, w2], arena, stack: 5632 }
+    Design { links: vec![], fifos, workers: vec![w0, w1, w2], arena, stack: 5632, max_columns: 0 }
 }
 
 pub struct NpuMid {
@@ -247,7 +247,7 @@ pub fn rnn_design(blocks: &[Dprnn; 2], w: usize) -> Design {
     }
     if super::verbose() { eprintln!("dpdf-npu rnn (w {w}) arenas: {arenas:?}"); }
     let arena = arenas.iter().max().unwrap().div_ceil(1024) * 1024;
-    Design { fifos, links, workers, arena, stack: 5632 }
+    Design { fifos, links, workers, arena, stack: 5632, max_columns: 0 }
 }
 
 pub struct NpuRnn {
@@ -438,7 +438,7 @@ pub fn enc_design(m: &Model) -> Design {
     let arenas: Vec<usize> = workers.iter().map(|w| w.1).collect();
     if super::verbose() { eprintln!("dpdf-npu encoders arenas: {arenas:?}"); }
     let arena = arenas.iter().max().unwrap().div_ceil(1024) * 1024;
-    Design { fifos, links: vec![], workers: workers.into_iter().map(|w| w.0).collect(), arena, stack: 4608 }
+    Design { fifos, links: vec![], workers: workers.into_iter().map(|w| w.0).collect(), arena, stack: 4608, max_columns: 0 }
 }
 
 pub struct NpuEnc {
@@ -695,7 +695,7 @@ pub fn dec_design(m: &Model) -> Design {
     let arenas: Vec<usize> = workers.iter().map(|w| w.1).collect();
     if super::verbose() { eprintln!("dpdf-npu decoder arenas: {arenas:?}"); }
     let arena = arenas.iter().max().unwrap().div_ceil(1024) * 1024;
-    Design { fifos, links, workers: workers.into_iter().map(|w| w.0).collect(), arena, stack: 4608 }
+    Design { fifos, links, workers: workers.into_iter().map(|w| w.0).collect(), arena, stack: 4608, max_columns: 0 }
 }
 
 pub struct NpuDec {

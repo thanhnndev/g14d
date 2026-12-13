@@ -248,3 +248,27 @@ Checks (VCTK-DEMAND p257_008 played into a private source):
   hops pass through). Test `npu_released_when_idle_and_reopened`.
 
 Open: battery power is not measured yet.
+
+## Column cap (2026-12-13)
+
+`Design::cap_columns(n)` targets `aie.device(npu2_<n>col)` instead of the whole array, and `Design::min_columns()` is
+the fewest columns that can hold a design: its cores (4 per column), its memory tiles (1 per column), and its shim DMA
+channels (2 down and 2 up per column; each host FIFO uses one, and each core uses one for its weight stream and one more
+each way for a state element). `dpdf::Builds::get` caps every DPDFNet2 design at its minimum (`G14D_NPU_NO_COLUMN_CAP`
+turns that off, for comparison).
+
+| Design | Cores | Columns |
+|---|---|---|
+| Encoders | 4 | 3 (shim channels) |
+| Both RNN paths | 12 | 7 (one weight stream per core) |
+| Mid + decoder | 13 | 7 |
+
+The output is identical to the uncapped designs (52.4 dB vs ORT), and dispatch p50 is unchanged (1.02 / 2.43 / 2.78 ms).
+Little is gained for now: the two large designs still take 7 of the 8 columns, because each core streams its own weights
+from a shim. Packing them tighter would mean sharing weight streams through a memory tile. The cap changes the MLIR, so
+it changes the cache keys: designs built before it are not found, and `g14d-mic-setup` has to run again.
+
+Found while testing: **on battery** (performance profile), the threaded NPU path misses about one hop per second at a
+1024-sample block (`threaded_npu_keeps_up`: 3–13 late hops in 5 s, the same with the commit before these changes),
+while dispatch p50/p99 stay as on AC. Not explained yet. The likely suspect is the worker's wake-up latency (park/unpark)
+on battery.

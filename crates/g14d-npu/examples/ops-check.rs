@@ -58,6 +58,7 @@ fn one_core(ops: &[Op], n_in: usize) -> Design {
         workers: vec![w],
         arena: a.0.div_ceil(1024) * 1024,
         stack: 6144,
+        max_columns: 0,
     }
 }
 
@@ -143,6 +144,7 @@ fn gbatch(w: usize, steps: usize) -> R<()> {
         workers: vec![wk],
         arena: arena.div_ceil(1024) * 1024,
         stack: 5632,
+        max_columns: 0,
     };
     let tc = Toolchain::discover()?;
     let (xclbin, insts) = d.build(&std::env::temp_dir().join(format!("g14d-ops-gbatch-{w}")), &tc)?;
@@ -208,6 +210,7 @@ fn gseq(len: usize, tile: usize, reverse: bool, steps: usize) -> R<()> {
         workers: vec![w],
         arena: arena.div_ceil(1024) * 1024,
         stack: 5632,
+        max_columns: 0,
     };
     let tc = Toolchain::discover()?;
     let (xclbin, insts) = d.build(&std::env::temp_dir().join(format!("g14d-ops-gseq-{len}-{tile}-{reverse}")), &tc)?;

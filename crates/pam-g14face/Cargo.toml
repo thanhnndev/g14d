@@ -1,0 +1,17 @@
+[package]
+name = "pam-g14face"
+description = "PAM module for g14d face unlock: asks g14d-faced over a Unix socket (no ML, no camera)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+# Output: target/<profile>/libpam_g14face.so, installed as /usr/lib/security/pam_g14face.so.
+# rlib too, so the protocol code has unit tests and integration tests can reach it.
+name = "pam_g14face"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc = "0.2"

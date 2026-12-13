@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=dev.thanhnn.G14d.Face
+Exec=/bin/false
+User=root
+SystemdService=g14d-faced.service

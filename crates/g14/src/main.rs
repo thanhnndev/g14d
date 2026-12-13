@@ -6,6 +6,8 @@ use g14d_core::filter_chain::{Target, controls, props_json, render, switch_steps
 use std::process::ExitCode;
 use zbus::proxy;
 
+mod face;
+
 mod setup;
 
 #[proxy(
@@ -54,6 +56,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["face", rest @ ..] => match face::run(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("g14: {e}");
+                ExitCode::FAILURE
+            }
+        },
+
         ["setup", "--undo"] => match setup::undo() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -173,7 +183,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("{USAGE}{}", face::USAGE);
             ExitCode::from(2)
         }
     }

@@ -369,6 +369,12 @@ impl From<zbus::Error> for Unavailable {
                 _ => Self::Failed(e.to_string()),
             },
             zbus::Error::InterfaceNotFound => Self::NotInstalled,
+            zbus::Error::MethodError(name, ..)
+                if name.as_str().ends_with(".UnknownMethod")
+                    || name.as_str().ends_with(".UnknownInterface") =>
+            {
+                Self::NotInstalled
+            }
             _ => Self::Failed(e.to_string()),
         }
     }

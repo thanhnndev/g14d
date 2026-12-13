@@ -1,0 +1,30 @@
+post_install() {
+  cat <<'MSG'
+g14d-face installed. Nothing is enabled and no PAM file was changed.
+ 1. As yourself: g14d-face-setup     (10 s at the camera; builds the NPU designs; without them the CPU is used)
+    then:  sudo install -d -m700 /var/lib/g14d/face && sudo cp -r ~/.local/share/g14d/face/npu /var/lib/g14d/face/
+ 2. sudo systemctl enable --now g14d-face-root.socket g14d-face-user.socket g14d-faced.service
+ 3. g14d settings → Face unlock: add your face, Test recognition, then add the PAM lines it shows.
+ 4. Face login + keyring (greetd): g14d-face-keyring setup, keep the recovery key, then /usr/share/g14d/face/greetd.pam.
+MSG
+}
+
+post_upgrade() {
+  systemctl try-restart g14d-faced.service 2>/dev/null || true
+}
+
+pre_remove() {
+  if ls /var/lib/g14d/face/*.keyring.cred >/dev/null 2>&1; then
+    echo "WARNING: a login keyring is on face login. Run 'g14d-face-keyring restore' as that user before removing,"
+    echo "         or keep the recovery key: the keyring will ask for it at the next login."
+  fi
+  if grep -ls pam_g14face /etc/pam.d/* 2>/dev/null; then
+    echo "WARNING: the files above still name pam_g14face.so. PAM skips a missing module for 'sufficient',"
+    echo "         'optional' and '[success=1 default=ignore]' lines, but remove them (greetd: restore greetd.bak)."
+  fi
+  systemctl disable --now g14d-face-root.socket g14d-face-user.socket g14d-faced.service 2>/dev/null || true
+}
+
+post_remove() {
+  echo "Enrolled faces and the sealed keyring secret stay in /var/lib/g14d/face; delete it to remove them."
+}

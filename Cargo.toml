@@ -15,6 +15,12 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# The PAM module runs inside sudo / greetd / polkit: a panic must unwind to its catch_unwind, not abort the host.
+# cargo build --profile pam -p pam-g14face  →  target/pam/libpam_g14face.so
+[profile.pam]
+inherits = "release"
+panic = "unwind"
+
 # The denoiser runs paced in real time in its tests (and in a debug plugin): optimize it in dev builds too.
 [profile.dev.package.g14d-denoise]
 opt-level = 3

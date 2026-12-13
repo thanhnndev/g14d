@@ -16,7 +16,7 @@ Last reviewed 2026-12-12.
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`), volume after the chain, installed for the owner and running | Listening test on the real speakers (in progress; `tools/listen/sweep.py` for rattles), package | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, offline `g14` commands; GUI toolkits reviewed from docs | Package; tray; merge the iced GUI branch | — |
-| Face login (IR) | IR emitter works out of the box (lit/dark alternating frames, 15 fps); design + model survey in [docs/face-unlock.md](docs/face-unlock.md); shortlist YuNet + SFace | Benchmark YuNet + SFace on IR frames (false accept/reject, p50/p99); webcam LED + sunlight checks at the machine | Model downloads + `onnxruntime-cpu` install (ask first) |
+| Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI | Move the face designs onto `g14d_npu::ops`; the untested cases (password at the greeter, lid resume, spoofs, false accepts) | False-accept data: other faces or a dataset download (ask first) |
 
 Installed for the owner at user level only (2026-12-12, for listening): `~/.local/bin/g14d`, `~/.local/bin/g14`,
 `~/.local/lib/ladspa/libg14d_dsp.so`, `~/.config/g14d/config`, `~/.config/systemd/user/g14d.service` (enabled), with
@@ -405,9 +405,9 @@ What this machine has (checked 2026-12-12, read-only):
   enrolled templates (`/var/lib/g14d/face/`, root 0600). Not the per-user g14d daemon.
 - ◐ Pipeline (model survey with licences done, [face-unlock.md §2](docs/face-unlock.md#2-models); shortlist YuNet
   (MIT) + SFace (Apache-2.0), both official ONNX + INT8; InsightFace / AdaFace / EdgeFace weights are non-commercial;
-  benchmark downloads await a yes): IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
-  liveness check (IR reflectance / several frames). Candidate models in ONNX (NPU is the target, CPU the baseline/fallback; depends on
-  Phase 1a). Check each model's **licence** — many face-recognition weights are non-commercial only.
+  models downloaded 2026-12-13; layer-by-layer NPU analysis done — target path mlir-aie/IRON, runtime = Arch XRT only, see [face-unlock.md](docs/face-unlock.md#comparison-for-g14d); **SFace int8 runs on the NPU** — 27 layers in one dispatch, bit-exact vs the Rust reference, 7.0 ms/frame (shared `g14d-npu` host) + 1.2 ms CPU Gemm, cosine vs fp32 ≥ 0.993, [measured](docs/face-unlock.md#measured-sface-int8-on-the-npu-whole-network-from-rust-2026-12-13); **YuNet int8 runs on the NPU** too (bit-exact; one dataflow device of 17 cores: 0.59 ms, was 5.8 ms layer by layer), and the whole pipeline (YuNet NPU → align → SFace NPU → Gemm) takes 16.4 ms/frame p50, [measured](docs/face-unlock.md#measured-yunet-int8-on-the-npu-and-the-whole-pipeline-on-the-npu-2026-12-13); still to do: per-layer stage cost, Gemm off fp32 CPU, threshold, FAR/FRR): IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
+  liveness check (IR reflectance / several frames). Candidate models in ONNX. **Target: run on the NPU** (decided 2026-12-13); CPU is the
+  baseline and fallback while NPU ONNX is blocked (Phase 1a). Plan in [face-unlock.md](docs/face-unlock.md#npu-target). Check each model's **licence** — many face-recognition weights are non-commercial only.
 - ☐ Timeouts and no-camera cases: give up after ~2–3 s, return `PAM_AUTHINFO_UNAVAIL` (never `PAM_AUTH_ERR`, so
   `pam_faillock` does not count it), skip over SSH, when the lid is closed, or when the camera is busy.
 - ☐ PAM conversation: send a `PAM_TEXT_INFO` ("Looking for your face…"). Verify how noctalia-greeter and the Noctalia
@@ -443,11 +443,65 @@ What this machine has (checked 2026-12-12, read-only):
 - ☐ Enrollment from the CLI (`g14 face enroll`, several angles, glasses on/off), later in the GUI.
 - ☐ Benchmark before choosing models: false-reject rate over ≥100 genuine attempts (light, dark, glasses, angles),
   false-accept against other faces and printed / on-screen photos, time from PAM call to result (p50/p99), CPU vs NPU.
-  Numbers committed under `bench/face/`. Needs the downloads in [face-unlock.md §5](docs/face-unlock.md#5-downloads-needed-for-the-benchmark-none-done-each-needs-a-yes)
-  (YuNet ~0.3 MB, SFace ~49 MB, `onnxruntime-cpu` 7 MiB; optional NC `buffalo_s` 159 MB for comparison): not fetched,
-  waiting for the user's yes.
+  Numbers committed under `bench/face/`. Needs the downloads in [face-unlock.md §5](docs/face-unlock.md#5-downloads-needed-for-the-benchmark)
+  YuNet + SFace downloaded 2026-12-12 to `~/.local/share/g14d/face/models/` (sha256 verified); `onnxruntime-cpu` to be
+  installed by the user; optional NC `buffalo_s` not fetched.
 - ☐ Test each path on the machine: sudo in a terminal, polkit prompt, Noctalia lock screen, greetd login; and that a
   broken camera or service never locks the user out (password still works, no faillock hits).
+
+### 7d. Implementation
+
+Two stages. Stage 1 (sudo, polkit, lock screen) needs only the service, the module and one PAM line each. Stage 2
+(greeter + GNOME keyring) also needs the TPM-sealed keyring password. Stage 1 comes first; neither needs the other's
+code beyond the shared service.
+
+Shared pieces:
+- ☑ PAM module `pam_g14face.so` (`crates/pam-g14face`, branch `claude/face-pam-b37732`, 2026-12-13). Protocol v1,
+  `catch_unwind`, `MSG_NOSIGNAL`, `PAM_RHOST` / `SSH_CONNECTION` / `off` refuse before connecting. Tests run real
+  Linux-PAM (`pam_start_confdir`) against a scripted fake service as a normal user (18 pass). Built with
+  `cargo build --profile pam` (panic = unwind). Behaviour as built: [face-unlock.md §4](docs/face-unlock.md#pam-socket-protocol-v1-2026-12-13).
+- ◐ Root service `g14d-faced` (built 2026-12-13, `crates/g14d-face/src/bin/g14d-faced.rs`; tested end to end as the
+  user with `--user` and installed as root (`packaging/face/install.sh`); idle exit not implemented, it stays up once started): socket-activated (`g14d-faced.socket` with `root.sock` 0600 and `user.sock` 0666 under
+  `/run/g14d-face`), speaks protocol v1, checks `SO_PEERCRED` (root.sock: peer uid 0; user.sock: uid of `<user>` =
+  peer uid), opens the camera only during an attempt, runs YuNet + SFace on the NPU (CPU fallback), stops at
+  `<timeout_ms>`, exits after idle. Templates in `/var/lib/g14d/face/<uid>.tpl` (root 0600, embeddings only).
+- ☐ Liveness as a gate with a pass criterion: refuse printed photos and photos on a screen (IR reflectance, lit/dark
+  frame difference, several frames); measured in 7c, not just described.
+- ☑ Enrollment path the service owns (D-Bus, used by the GUI page and `g14 face enroll|list|test|rename|remove|status`) (D-Bus `dev.thanhnn.G14d.Face`, polkit `enroll-self`), used by `g14 face enroll`
+  and the GUI page.
+- ◐ Install / uninstall (`packaging/face/`: `install.sh`, and a PKGBUILD `g14d-face` that builds, passes its
+  checks and is installed with pacman on this machine since 2026-12-13 (31 files, `pacman -Qk` clean); removal warns about PAM lines and a face-login keyring; PAM files are
+  never edited, so there is nothing to restore): `.so` to `/usr/lib/security/pam_g14face.so` (root 0755), units, `/var/lib/g14d/face`;
+  packaged (PKGBUILD) so nothing is copied by hand. Uninstall restores the user's original PAM files. The user runs
+  every step that needs root.
+
+Stage 1 — sudo, polkit, lock screen (no secret, `user.sock` or `root.sock` without `SECRET`):
+- ☑ sudo: `auth sufficient pam_g14face.so` above the include in `/etc/pam.d/sudo`; test in a terminal. Works
+  2026-12-13 with the installed service: no password, match 0.76 in 508 ms.
+- ☑ polkit (2026-12-13: `pkexec` with no password, match 0.84 in 387 ms; the helper sandbox reaches `root.sock`): copy `/usr/lib/pam.d/polkit-1` to `/etc/pam.d/polkit-1`, add the line; check that the
+  `polkit-agent-helper-1` sandbox (`ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX`) can still `connect()` to
+  `/run/g14d-face/root.sock`.
+- ☑ Lock screen (2026-12-13): noctalia starts PAM only on submit, so `g14d-faced` unlocks through logind instead:
+  locked → key press or touch → face → `Session.Unlock`; measured match 0.74 in 643 ms, no password. Resume from
+  suspend not tried yet. The PAM `login` line stays as a fallback after the password. Was: confirm `noctalia-pam-helper` uses the `login` service (it runs as the user, so `user.sock`), add the
+  line, and check whether it starts PAM before a key is pressed (else face starts only after Enter). The `login`
+  line also applies to text-console login.
+- ☐ For each: camera unplugged / service stopped / NOMATCH → the password prompt still works and `pam_faillock` is not
+  hit.
+
+Stage 2 — greeter + GNOME keyring (done 2026-12-13, measured at boot):
+- ☑ `g14d-face-keyring setup` moves the existing `login` keyring to a random password (gnome-keyring
+  `ChangeWithMasterPassword`) and prints a recovery key; `restore` moves it back; `recovery-key` shows the key again.
+  The GUI's Face unlock page has the same (branch `claude/iced-gui-0c0749`).
+- ☑ Sealed with `systemd-creds --with-key=tpm2`, no PCRs (a firmware change must not lock the keyring), in
+  `/var/lib/g14d/face/<uid>.keyring.cred`. `pam_g14face.so keyring` asks for it on `root.sock` (`G14FACE1 SECRET`,
+  root peers only) after the face or password lines, so both logins open the keyring.
+- ☑ greetd stack (`packaging/face/greetd.pam`): face `quiet` with `[success=1]` over a `substack` of the password
+  stack, then `keyring`, then `pam_gnome_keyring`. At boot: Enter on an empty field → match 0.67 in 652 ms → desktop
+  with `login` and `Default_keyring` unlocked.
+- ☐ Test a password login (camera covered) also opens the keyring, and no faillock entry after a face login.
+- ☐ Enter is still needed: noctalia-greeter starts PAM only on submit. Starting PAM when the greeter shows needs an
+  upstream change (MIT).
 
 ## Housekeeping
 

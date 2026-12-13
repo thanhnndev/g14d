@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<!-- Mockup only (2026-12-13): g14d settings window, Face unlock page, in the rog-control-macos style
+     (ROG dark, one red accent, chamfered panels, big numerals, tracked caps labels). Sample values, no real data. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>g14d · Face unlock (mockup, ROG style)</title>
+<style>
+  :root {
+    --bg: #0e0f12; --panel: #1b1c20; --panel2: #23242a; --line: #2e3037;
+    --text: #eceef2; --dim: #9a9ca5; --faint: #5c5f68;
+    --red: #e0383e; --red-deep: #3a1418; --red-mid: #9e2a30; --ok: #4cc26a; --warn: #f0b03a;
+    --cut: 14px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  .btn, .seg span, .num, .cap, .state, .face b, .face .d, .chip, .who { white-space: nowrap; }
+  body { background: var(--bg); color: var(--text); font: 15px/1.35 "Noto Sans", "Nimbus Sans", sans-serif; }
+  .win { width: 1440px; height: 762px; display: grid; grid-template-columns: 216px 1fr; }
+
+  /* chamfered panel: outer = border colour, inner = fill, both clipped */
+  .ch { --b: var(--line); --f: var(--panel); position: relative; background: var(--b);
+        clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%); padding: 1px; }
+  .ch > .in { background: var(--f); height: 100%;
+        clip-path: polygon(0 0, calc(100% - var(--cut) + 0.5px) 0, 100% calc(var(--cut) - 0.5px), 100% 100%, 0 100%); }
+  .sm { --cut: 9px; }
+
+  .cap { font: 700 12.5px/1 "Nimbus Sans", sans-serif; letter-spacing: .22em; text-transform: uppercase; color: var(--dim); }
+  .big { font: 800 64px/0.9 "Nimbus Sans", sans-serif; letter-spacing: -.02em; }
+  .num { font: 700 21px/1 "Nimbus Sans", sans-serif; }
+
+  /* sidebar */
+  .side { border-right: 1px solid #1d1e23; padding: 22px 14px; display: flex; flex-direction: column; gap: 4px; }
+  .brand { padding: 2px 10px 22px; }
+  .brand b { font: 800 26px/1 "Nimbus Sans", sans-serif; letter-spacing: .06em; }
+  .brand div { margin-top: 6px; }
+  .nav { display: flex; align-items: center; gap: 12px; padding: 11px 12px; color: var(--dim); font-size: 15.5px; }
+  .nav svg { width: 19px; height: 19px; stroke: currentColor; fill: none; stroke-width: 1.8; }
+  .nav.on { color: var(--text); background: linear-gradient(90deg, var(--red-deep), transparent); box-shadow: inset 3px 0 var(--red); }
+  .side .foot { margin-top: auto; padding: 10px 12px; color: var(--faint); font-size: 13px; }
+
+  main { padding: 20px 26px; display: flex; flex-direction: column; gap: 14px; }
+  .top { display: flex; align-items: center; gap: 10px; }
+  .top h1 { font: 800 26px/1 "Nimbus Sans", sans-serif; letter-spacing: .08em; text-transform: uppercase; margin-right: auto; }
+  .chip { display: flex; align-items: center; gap: 8px; padding: 8px 14px; background: var(--panel); font-size: 14px; color: var(--dim);
+          clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 0 100%); }
+  .chip i { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+  .chip b { color: var(--text); font-weight: 600; }
+
+  .grid { display: grid; grid-template-columns: 1fr 380px; gap: 14px; }
+  .pad { padding: 20px 22px; }
+  .row { display: flex; align-items: center; }
+  .sp { flex: 1; }
+
+  /* hero */
+  .hero .in { display: grid; grid-template-columns: 400px 1fr; gap: 26px; padding: 20px; }
+  .cam { position: relative; height: 300px; background:
+           radial-gradient(ellipse 58px 76px at 50% 45%, #d9d9d9 0, #8d8d8d 45%, #2a2a2a 75%, transparent 76%),
+           radial-gradient(ellipse 130px 70px at 50% 110%, #6a6a6a 0, #2a2a2a 70%, transparent 71%),
+           linear-gradient(#202020, #121212);
+         clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%); }
+  .cam .box { position: absolute; left: 136px; top: 56px; width: 128px; height: 160px; }
+  .cam .box i { position: absolute; width: 24px; height: 24px; border: 0 solid var(--red); }
+  .cam .box i:nth-child(1) { left: 0; top: 0; border-width: 2px 0 0 2px; }
+  .cam .box i:nth-child(2) { right: 0; top: 0; border-width: 2px 2px 0 0; }
+  .cam .box i:nth-child(3) { left: 0; bottom: 0; border-width: 0 0 2px 2px; }
+  .cam .box i:nth-child(4) { right: 0; bottom: 0; border-width: 0 2px 2px 0; }
+  .cam .lbl { position: absolute; left: 12px; bottom: 10px; font: 600 11.5px/1 "Nimbus Sans", sans-serif; letter-spacing: .16em; color: #cfd1d6; }
+  .cam .lbl i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--red); margin-right: 7px; }
+  .cam .tag { position: absolute; left: 136px; top: 30px; font-size: 12.5px; color: var(--text); background: var(--red); padding: 2px 7px; }
+
+  .score { display: flex; flex-direction: column; }
+  .score .big span { font-size: 24px; color: var(--dim); font-weight: 700; margin-left: 6px; letter-spacing: 0; }
+  .who { margin-top: 10px; font-size: 17px; }
+  .who b { color: var(--ok); font-weight: 600; }
+  .meter { position: relative; display: flex; gap: 5px; margin: 22px 0 8px; }
+  .meter s { flex: 1; height: 12px; background: #2b2d33; transform: skewX(-24deg); }
+  .meter s.f { background: var(--red); }
+  .meter .tick { position: absolute; top: -6px; width: 2px; height: 24px; background: var(--text); }
+  .scale { display: flex; justify-content: space-between; color: var(--faint); font-size: 12.5px; }
+  .facts { display: flex; gap: 30px; margin-top: 22px; }
+  .facts div .num { margin-top: 8px; }
+  .btns { display: flex; gap: 10px; margin-top: auto; }
+  .btn { padding: 12px 20px; font-weight: 600; font-size: 15px; background: var(--panel2); color: var(--text);
+         clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 0 100%); }
+  .btn.red { background: var(--red); }
+  .btn svg { width: 16px; height: 16px; vertical-align: -3px; margin-right: 8px; stroke: currentColor; fill: none; stroke-width: 2; }
+
+  /* use-for list */
+  .use .in { padding: 20px 18px; display: flex; flex-direction: column; gap: 8px; }
+  .use-item { display: flex; align-items: center; gap: 13px; padding: 12px 12px; background: var(--panel2);
+              clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 0 100%); }
+  .ico { width: 34px; height: 34px; display: grid; place-items: center; background: #2c2e35; }
+  .ico svg { width: 18px; height: 18px; stroke: var(--text); fill: none; stroke-width: 1.8; }
+  .on .ico { background: var(--red); }
+  .use-item .t { font-weight: 600; font-size: 15.5px; }
+  .use-item .d { color: var(--dim); font-size: 13px; margin-top: 2px; }
+  .state { font: 700 12px/1 "Nimbus Sans", sans-serif; letter-spacing: .16em; padding: 6px 9px; }
+  .on .state { background: var(--red-deep); color: #ff6a6f; }
+  .off .state { background: #2c2e35; color: var(--dim); }
+  .chev { color: var(--faint); font-size: 18px; }
+  .note { color: var(--faint); font-size: 12.5px; margin-top: 4px; line-height: 1.4; }
+
+  .grid3 { display: grid; grid-template-columns: 1.3fr 1fr 380px; gap: 14px; }
+  .faces { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-top: 16px; }
+  .face { padding: 14px; background: var(--panel2); clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 0 100%); }
+  .face .av { width: 40px; height: 40px; display: grid; place-items: center; background: #2c2e35; margin-bottom: 12px; }
+  .face .av svg { width: 22px; height: 22px; stroke: var(--dim); fill: none; stroke-width: 1.6; }
+  .face b { font-size: 15.5px; font-weight: 600; }
+  .face .d { color: var(--dim); font-size: 13px; margin-top: 3px; }
+  .face.add { background: transparent; border: 1.5px dashed #3a3c44; clip-path: none; display: grid; place-items: center; color: var(--dim); text-align: center; }
+  .face.add .plus { font-size: 30px; line-height: 1; color: var(--red); font-weight: 300; }
+
+  .seg { display: flex; gap: 6px; }
+  .seg span { padding: 9px 14px; background: var(--panel2); font-size: 14.5px; font-weight: 600; color: var(--dim);
+              clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 0 100%); }
+  .seg span.on { background: var(--red); color: var(--text); }
+  .set { display: flex; align-items: center; padding: 13px 0; border-top: 1px solid var(--line); }
+  .set:first-of-type { border-top: 0; }
+  .set .t { font-size: 15.5px; }
+  .set .d { color: var(--dim); font-size: 13px; margin-top: 2px; }
+  .tog { width: 46px; height: 26px; background: var(--red); border-radius: 13px; position: relative; }
+  .tog::after { content: ""; position: absolute; right: 3px; top: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; }
+
+  .log { margin-top: 12px; }
+  .log div { display: grid; grid-template-columns: 1fr 52px 52px 56px; gap: 6px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 14px; }
+  .log div:first-child { border-top: 0; }
+  .log .m { color: var(--dim); text-align: right; font-variant-numeric: tabular-nums; }
+  .log .okk { color: var(--ok); text-align: right; font-weight: 600; }
+  .key .big { font-size: 34px; margin-top: 14px; }
+  .link { color: var(--text); font-weight: 600; font-size: 14.5px; padding: 10px 0; border-top: 1px solid var(--line); display: flex; }
+  .link span { margin-left: auto; color: var(--faint); }
+</style>
+</head>
+<body>
+<div class="win">
+  <nav class="side">
+    <div class="brand"><b>G14D</b><div class="cap" style="font-size:11px">Zephyrus G14 · GA403WM</div></div>
+    <div class="nav"><svg viewBox="0 0 24 24"><path d="M5 18a8 8 0 1 1 14 0M12 13l4-4"/></svg>Performance</div>
+    <div class="nav"><svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="1"/><path d="M7 11h4v2H7zM15 7v-3M19 7v-3"/></svg>GPU</div>
+    <div class="nav"><svg viewBox="0 0 24 24"><rect x="3" y="7" width="16" height="10" rx="1"/><path d="M21 11v2M6 10v4M9 10v4"/></svg>Battery</div>
+    <div class="nav"><svg viewBox="0 0 24 24"><path d="M4 18 18 4M8 20 20 8M4 12l8-8"/></svg>Lighting</div>
+    <div class="nav"><svg viewBox="0 0 24 24"><path d="M4 10v4h4l5 4V6L8 10zM17 9a4 4 0 0 1 0 6"/></svg>Audio</div>
+    <div class="nav"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>Microphone</div>
+    <div class="nav on"><svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M9 10v1M15 10v1M10 15a3 3 0 0 0 4 0"/></svg>Face unlock</div>
+    <div class="nav"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M8 20h8M12 16v4"/></svg>Display</div>
+    <div class="nav"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></svg>General</div>
+    <div class="foot">On charger · 84 %</div>
+  </nav>
+
+  <main>
+    <div class="top">
+      <h1>Face unlock</h1>
+      <div class="chip"><i></i><b>NPU</b> ready</div>
+      <div class="chip"><i></i>IR camera</div>
+      <div class="chip"><i></i>Keyring on face</div>
+      <div class="chip">g14d-faced 0.0.1</div>
+    </div>
+
+    <div class="grid">
+      <section class="ch hero"><div class="in">
+        <div class="cam">
+          <div class="tag">Glasses</div>
+          <div class="box"><i></i><i></i><i></i><i></i></div>
+          <div class="lbl"><i></i>LIVE · IR · 6 FPS</div>
+        </div>
+        <div class="score">
+          <div class="cap">Similarity</div>
+          <div class="big" style="margin-top:14px">0.71<span>/ 1</span></div>
+          <div class="who"><b>Match</b> · Glasses</div>
+          <div class="meter">
+            <s class="f"></s><s class="f"></s><s class="f"></s><s class="f"></s><s class="f"></s><s class="f"></s><s class="f"></s>
+            <s class="f"></s><s class="f"></s><s class="f"></s><s class="f"></s><s class="f"></s><s class="f"></s><s class="f"></s>
+            <s></s><s></s><s></s><s></s><s></s><s></s>
+            <div class="tick" style="left:50%"></div>
+          </div>
+          <div class="scale"><span>0</span><span style="color:var(--text)">needs 0.50</span><span>1</span></div>
+          <div class="facts">
+            <div><div class="cap">Time</div><div class="num">0.42 s</div></div>
+            <div><div class="cap">On</div><div class="num">NPU</div></div>
+            <div><div class="cap">Frames</div><div class="num">4</div></div>
+          </div>
+          <div class="btns" style="margin-top:22px">
+            <div class="btn red"><svg viewBox="0 0 24 24"><path d="M4 8V5h3M17 5h3v3M20 16v3h-3M7 19H4v-3"/><circle cx="12" cy="12" r="3"/></svg>Check camera</div>
+            <div class="btn">Test once</div>
+          </div>
+        </div>
+      </div></section>
+
+      <section class="ch use"><div class="in">
+        <div class="cap" style="margin-bottom:6px">Use face unlock for</div>
+        <div class="use-item on"><div class="ico"><svg viewBox="0 0 24 24"><path d="M4 6l6 6-6 6M12 18h8"/></svg></div>
+          <div><div class="t">sudo</div><div class="d">Commands in a terminal</div></div><div class="sp"></div><div class="state">ON</div><div class="chev">›</div></div>
+        <div class="use-item on"><div class="ico"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6z"/></svg></div>
+          <div><div class="t">Admin prompts</div><div class="d">Password windows (polkit)</div></div><div class="sp"></div><div class="state">ON</div><div class="chev">›</div></div>
+        <div class="use-item on"><div class="ico"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="1"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></div>
+          <div><div class="t">Lock screen</div><div class="d">Unlocks when you touch a key</div></div><div class="sp"></div><div class="state">ON</div><div class="chev">›</div></div>
+        <div class="use-item on"><div class="ico"><svg viewBox="0 0 24 24"><path d="M12 3v9M6.3 7.3a8 8 0 1 0 11.4 0"/></svg></div>
+          <div><div class="t">Login after boot</div><div class="d">Also opens the keyring</div></div><div class="sp"></div><div class="state">ON</div><div class="chev">›</div></div>
+        <div class="note">Tap a row to see how to turn it on or off. g14d never edits /etc/pam.d itself.</div>
+      </div></section>
+    </div>
+
+    <div class="grid3">
+      <section class="ch"><div class="in pad">
+        <div class="row"><div class="cap">Faces</div><div class="sp"></div><div class="cap" style="letter-spacing:.12em">2 of 5</div></div>
+        <div class="faces">
+          <div class="face"><div class="av"><svg viewBox="0 0 24 24"><circle cx="12" cy="9" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg></div>
+            <b>No glasses</b><div class="d">Added 11 Dec</div><div class="d">Last match 0.83</div></div>
+          <div class="face"><div class="av"><svg viewBox="0 0 24 24"><circle cx="12" cy="9" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6M6 9h3M15 9h3"/></svg></div>
+            <b>Glasses</b><div class="d">Added 12 Dec</div><div class="d">Last match 0.71</div></div>
+          <div class="face add"><div><div class="plus">+</div><div style="margin-top:6px;font-size:14px">Add a face</div><div style="font-size:12px;color:var(--faint);margin-top:3px">10 s at the camera</div></div></div>
+        </div>
+      </div></section>
+
+      <section class="ch"><div class="in pad">
+        <div class="cap" style="margin-bottom:8px">Recent</div>
+        <div class="log">
+          <div><span>sudo</span><span class="m">21:04</span><span class="m">0.76</span><span class="okk">0.51 s</span></div>
+          <div><span>Lock screen</span><span class="m">20:58</span><span class="m">0.74</span><span class="okk">0.64 s</span></div>
+          <div><span>Login</span><span class="m">20:54</span><span class="m">0.67</span><span class="okk">0.65 s</span></div>
+          <div><span>Admin prompt</span><span class="m">16:11</span><span class="m" style="color:var(--warn)">0.48</span><span class="m">password</span></div>
+        </div>
+      </div></section>
+
+      <section class="ch"><div class="in pad">
+        <div class="set"><div><div class="t">Strictness</div><div class="d">Needs 0.50</div></div><div class="sp"></div>
+          <div class="seg"><span>Relaxed</span><span class="on">Balanced</span><span>Strict</span></div></div>
+        <div class="set"><div><div class="t">Look for</div><div class="d">Then ask for the password</div></div><div class="sp"></div>
+          <div class="seg"><span>1.5 s</span><span class="on">2.5 s</span><span>4 s</span></div></div>
+        <div class="set"><div><div class="t">Login keyring</div><div class="d">Opens with your face · TPM</div></div><div class="sp"></div>
+          <div class="seg"><span>Recovery key</span></div></div>
+      </div></section>
+    </div>
+  </main>
+</div>
+</body>
+</html>

@@ -12,6 +12,20 @@ use crate::dbus::Unavailable;
 
 pub const SERVICE: &str = "dev.thanhnn.G14d.Face";
 
+/// The service runs on the system bus; `G14D_FACE_BUS=session` talks to a test instance (`g14d-faced --user`).
+fn on_session_bus() -> bool {
+    std::env::var("G14D_FACE_BUS").is_ok_and(|v| v == "session")
+}
+
+/// The connection the face service is on.
+pub fn bus(b: &crate::dbus::Buses) -> Connection {
+    if on_session_bus() {
+        b.session.clone()
+    } else {
+        b.system.clone()
+    }
+}
+
 #[proxy(
     interface = "dev.thanhnn.G14d1.Face",
     default_service = "dev.thanhnn.G14d.Face",
@@ -24,6 +38,10 @@ pub trait Face {
     #[zbus(allow_interactive_auth)]
     fn start_enroll(&self, name: &str) -> zbus::Result<zbus::OwnedObjectPath>;
     fn cancel_enroll(&self, job: &zbus::ObjectPath<'_>) -> zbus::Result<()>;
+    /// A job that only shows the camera and the live match, saving nothing (asked of the face session, may be
+    /// missing: UnknownMethod).
+    #[zbus(allow_interactive_auth)]
+    fn start_preview(&self, timeout_ms: u32) -> zbus::Result<zbus::OwnedObjectPath>;
     #[zbus(allow_interactive_auth)]
     fn rename_model(&self, id: &str, name: &str) -> zbus::Result<()>;
     #[zbus(allow_interactive_auth)]
@@ -32,6 +50,17 @@ pub trait Face {
     #[zbus(allow_interactive_auth)]
     fn test(&self, timeout_ms: u32) -> zbus::Result<(bool, f64, String, u32)>;
     fn get_settings(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    /// (service, unix time, matched, score, face id or reason, elapsed ms), newest first.
+    fn recent_attempts(&self) -> zbus::Result<Vec<(String, u64, bool, f64, String, u32)>>;
+    /// The login keyring's sealed password (the recovery key).
+    #[zbus(allow_interactive_auth)]
+    fn get_keyring_secret(&self) -> zbus::Result<Vec<u8>>;
+    /// The same, and the service forgets it.
+    #[zbus(allow_interactive_auth)]
+    fn take_keyring_secret(&self) -> zbus::Result<Vec<u8>>;
+    /// Seal a new keyring password (16–256 printable ASCII, no spaces).
+    #[zbus(allow_interactive_auth)]
+    fn set_keyring_secret(&self, secret: &[u8]) -> zbus::Result<()>;
     #[zbus(allow_interactive_auth)]
     fn set_settings(&self, settings: HashMap<&str, Value<'_>>) -> zbus::Result<()>;
 }
@@ -49,6 +78,8 @@ pub struct Settings {
     pub threshold: f64,
     pub timeout_ms: u32,
     pub warm_minutes: u32,
+    /// Unlock the lock screen when it sees you; `None` when the service is too old to have the setting.
+    pub lock_screen: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,8 +88,40 @@ pub struct FaceState {
     pub camera: bool,
     pub npu: bool,
     pub models_ok: bool,
+    /// Recognizer loaded now ("npu", "cpu"…); empty when it loads on first use.
+    pub backend: String,
+    /// The caller's login keyring is on face login; `None` from a service without the keyring feature.
+    pub keyring: Option<bool>,
     pub models: Vec<Model>,
     pub settings: Option<Settings>,
+    /// Face attempts since the service started, newest first (empty from an older service).
+    pub recent: Vec<Attempt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attempt {
+    /// PAM service (`sudo`, `polkit-1`, `greetd`), `lock-screen` or `test`.
+    pub service: String,
+    pub at: u64,
+    pub matched: bool,
+    pub score: f64,
+    /// Face id when it matched, else why nothing was tried (may be empty).
+    pub detail: String,
+    pub elapsed_ms: u32,
+}
+
+impl Attempt {
+    /// What the attempt was for, in words.
+    pub fn what(&self) -> &str {
+        match self.service.as_str() {
+            "sudo" => "sudo",
+            "polkit-1" => "Admin prompt",
+            "greetd" | "login" => "Login",
+            "lock-screen" => "Lock screen",
+            "test" => "Test",
+            s => s,
+        }
+    }
 }
 
 fn get<T>(map: &HashMap<String, OwnedValue>, key: &str) -> Option<T>
@@ -83,14 +146,32 @@ pub async fn load(conn: Connection) -> Result<FaceState, Unavailable> {
         threshold: get(&s, "threshold").unwrap_or(0.5),
         timeout_ms: get(&s, "timeout_ms").unwrap_or(2500),
         warm_minutes: get(&s, "warm_minutes").unwrap_or(0),
+        lock_screen: get(&s, "lock_screen"),
     });
+    let recent = f
+        .recent_attempts()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(service, at, matched, score, detail, elapsed_ms)| Attempt {
+            service,
+            at,
+            matched,
+            score,
+            detail,
+            elapsed_ms,
+        })
+        .collect();
     Ok(FaceState {
         version: get(&status, "version").unwrap_or_default(),
         camera: get(&status, "camera").unwrap_or(false),
         npu: get(&status, "npu").unwrap_or(false),
         models_ok: get(&status, "models_ok").unwrap_or(false),
+        backend: get(&status, "backend").unwrap_or_default(),
+        keyring: get(&status, "keyring"),
         models,
         settings,
+        recent,
     })
 }
 
@@ -105,6 +186,7 @@ pub struct TestResult {
 #[derive(Debug, Clone)]
 pub enum FaceCall {
     StartEnroll(String),
+    Preview(u32),
     Cancel(String),
     Rename(String, String),
     Remove(String),
@@ -123,6 +205,7 @@ pub async fn call(conn: Connection, c: FaceCall) -> Result<FaceReply, Unavailabl
     let f = FaceProxy::new(&conn).await?;
     Ok(match c {
         FaceCall::StartEnroll(name) => FaceReply::Job(f.start_enroll(&name).await?.to_string()),
+        FaceCall::Preview(ms) => FaceReply::Job(f.start_preview(ms).await?.to_string()),
         FaceCall::Cancel(job) => {
             let path = zbus::ObjectPath::try_from(job.as_str())
                 .map_err(|e| Unavailable::Failed(e.to_string()))?;
@@ -147,11 +230,14 @@ pub async fn call(conn: Connection, c: FaceCall) -> Result<FaceReply, Unavailabl
             })
         }
         FaceCall::Settings(s) => {
-            let map = HashMap::from([
+            let mut map = HashMap::from([
                 ("threshold", Value::from(s.threshold)),
                 ("timeout_ms", Value::from(s.timeout_ms)),
                 ("warm_minutes", Value::from(s.warm_minutes)),
             ]);
+            if let Some(on) = s.lock_screen {
+                map.insert("lock_screen", Value::from(on));
+            }
             f.set_settings(map).await?;
             FaceReply::Done
         }
@@ -166,6 +252,8 @@ pub enum JobEvent {
         needed: u32,
         hint: String,
     },
+    /// One camera picture: 8-bit grey, the face box in its pixels, the best match score (`None`: not computed).
+    Frame(Frame),
     Done {
         ok: bool,
         model: String,
@@ -174,14 +262,40 @@ pub enum JobEvent {
     Lost(String),
 }
 
-/// Signals of one enrollment job, in order. `Frame(h)` (the preview stream) is not read yet.
-pub async fn watch_job(job: String, mut emit: impl FnMut(JobEvent)) {
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub grey: Vec<u8>,
+    /// x, y, width, height.
+    pub face: Option<[u32; 4]>,
+    pub score: Option<f64>,
+}
+
+impl Frame {
+    /// RGBA for the image widget.
+    pub fn rgba(&self) -> Vec<u8> {
+        self.grey.iter().flat_map(|&g| [g, g, g, 255]).collect()
+    }
+}
+
+/// Signals of one enrollment or preview job, in order. `conn` must be the connection that started the job.
+pub async fn watch_job(conn: Connection, job: String, mut emit: impl FnMut(JobEvent)) {
     let lost = |e: &dyn std::fmt::Display| JobEvent::Lost(e.to_string());
-    let conn = match Connection::system().await {
-        Ok(c) => c,
+    // The service sends a job's signals only to the connection that started it, from its unique name.
+    let owner = async {
+        let name = zbus::names::BusName::from_static_str(SERVICE)?;
+        let owner = zbus::fdo::DBusProxy::new(&conn)
+            .await?
+            .get_name_owner(name)
+            .await?;
+        zbus::Result::Ok(owner.to_string())
+    };
+    let owner = match owner.await {
+        Ok(o) => o,
         Err(e) => return emit(lost(&e)),
     };
-    let rule = format!("type='signal',sender='{SERVICE}',path='{job}'");
+    let rule = format!("type='signal',sender='{owner}',path='{job}'");
     let stream = match MessageStream::for_match_rule(rule.as_str(), &conn, None).await {
         Ok(s) => s,
         Err(e) => return emit(lost(&e)),
@@ -208,6 +322,21 @@ pub async fn watch_job(job: String, mut emit: impl FnMut(JobEvent)) {
                         needed,
                         hint,
                     });
+                }
+            }
+            Some("Frame") => {
+                type Body = (u32, u32, Vec<u8>, (u32, u32, u32, u32), f64);
+                if let Ok((width, height, grey, (x, y, w, h), score)) =
+                    msg.body().deserialize::<Body>()
+                    && grey.len() == (width * height) as usize
+                {
+                    emit(JobEvent::Frame(Frame {
+                        width,
+                        height,
+                        grey,
+                        face: (w > 0 && h > 0).then_some([x, y, w, h]),
+                        score: (score >= 0.0).then_some(score),
+                    }));
                 }
             }
             Some("Done") => {
@@ -294,17 +423,12 @@ impl Target {
                  sudo cp /usr/lib/pam.d/polkit-1 /etc/pam.d/polkit-1\n\
                  # then put this line above its first `auth` line:\n{LINE}"
             ),
-            Self::Greeter => "# /etc/pam.d/greetd: face skips the password stack but still unlocks the keyring.\n\
-                 #%PAM-1.0\n\
-                 auth       required     pam_securetty.so\n\
-                 auth       requisite    pam_nologin.so\n\
-                 auth       [success=1 default=ignore]  pam_g14face.so\n\
-                 auth       substack     system-local-login\n\
-                 auth       optional     pam_gnome_keyring.so\n\
-                 account    include      system-local-login\n\
-                 session    include      system-local-login\n\
-                 session    optional     pam_gnome_keyring.so auto_start"
-                .to_string(),
+            Self::Greeter => format!(
+                "# Replace /etc/pam.d/greetd with this (keep a backup: sudo cp /etc/pam.d/greetd /etc/pam.d/greetd.bak).\n\
+                 # Face first; no face in time means the password as before. The keyring line opens the login\n\
+                 # keyring after either, once it is on face login (Login keyring below).\n{}",
+                crate::keyring::GREETD_PAM
+            ),
         }
     }
 }
@@ -316,6 +440,8 @@ pub fn demo() -> FaceState {
         camera: true,
         npu: true,
         models_ok: true,
+        backend: "npu".into(),
+        keyring: Some(true),
         models: vec![
             Model {
                 id: "a1".into(),
@@ -332,6 +458,52 @@ pub fn demo() -> FaceState {
             threshold: 0.5,
             timeout_ms: 2500,
             warm_minutes: 0,
+            lock_screen: Some(true),
         }),
+        recent: [
+            ("sudo", 240, true, 0.76, "b2", 510),
+            ("lock-screen", 600, true, 0.74, "b2", 640),
+            ("greetd", 840, true, 0.67, "a1", 650),
+            ("polkit-1", 14_820, false, 0.48, "", 2510),
+        ]
+        .into_iter()
+        .map(|(s, ago, matched, score, d, ms)| Attempt {
+            service: s.into(),
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+                - ago,
+            matched,
+            score,
+            detail: d.into(),
+            elapsed_ms: ms,
+        })
+        .collect(),
+    }
+}
+
+/// A made-up camera picture for screenshots: a lit oval on a dark background.
+pub fn demo_frame() -> Frame {
+    let (width, height) = (320u32, 200u32);
+    let grey = (0..height)
+        .flat_map(|y| {
+            (0..width).map(move |x| {
+                let dx = (x as f32 - 160.0) / 52.0;
+                let dy = (y as f32 - 96.0) / 68.0;
+                let d = dx * dx + dy * dy;
+                if d < 1.0 {
+                    (200.0 - 90.0 * d) as u8
+                } else {
+                    (30 + (y / 8) as u8).min(60)
+                }
+            })
+        })
+        .collect();
+    Frame {
+        width,
+        height,
+        grey,
+        face: Some([104, 24, 112, 144]),
+        score: Some(0.74),
     }
 }

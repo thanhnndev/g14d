@@ -4,7 +4,7 @@
 > Ryzen AI SDK or a container. See [npu-architecture.md](npu-architecture.md). Kept for the record of what was checked.
 
 Status 2026-12-12: the NPU runs AMD's own test kernels (`xrt-smi validate` passes). ONNX is **blocked on downloads
-the user has not approved yet** (Ryzen AI SDK, container image, newer `ort`).
+the user has not approved yet** (Ryzen AI SDK, newer `ort`; no container: native only, decided 2026-12-13).
 
 ## What works
 
@@ -41,7 +41,9 @@ case the ROADMAP's distrobox fallback is meant to separate out.
    because of the account/licence step). Size not published; earlier releases were several GB. Unpack under a scratch
    path, do not run its installer on the host: first list the shared libraries and their `NEEDED` entries to see whether
    the EP can load against Arch's XRT 2.25 / Boost 1.92.
-3. If step 2 shows a hard mismatch (very likely for XRT 2.26 vs 2.25): **Ubuntu 24.04 container** (`docker.io/ubuntu:24.04`,
+3. ~~Container fallback~~ — **dropped 2026-12-13 by the user: native only, no container** (see
+   [face-unlock.md](face-unlock.md#how-a-rust-program-can-run-a-cnn-on-the-xdna2-npu-survey-2026-12-13): if the SDK
+   does not load on Arch, the open mlir-aie / IRON route is used instead). Original idea, kept for the record: **Ubuntu 24.04 container** (`docker.io/ubuntu:24.04`,
    ~30 MB compressed; Docker is already installed and the user is in the `docker` group; distrobox is not installed)
    with `/dev/accel/accel0` passed through, AMD's XRT 2.26 debs from `RAI_1.9_Linux_NPU_XRT.zip` (userspace only — the
    kernel driver stays the host's in-tree `amdxdna`), and the SDK. Run AMD's `quicktest.py` first (expected output
@@ -54,5 +56,4 @@ case the ROADMAP's distrobox fallback is meant to separate out.
 ## Questions for the user
 
 - Will you download `ryzen_ai-1.9.0.tgz` (and `RAI_1.9_Linux_NPU_XRT.zip`) from AMD's site, and where should they go?
-- OK to pull the `ubuntu:24.04` image for the fallback container?
 - OK to fetch a newer `ort` / `ort-sys` from crates.io if rc.9 lacks what is needed?

@@ -1,0 +1,12 @@
+[Unit]
+Description=g14d face unlock: PAM socket for root callers (sudo, greetd, polkit helper)
+
+[Socket]
+ListenStream=/run/g14d-face/root.sock
+SocketMode=0600
+DirectoryMode=0755
+FileDescriptorName=root
+Service=g14d-faced.service
+
+[Install]
+WantedBy=sockets.target

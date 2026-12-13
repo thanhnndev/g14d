@@ -1,0 +1,28 @@
+[package]
+name = "g14d-face"
+description = "Face unlock: model loading, reference inference, int8 quantisation and the SFace NPU design (research)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# Run the design on the NPU (links the XRT host of g14d-npu).
+xrt = ["g14d-npu/xrt"]
+
+[dependencies]
+g14d-npu = { path = "../g14d-npu" }
+libc = "0.2"
+zbus = "6.6.0"
+blocking = "1.7"
+futures-lite = "2.7"
+serde = "1"
+
+[[bin]]
+name = "face-npu-run"
+required-features = ["xrt"]
+
+[[bin]]
+name = "face-npu-pipeline"
+required-features = ["xrt"]

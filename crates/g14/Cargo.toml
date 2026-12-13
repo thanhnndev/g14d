@@ -9,3 +9,5 @@ rust-version.workspace = true
 [dependencies]
 g14d-core = { path = "../g14d-core" }
 zbus = "6.6.0"
+futures-lite = "2.7"
+serde = "1"

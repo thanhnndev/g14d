@@ -21,5 +21,8 @@ linux-migration-backup/
 /packaging/*/*.pkg.tar.*
 /packaging/*/*.log
 
+# Model weights: downloaded by the user, never committed
+*.onnx
+
 # release bundles
 /dist/

@@ -1,5 +1,8 @@
 # ONNX on the NPU: what is missing and the plan
 
+> **Superseded 2026-12-13.** The NPU now runs natively through mlir-aie (Peano + aiecc) and XRT from Rust, without the
+> Ryzen AI SDK or a container. See [npu-architecture.md](npu-architecture.md). Kept for the record of what was checked.
+
 Status 2026-12-12: the NPU runs AMD's own test kernels (`xrt-smi validate` passes). ONNX is **blocked on downloads
 the user has not approved yet** (Ryzen AI SDK, container image, newer `ort`).
 

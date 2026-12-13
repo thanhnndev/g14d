@@ -11,7 +11,7 @@ Last reviewed 2026-12-12.
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
-| NPU bring-up | `xrt-smi examine` sees `NPU Strix` (aie2p 6x8, FW 1.1.2.64); `xrt-smi validate` passes (no-op round trip ~52 µs warm) | ONNX on the NPU from Rust, dispatch latency p50/p99 | Ryzen AI SDK (Vitis AI EP) not downloaded yet ([plan](docs/npu-onnx.md)) |
+| NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain): nop p50 56 µs, int8 conv bit-exact from Rust ([architecture](docs/npu-architecture.md)) | Runtime worker with deadline + CPU fallback; face and mic branches move onto `g14d-npu` | — |
 | Mic | `Denoiser` trait; `bench/mic` harness; RNNoise + WebRTC NS delay and CPU measured ([plan](docs/mic-benchmark.md)) | Quality numbers: user's recordings, then GTCRN / DTLN / DFN3 / DNSMOS | NPU compile route not chosen yet (Ryzen AI SDK vs mlir-aie/IRON, both need downloads) |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
@@ -54,14 +54,19 @@ mlir-aie / IRON (hand-written kernels). Design, CPU baseline numbers and downloa
     ~93 000 op/s, INT8 GEMM ~28–31 TOPS (cold 4.2). Details in [docs/baseline.md](docs/baseline.md#npu).
   - ◐ Report the plugin/XRT mismatch to Arch / CachyOS packaging: drafted in
     [docs/packaging-report-xrt-plugin-amdxdna.md](docs/packaging-report-xrt-plugin-amdxdna.md), not filed.
-- ⚠ Run a trivial ONNX model on the NPU from Rust (`ort` crate, Vitis AI / AMD EP, `load-dynamic`).
-  AMD only supports Ubuntu 24.04 officially, so record exactly which libraries were needed and from where.
-  Blocked on downloads: no ONNX Runtime with the Vitis AI EP exists on this machine (Arch `onnxruntime-*` 1.29 has
-  CPU/CUDA/ROCm only); it ships only in AMD's Ryzen AI SDK (`ryzen_ai-1.9.0.tgz`, built for XRT 2.26 and Python 3.12,
-  while Arch has XRT 2.25 and Python 3.14). Plan and download questions: [docs/npu-onnx.md](docs/npu-onnx.md).
-- ☐ If the native route fails, try the same model in an Ubuntu 24.04 container (distrobox) to separate "NPU can't do it"
-  from "Arch packaging can't do it".
-- ☐ Measure per-inference dispatch latency (p50 / p99) for an empty and a tiny model. This sets the floor for any NPU denoiser.
+- ☑ Run code on the NPU from Rust. Route changed 2026-12-13: not ONNX through the Vitis AI EP (needs AMD's Ryzen AI SDK,
+  Ubuntu 24.04 / Python 3.12 / XRT 2.26, i.e. a container: against the user's native-only and Rust-only rules) but
+  **mlir-aie compiled natively** (Peano `clang++` + `aiecc`, no Python) and dispatched through XRT from Rust. Libraries:
+  repo `xrt` 2.25 + rebuilt `xrt-plugin-amdxdna` (system); `mlir_aie` 1.5.0 + `llvm_aie` 22 wheels unpacked into
+  `~/.local/share/g14d/npu/mlir-aie-venv` (build-time only, fetched with the user's approval). Shared crate
+  `crates/g14d-npu`; contract in [docs/npu-architecture.md](docs/npu-architecture.md).
+- ☑ Ubuntu container fallback: not needed (native route works).
+- ☑ Dispatch latency from Rust (`g14d-npu` example `npu-dispatch`, default power mode): empty (AMD `nop.elf`) back to
+  back p50 56 µs / p99 81 µs; once per 8 ms hop p50 119 µs / p99 540 µs (clocks drop between hops); tiny (int8 1×1
+  conv 32×32 64→64) p50 103 µs / p99 135–167 µs, bit-exact. Paced tail is what an NPU denoiser must budget for.
+- ☐ Shared runtime worker in `g14d-npu` (deadline + CPU fallback), and two processes holding NPU contexts at once
+  (face root service + mic user daemon): measure.
+- ☐ `sudo xrt-smi configure --pmode performance` (user runs it): does it remove the paced-dispatch tail?
 
 ### 1b. Candidates
 

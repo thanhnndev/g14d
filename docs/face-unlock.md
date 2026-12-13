@@ -488,6 +488,39 @@ g14d-faced.service   (root, systemd system service, socket-activated)
 - Timeout ~2.5 s from the PAM call (≈ 0.26 s camera start + ~17 lit frames at 7.5/s). A PAM_TEXT_INFO
   ("Looking for your face…") is sent first.
 
+### D-Bus API for the settings UI (planned, not implemented; names agreed 2026-12-13)
+
+These names follow the user daemon (`dev.thanhnn.G14d`, `/dev/thanhnn/G14d`, `dev.thanhnn.G14d1`).
+`g14d-faced` is D-Bus activated on the **system** bus:
+
+| | Name |
+|---|---|
+| Bus name | `dev.thanhnn.G14d.Face` |
+| Object | `/dev/thanhnn/G14d/Face`; enrollment jobs at `/dev/thanhnn/G14d/Face/Jobs/N` |
+| Interface | `dev.thanhnn.G14d1.Face` |
+| Polkit | `dev.thanhnn.g14d.face.enroll-self` (auth_self_keep: enroll, rename, remove, test the caller's own face), `dev.thanhnn.g14d.face.configure` (auth_admin_keep: global settings) |
+
+Methods act on the caller's uid:
+- `Status() -> a{sv}`: camera, npu, models_ok, enrolled_count, version.
+- `ListModels() -> a(sst)`: id, name, created.
+- `StartEnroll(s name) -> o job`.
+- `CancelEnroll(o job)`.
+- `RenameModel(s id, s name)`.
+- `RemoveModel(s id)`.
+- `Test(u timeout_ms) -> (b matched, d score, s model_id, u elapsed_ms)`.
+- `GetSettings() -> a{sv}` and `SetSettings(a{sv})`: threshold, timeout_ms, warm_minutes.
+
+Job signals:
+- `Progress(u captured, u needed, s hint)`.
+- `Frame(h fd)`: enrollment-only preview stream, 320×200 GREY at about 7.5 fps.
+- `Done(b ok, s model_id, s error)`.
+
+Rules:
+- The camera streams only during an enrollment job or an authentication attempt.
+- Templates hold embeddings only, never images.
+- PAM targets are read-only status, because the user installs the PAM lines.
+- The GUI's view of this: shared note `face-ui.md` (GUI session notes).
+
 ### PAM stacks (the user installs these; g14d prints them and keeps the originals for uninstall)
 
 `/etc/pam.d/greetd` — face must jump **over the password stack but not over `pam_gnome_keyring`**. With `include`,

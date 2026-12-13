@@ -7,7 +7,7 @@
 //! `$XDG_RUNTIME_DIR/g14d-face`, no polkit; only the user's own uid).
 //! Options: `--state-dir DIR`, `--npu-dir DIR`, `--socket-dir DIR`, `--no-dbus`.
 
-use g14d_face::service::{Config, Core, ENROLL_FRAMES, Outcome};
+use g14d_face::service::{Config, Core, FrameView, Outcome};
 use g14d_face::{runtime, store::Settings};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -175,6 +175,70 @@ struct Face {
     next_job: AtomicU32,
 }
 
+/// Signals of one job, sent only to the connection that started it (frames are pictures of a face: never broadcast).
+struct Job {
+    conn: zbus::Connection,
+    path: String,
+    owner: String,
+}
+
+impl Job {
+    fn emit<B: serde::Serialize + zbus::zvariant::Type>(&self, member: &str, body: &B) {
+        if let Err(e) = zbus::block_on(self.conn.emit_signal(
+            Some(self.owner.as_str()),
+            self.path.as_str(),
+            JOB_IFACE,
+            member,
+            body,
+        )) {
+            eprintln!("g14d-faced: {member} signal: {e}");
+        }
+    }
+    fn progress(&self, captured: u32, needed: u32, hint: &str) {
+        self.emit("Progress", &(captured, needed, hint));
+    }
+    fn frame(&self, f: &FrameView) {
+        self.emit(
+            "Frame",
+            &(f.width, f.height, f.grey.as_slice(), f.face, f.score),
+        );
+    }
+}
+
+impl Face {
+    /// Run `work` on its own thread as a job of `uid`; returns the job's path. `work` gives Done's (ok, id, error).
+    fn job(
+        &self,
+        conn: &zbus::Connection,
+        hdr: &Header<'_>,
+        uid: u32,
+        work: impl FnOnce(&Core, &AtomicBool, &Job) -> (bool, String, String) + Send + 'static,
+    ) -> fdo::Result<OwnedObjectPath> {
+        let n = self.next_job.fetch_add(1, Ordering::Relaxed);
+        let path = format!("{PATH}/Jobs/{n}");
+        let owner = hdr.sender().ok_or_else(|| failed("no sender"))?.to_string();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.jobs
+            .lock()
+            .unwrap()
+            .insert(path.clone(), (uid, cancel.clone()));
+        let (core, jobs) = (self.core.clone(), self.jobs.clone());
+        let job = Job {
+            conn: conn.clone(),
+            path: path.clone(),
+            owner,
+        };
+        std::thread::spawn(move || {
+            // give the caller time to subscribe to the job's signals
+            std::thread::sleep(Duration::from_millis(300));
+            let (ok, id, err) = work(&core, &cancel, &job);
+            job.emit("Done", &(ok, id.as_str(), err.as_str()));
+            jobs.lock().unwrap().remove(&job.path);
+        });
+        OwnedObjectPath::try_from(path).map_err(failed)
+    }
+}
+
 fn failed(e: impl std::fmt::Display) -> fdo::Error {
     fdo::Error::Failed(e.to_string())
 }
@@ -278,56 +342,47 @@ impl Face {
         #[zbus(header)] hdr: Header<'_>,
     ) -> fdo::Result<OwnedObjectPath> {
         let uid = self.authorize(conn, &hdr, ACTION_SELF).await?;
-        let n = self.next_job.fetch_add(1, Ordering::Relaxed);
-        let path = format!("{PATH}/Jobs/{n}");
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.jobs
-            .lock()
-            .unwrap()
-            .insert(path.clone(), (uid, cancel.clone()));
-        let (core, conn, jobs, p) = (
-            self.core.clone(),
-            conn.clone(),
-            self.jobs.clone(),
-            path.clone(),
-        );
-        std::thread::spawn(move || {
-            // give the caller time to subscribe to the job's signals
-            std::thread::sleep(Duration::from_millis(300));
-            let emit = |member: &str, body: &dyn Fn(&zbus::Connection) -> zbus::Result<()>| {
-                if let Err(e) = body(&conn) {
-                    eprintln!("g14d-faced: {member} signal: {e}");
-                }
-            };
-            let r = core.enroll(uid, &name, &cancel, &mut |c, need, hint| {
-                emit("Progress", &|conn| {
-                    zbus::block_on(conn.emit_signal(
-                        None::<&str>,
-                        p.as_str(),
-                        JOB_IFACE,
-                        "Progress",
-                        &(c, need, hint),
-                    ))
-                });
-            });
-            let (ok, id, err) = match r {
+        self.job(conn, &hdr, uid, move |core, cancel, job| {
+            let r = core.enroll(
+                uid,
+                &name,
+                cancel,
+                &mut |c, need, hint| job.progress(c, need, hint),
+                &mut |f| job.frame(f),
+            );
+            eprintln!("g14d-faced: enroll uid {uid}: {r:?}");
+            match r {
                 Ok(id) => (true, id, String::new()),
                 Err(e) => (false, String::new(), e),
-            };
-            eprintln!("g14d-faced: enroll uid {uid}: ok {ok} {id}{err}");
-            emit("Done", &|conn| {
-                zbus::block_on(conn.emit_signal(
-                    None::<&str>,
-                    p.as_str(),
-                    JOB_IFACE,
-                    "Done",
-                    &(ok, id.as_str(), err.as_str()),
-                ))
-            });
-            jobs.lock().unwrap().remove(&p);
-        });
-        let _ = ENROLL_FRAMES;
-        OwnedObjectPath::try_from(path).map_err(failed)
+            }
+        })
+    }
+
+    /// Stream the camera with the live match to the caller (Frame and Progress signals) without saving anything.
+    /// Ends with Done(matched, model id, error); cancel with CancelEnroll.
+    async fn start_preview(
+        &self,
+        timeout_ms: u32,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<OwnedObjectPath> {
+        let uid = self.authorize(conn, &hdr, ACTION_SELF).await?;
+        let timeout = Duration::from_millis(timeout_ms.clamp(1000, 60_000) as u64);
+        self.job(conn, &hdr, uid, move |core, cancel, job| {
+            let r = core.preview(
+                uid,
+                timeout,
+                cancel,
+                &mut |h| job.progress(0, 0, h),
+                &mut |f| job.frame(f),
+            );
+            eprintln!("g14d-faced: preview uid {uid}: {r:?}");
+            match r {
+                Ok(Some((_, id))) => (true, id, String::new()),
+                Ok(None) => (false, String::new(), String::new()),
+                Err(e) => (false, String::new(), e),
+            }
+        })
     }
 
     async fn cancel_enroll(

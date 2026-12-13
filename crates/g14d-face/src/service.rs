@@ -217,13 +217,15 @@ impl Core {
         }
     }
 
-    /// Capture a new face model for `uid`; `progress(captured, needed, hint)`. Returns the new model's id.
+    /// Capture a new face model for `uid`; `progress(captured, needed, hint)`, `frame` about 8 times a second.
+    /// Returns the new model's id.
     pub fn enroll(
         &self,
         uid: u32,
         name: &str,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u32, u32, &str),
+        frame: &mut dyn FnMut(&FrameView),
     ) -> Result<String, String> {
         let deadline = Instant::now() + ENROLL_TIMEOUT;
         let mut slot = self
@@ -237,6 +239,7 @@ impl Core {
         let mut err = None;
         let mut last_hint = String::new();
         let mut n = 0;
+        let mut pace = Pacer::default();
         progress(0, ENROLL_FRAMES, "Look at the camera");
         camera::pairs(&mut cam, deadline, |p| {
             n += 1;
@@ -246,7 +249,15 @@ impl Core {
             if n <= 3 {
                 return true; // auto exposure
             }
-            let hint = match rec.analyse(&p.lit, MIN_SCORE) {
+            let seen = rec.analyse(&p.lit, MIN_SCORE);
+            if pace.due() {
+                frame(&FrameView::new(
+                    &p.lit,
+                    seen.as_ref().ok().and_then(|s| s.as_ref()).map(|s| &s.face),
+                    -1.0,
+                ));
+            }
+            let hint = match seen {
                 Err(e) => {
                     err = Some(e);
                     return false;
@@ -312,6 +323,89 @@ impl Core {
         Ok(id)
     }
 
+    /// Show the camera and the live match without saving anything, until `timeout` or `cancel`.
+    /// `hint` gets text such as "Move closer" or "Matches Glasses 0.81". Returns the best match seen, if any.
+    pub fn preview(
+        &self,
+        uid: u32,
+        timeout: Duration,
+        cancel: &AtomicBool,
+        hint: &mut dyn FnMut(&str),
+        frame: &mut dyn FnMut(&FrameView),
+    ) -> Result<Option<(f32, String)>, String> {
+        let deadline = Instant::now() + timeout;
+        let models = self.store.models(uid)?;
+        let threshold = self.store.settings().threshold as f32;
+        let mut slot = self
+            .lock(Instant::now() + Duration::from_secs(5))
+            .ok_or("the camera is busy")?;
+        self.load(&mut slot)?;
+        let path = camera::find().ok_or("no IR camera")?;
+        let mut cam = Camera::open(&path).map_err(|e| format!("camera: {e}"))?;
+        let rec = &mut slot.as_mut().unwrap().rec;
+        let mut pace = Pacer::default();
+        let mut best: Option<(f32, String)> = None;
+        let mut last_hint = String::new();
+        let mut err = None;
+        let r = camera::pairs(&mut cam, deadline, |p| {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            if !pace.due() {
+                return true;
+            }
+            let seen = match rec.analyse(&p.lit, MIN_SCORE) {
+                Ok(s) => s,
+                Err(e) => {
+                    err = Some(e);
+                    return false;
+                }
+            };
+            let mut score = -1.0;
+            let h = match &seen {
+                None => "Look at the camera".to_string(),
+                Some(s) if s.face.w < MIN_FACE_W => "Move closer".into(),
+                Some(s) if !runtime::lit_by_emitter(&p.lit, &p.dark, &s.face) => {
+                    "Face the camera".into()
+                }
+                Some(s) => match store::best_match(&models, &s.embedding) {
+                    None => "No face enrolled yet".into(),
+                    Some((sc, id)) => {
+                        score = sc as f64;
+                        let name = models
+                            .iter()
+                            .find(|m| m.id == id)
+                            .map_or("", |m| m.name.as_str());
+                        if best.as_ref().is_none_or(|b| sc > b.0) && sc >= threshold {
+                            best = Some((sc, id.clone()));
+                        }
+                        if sc >= threshold {
+                            format!("Matches {name} {sc:.2}")
+                        } else {
+                            format!("No match {sc:.2}")
+                        }
+                    }
+                },
+            };
+            frame(&FrameView::new(
+                &p.lit,
+                seen.as_ref().map(|s| &s.face),
+                score,
+            ));
+            if h != last_hint {
+                hint(&h);
+                last_hint = h;
+            }
+            true
+        });
+        drop(cam);
+        self.done(&mut slot);
+        if let Some(e) = err.or(r.err().map(|e| e.to_string())) {
+            return Err(e);
+        }
+        Ok(best)
+    }
+
     pub fn rename(&self, uid: u32, id: &str, name: &str) -> Result<(), String> {
         let mut models = self.store.models(uid)?;
         let m = models
@@ -344,4 +438,60 @@ fn new_id() -> String {
         let _ = f.read_exact(&mut b);
     }
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A camera frame for the settings window: the lit IR frame halved (320×200 grey), the face box in that scale
+/// (all 0 when no face), and the match score (−1 when not computed).
+pub struct FrameView {
+    pub width: u32,
+    pub height: u32,
+    pub grey: Vec<u8>,
+    pub face: (u32, u32, u32, u32),
+    pub score: f64,
+}
+
+impl FrameView {
+    pub fn new(lit: &[u8], face: Option<&crate::yunet::Face>, score: f64) -> FrameView {
+        let (w, h) = (camera::W / 2, camera::H / 2);
+        let mut grey = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = 2 * y * camera::W + 2 * x;
+                let sum = lit[i] as u32
+                    + lit[i + 1] as u32
+                    + lit[i + camera::W] as u32
+                    + lit[i + camera::W + 1] as u32;
+                grey[y * w + x] = (sum / 4) as u8;
+            }
+        }
+        let face = face.map_or((0, 0, 0, 0), |f| {
+            let c = |v: f32| (v.max(0.0) / 2.0) as u32;
+            (c(f.x), c(f.y), c(f.w), c(f.h))
+        });
+        FrameView {
+            width: w as u32,
+            height: h as u32,
+            grey,
+            face,
+            score,
+        }
+    }
+}
+
+/// About 8 frames a second.
+#[derive(Default)]
+struct Pacer(Option<Instant>);
+
+impl Pacer {
+    fn due(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .0
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(125))
+        {
+            return false;
+        }
+        self.0 = Some(now);
+        true
+    }
 }

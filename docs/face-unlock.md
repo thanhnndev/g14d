@@ -777,7 +777,14 @@ Methods act on the caller's uid:
 
 Job signals:
 - `Progress(u captured, u needed, s hint)`.
-- `Frame(h fd)`: enrollment-only preview stream, 320×200 GREY at about 7.5 fps.
+- `Frame(u width, u height, ay grey, (uuuu) face_box, d score)` (built 2026-12-13): the lit IR frame halved to
+  320×200 GREY, the face box in that scale (all 0 when none), the match score (−1 when not computed). At most 8 a
+  second; the camera gives about 7.5 lit frames a second, measured 5–6. Sent during `StartEnroll` and `StartPreview`,
+  **unicast** to the connection that started the job, never broadcast (they are pictures of a face).
+- `StartPreview(u timeout_ms) -> o` (built 2026-12-13): a job that streams `Frame` and `Progress(0, 0, hint)` (hints
+  such as "Move closer", "Matches Glasses 0.81", "No match 0.42") without saving anything, until the timeout
+  (1–60 s) or `CancelEnroll`; ends with `Done(b matched, s model_id, s error)`. polkit `enroll-self`, like `Test`.
+  `examples/face-preview.rs` counts the frames (saves none).
 - `Done(b ok, s model_id, s error)`.
 
 Rules:

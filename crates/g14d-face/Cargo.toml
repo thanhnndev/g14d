@@ -17,6 +17,7 @@ libc = "0.2"
 zbus = "6.6.0"
 blocking = "1.7"
 futures-lite = "2.7"
+serde = "1"
 
 [[bin]]
 name = "face-npu-run"

@@ -1,6 +1,7 @@
 //! `g14d-bench-mic`: offline benchmark of microphone noise-suppression engines.
 //! See docs/mic-benchmark.md for the design and what each number means.
 #![allow(clippy::chunks_exact_to_as_chunks)]
+mod dfn;
 mod dnsmos;
 // Shared with bench/npu: an ONNX weight reader, DTLN on the CPU (f32 reference) and on the NPU (via g14d-npu).
 mod dsp;
@@ -364,7 +365,7 @@ fn cmd_vctk(a: &[String]) {
                 let lat = e.latency_samples();
                 let mut padded = noisy.clone();
                 padded.extend(std::iter::repeat_n(0.0, lat + e.frame_len()));
-                let y = run_all(e, &padded);
+                let y = engines::run_named(&all[ei], e, &padded);
                 y[lat..lat + clean.len()].to_vec()
             })
             .collect();

@@ -182,6 +182,24 @@ DTLN now also runs whole on the NPU, from our own kernel, built and run from Rus
 
 Live-paced CPU is higher than the back-to-back figures above because an idle CPU clocks down.
 
+## Stronger filters: the 48 kHz DeepFilterNet family (tested 2026-12-13)
+
+DTLN is not the strongest open filter. On the café quick check (VCTK-DEMAND, 10 files, scored against the clean studio
+recording; [results](../bench/mic/results/2026-12-13-vctk-cafe-10-dfn.md)):
+
+| engine | SI-SDR dB | STOI | DNSMOS SIG / BAK / OVRL | P.808 | latency | CPU (ORT, 1 thread, live) |
+|---|---|---|---|---|---|---|
+| noisy | 9.90 | 0.918 | 3.30 / 2.77 / 2.54 | 2.90 | — | — |
+| dtln-npu | 15.55 | 0.927 | 3.21 / 3.78 / 2.85 | 3.19 | 32 ms | 1.2 % (NPU) |
+| **dpdfnet2** (Ceva 2026) | **17.02** | **0.932** | 3.36 / 3.98 / 3.07 | **3.52** | 50 ms | 35.6 % |
+| dpdfnet8 | 17.18 | 0.929 | 3.38 / 4.02 / 3.11 | 3.52 | 50 ms | 72.3 % |
+| opennc v1 (2026) | 16.63 | 0.908 | 3.33 / 4.06 / 3.08 | 3.46 | 10 ms | 28.8 % |
+| **dfn3** (2023, whole-file run) | 16.79 | **0.932** | **3.44 / 4.10 / 3.18** | 3.45 | 40 ms | not run live |
+
+The DFN family wins everywhere, most at low SNR (2.5 dB input: DTLN 12.6, DPDFNet2 15.5, DFN3 14.5 dB SI-SDR). On the CPU
+they cost 30–70 % of a core, so they need the NPU. Engines in `bench/mic/src/dfn.rs` (`dpdfnet2`, `dpdfnet8`, `opennc`,
+`dfn3`; the last runs whole files only). OpenNC's VCTK numbers are optimistic (VCTK test speakers in its training data).
+
 ## Will they run on the NPU? (from the ops and AMD's docs; not tested)
 
 Not answered by a run yet: that needs the Ryzen AI SDK's Vitis AI EP ([npu-onnx.md](npu-onnx.md)). What can be said now,

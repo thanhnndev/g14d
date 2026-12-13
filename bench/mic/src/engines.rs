@@ -145,6 +145,10 @@ pub const NAMES: &[&str] = &[
     "dtln",
     "dtln-rs",
     "dtln-npu",
+    "dpdfnet2",
+    "dpdfnet8",
+    "opennc",
+    "dfn3",
 ];
 
 pub fn make(name: &str) -> Option<Box<dyn Denoiser>> {
@@ -160,11 +164,20 @@ pub fn make(name: &str) -> Option<Box<dyn Denoiser>> {
         "dtln" => Box::new(Wrap16::new(Dtln::new())),
         "dtln-rs" => Box::new(Wrap16::new(DtlnRs::new())),
         "dtln-npu" => Box::new(Wrap16::new(DtlnNpu::new())),
+        "dpdfnet2" => Box::new(crate::dfn::Dpdfnet::new("dpdfnet/dpdfnet2_48khz_hr.onnx")),
+        "dpdfnet8" => Box::new(crate::dfn::Dpdfnet::new("dpdfnet/dpdfnet8_48khz_hr.onnx")),
+        "opennc" => Box::new(crate::dfn::OpenNc::new()),
+        "dfn3" => Box::new(crate::dfn::Dfn3Offline),
         _ => return None,
     })
 }
 
 /// Run a whole buffer through an engine (zero-padded to a frame multiple), same length out.
+/// `run_all`, except for engines that only run on whole files (`dfn3`).
+pub fn run_named(name: &str, e: &mut dyn Denoiser, x: &[f32]) -> Vec<f32> {
+    if name == "dfn3" { crate::dfn::dfn3_offline(x) } else { run_all(e, x) }
+}
+
 pub fn run_all(e: &mut dyn Denoiser, x: &[f32]) -> Vec<f32> {
     let f = e.frame_len();
     let mut out = vec![0.0; x.len().div_ceil(f) * f];

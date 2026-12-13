@@ -1,5 +1,7 @@
 # ONNX on the NPU: what is missing and the plan
 
+Update 2026-12-13: Rust now drives the NPU directly through XRT without ONNX Runtime, see [npu-rust.md](npu-rust.md).
+
 Status 2026-12-12: the NPU runs AMD's own test kernels (`xrt-smi validate` passes). ONNX is **blocked on downloads
 the user has not approved yet** (Ryzen AI SDK, container image, newer `ort`).
 

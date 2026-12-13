@@ -1,0 +1,12 @@
+[package]
+name = "g14d-bench-npu"
+description = "Drive the XDNA2 NPU from Rust through XRT (Phase 1a/1c research). Not shipped."
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Own workspace: needs the system XRT headers/libs, which the shipping crates must not require.
+[workspace]
+
+[dependencies]

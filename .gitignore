@@ -1,5 +1,5 @@
 /target
-/bench/mic/target/
+/bench/*/target/
 *.wav
 *.flac
 /bench/**/out/

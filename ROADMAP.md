@@ -11,7 +11,7 @@ Last reviewed 2026-12-12.
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
-| NPU bring-up | `xrt-smi examine` sees `NPU Strix` (aie2p 6x8, FW 1.1.2.64); `xrt-smi validate` passes (no-op round trip ~52 µs warm) | ONNX on the NPU from Rust, dispatch latency p50/p99 | Ryzen AI SDK (Vitis AI EP) not downloaded yet ([plan](docs/npu-onnx.md)) |
+| NPU bring-up | `xrt-smi validate` passes; **Rust drives the NPU via XRT** (no-op p50 58–67 µs back to back, ~0.2 ms / p99 ≤ 0.8 ms paced per audio hop; AMD's 53.6 MB sanity net bit-exact in 15–16 ms) ([Rust route](docs/npu-rust.md)) | Compile our own model for the NPU (IRON/mlir-aie + Peano), DTLN first | mlir-aie + Peano wheels (~400 MB, ask first) |
 | Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN; DNSMOS scorer ([plan](docs/mic-benchmark.md)) | Quality numbers on the user's own recordings (DNSMOS + listening) | User's recordings; DFN3 / VCTK-DEMAND / PESQ downloads (ask first); NPU column parked until ONNX runs on the NPU |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
@@ -52,14 +52,21 @@ variants become an extra column. Design, first numbers and download questions: [
     ~93 000 op/s, INT8 GEMM ~28–31 TOPS (cold 4.2). Details in [docs/baseline.md](docs/baseline.md#npu).
   - ◐ Report the plugin/XRT mismatch to Arch / CachyOS packaging: drafted in
     [docs/packaging-report-xrt-plugin-amdxdna.md](docs/packaging-report-xrt-plugin-amdxdna.md), not filed.
-- ⚠ Run a trivial ONNX model on the NPU from Rust (`ort` crate, Vitis AI / AMD EP, `load-dynamic`).
+- ⚠ (Alternative route) Run a trivial ONNX model on the NPU from Rust (`ort` crate, Vitis AI / AMD EP, `load-dynamic`).
   AMD only supports Ubuntu 24.04 officially, so record exactly which libraries were needed and from where.
   Blocked on downloads: no ONNX Runtime with the Vitis AI EP exists on this machine (Arch `onnxruntime-*` 1.29 has
   CPU/CUDA/ROCm only); it ships only in AMD's Ryzen AI SDK (`ryzen_ai-1.9.0.tgz`, built for XRT 2.26 and Python 3.12,
   while Arch has XRT 2.25 and Python 3.14). Plan and download questions: [docs/npu-onnx.md](docs/npu-onnx.md).
 - ☐ If the native route fails, try the same model in an Ubuntu 24.04 container (distrobox) to separate "NPU can't do it"
   from "Arch packaging can't do it".
-- ☐ Measure per-inference dispatch latency (p50 / p99) for an empty and a tiny model. This sets the floor for any NPU denoiser.
+- ☑ Drive the NPU from Rust without ONNX Runtime: C ABI shim over the XRT C++ API (`bench/npu`), loading xclbin + control
+  code like XRT's recipe runner. No-op and AMD's Strix sanity network (53.6 MB weights) run from Rust; output bit-exact
+  100/100 ([docs/npu-rust.md](docs/npu-rust.md)).
+- ☑ Measure per-dispatch latency (p50 / p99) from Rust: no-op back to back 58–67 / 95–121 µs; paced one per 8–16 ms (the
+  audio case) ~0.2 ms / 0.4–0.8 ms, max up to ~10 ms. So an NPU denoiser runs one hop behind on a worker with a CPU
+  fallback. NPU `--pmode performance` not tried yet (needs root).
+- ☐ Compile our own model to xclbin + instructions with mlir-aie / IRON + Peano (no Vitis; upstream supports non-Ubuntu with
+  the in-tree driver) and run it from the Rust shim: IRON `matrix_vector` first, then DTLN. Needs wheel downloads (ask).
 
 ### 1b. Candidates
 

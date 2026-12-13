@@ -570,32 +570,6 @@ pub fn build(
     dir: &std::path::Path,
     tc: &g14d_npu::toolchain::Toolchain,
 ) -> Result<std::path::PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("design.mlir"), mlir(q, yp, opt)?).map_err(|e| e.to_string())?;
-    let kdir = crate::npu::kernel_dir(dir)?;
-    let kdir = &kdir;
-    std::thread::scope(|s| {
-        let jobs: Vec<_> = yp
-            .plan
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                s.spawn(move || {
-                    let (src, defs) = l.kernel(i);
-                    let mut extra: Vec<String> = defs.split(' ').map(String::from).collect();
-                    if let Ok(more) = std::env::var("G14D_NPU_KERNEL_DEFS") {
-                        extra.extend(more.split_whitespace().map(String::from));
-                    }
-                    tc.compile_kernel(
-                        &kdir.join(src),
-                        &dir.join(format!("{}.o", l.symbol(i))),
-                        &extra,
-                    )
-                })
-            })
-            .collect();
-        jobs.into_iter().try_for_each(|j| j.join().unwrap())
-    })?;
-    tc.build_full_elf(dir, "design.mlir", "design.elf")
+    // one device, nothing chained: no reconfiguration flags
+    crate::npu::build_into(&mlir(q, yp, opt)?, &yp.plan.layers, &[], dir, tc)
 }

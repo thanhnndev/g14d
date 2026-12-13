@@ -418,14 +418,26 @@ Bit-exact on every test image. The split costs ~0.4 ms per frame; no dispatch is
 measured: 0–7 / 8–13 / 14–19 / 20–26 = 2.0–2.9, 1.0, 0.9, 1.0 ms; 0–13 / 14–26 = 3.0, 1.9 ms. Not measured yet:
 the mic's late-hop count while a face attempt runs during a call.
 
-**int8 ops in the shared library (2026-12-13).** `g14d_npu::ops::int8` now holds the integer references of the four
-face ops (pointwise + PReLU, depthwise 3×3 + PReLU stride 1/2, 2×2 max-pool, up-add) and their kernel sources,
-embedded in the binary; the face builds write them into the build directory instead of reading the source tree (the
-packaged `g14d-face-setup` used to depend on the checkout it was built from). `quant` and `qyunet` call these
-references. Rechecked on the NPU after the move: SFace whole and in three parts, YuNet per-layer and the dataflow
-design: all bit-exact, same timings (4.71 / 1.2+1.9+1.9 / 2.1 / 0.69 ms p50). The bf16 kernel list and its build
-keys are unchanged (`ops-check gru/lin/chain/gbatch` as before). The int8 ops do not use `ops::worker`: their
-activations (up to 112×112×64) stay in DDR between layers, which the core-resident worker model does not cover.
+**Chain mode in the shared library (2026-12-13, agreed with the coordinating session).** `g14d_npu::ops::chain` is
+the execution mode of the face networks: tensors in DDR, one device per layer chained in one full ELF, row tiles past
+core-resident weights (the core-resident `ops::worker` mode cannot hold 112×112×64 activations). It holds:
+- the integer references of the four int8 ops (pointwise + PReLU, depthwise 3×3 + PReLU stride 1/2, 2×2 max-pool,
+  up-add), which `quant` and `qyunet` now call;
+- the kernel sources, embedded: builds write them out instead of reading the source tree (the packaged
+  `g14d-face-setup` used to depend on the checkout it was built from);
+- `RECONFIG_FLAGS` (`--expand-load-pdis --reconfig-teardown`) and `cached_build`, through `g14d_npu::ops::cache`:
+  the same FNV-1a key as `worker::Design::build_key` and the same root as the mic (`$G14D_NPU_CACHE`, else
+  `$XDG_DATA_HOME/g14d/npu/designs`). Setup builds there and copies each `design.elf` into the face artifact
+  directory; the service only loads. A rebuild of an unchanged design: 20 s first, 1 s from the cache, same ELF.
+
+Rechecked on the NPU after the move (synthetic and IR test vectors): SFace whole 4.71–4.79 ms, the three parts
+1.2–1.3 / 1.9–2.0 / 1.9–2.0 ms p50 (p99 up to 2.9–3.9 ms in one noisy run), YuNet dataflow 0.59–0.69 ms: all
+bit-exact. The bf16 kernel list and its build keys are unchanged (`ops-check gru/lin/chain/gbatch` as before).
+
+**CPU fallback stays fp32.** The int8 references were timed as a fallback (`examples/cpu-int8-vs-f32`, 10 runs):
+YuNet 17.1 ms vs 12.9 ms fp32, SFace 110.7 ms vs 79.8 ms fp32. They are slower, less accurate, and need the per-user
+calibration that only exists after an NPU setup, while the fallback is for machines where the NPU stack is missing.
+They stay the bit-exact references for the NPU.
 
 #### How a Rust program can run a CNN on the XDNA2 NPU (survey 2026-12-13)
 

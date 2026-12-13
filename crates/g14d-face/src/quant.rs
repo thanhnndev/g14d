@@ -32,7 +32,7 @@ pub struct Options {
     pub clip_fraction: f64,
 }
 
-pub use g14d_npu::ops::int8::{requant, rshift_round};
+pub use g14d_npu::ops::chain::{requant, rshift_round};
 
 #[derive(Debug, Clone)]
 pub struct QSFace {

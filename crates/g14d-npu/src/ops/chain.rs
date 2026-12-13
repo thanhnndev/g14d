@@ -1,7 +1,11 @@
-//! int8 ops of the face networks (SFace, YuNet): pointwise conv + PReLU, depthwise 3×3 + PReLU (stride 1 or 2),
-//! 2×2 max-pool, and upsample-2 + add. The kernels (`kernels/*_i8*.cc`) are compile-time shaped (`-DPW_WP=…`), one
-//! object per layer, and run in a chain of per-layer devices with activations in DDR (g14d-face `npu`, `npu_flow`):
-//! face activations (up to 112×112×64) do not fit the core-resident [`super::worker`] model.
+//! Chain execution mode: tensors in DDR, one device per layer chained by `mlir::Chain` (`aiex.configure` + `aiex.run`,
+//! one full ELF, one dispatch per range of layers), each layer streaming row tiles past its weights held on the core.
+//! For networks whose activations do not fit core memory (face: up to 112×112×64), unlike the core-resident
+//! [`super::worker`] mode. Kernels are compile-time shaped (`-DPW_WP=…`), one object per layer.
+//!
+//! Ops so far, int8 (SFace, YuNet): pointwise conv + PReLU, depthwise 3×3 + PReLU (stride 1 or 2), 2×2 max-pool,
+//! upsample-2 + add. The layer planning and MLIR of each network live with it (g14d-face `npu`, `npu_flow`); the build
+//! ([`cached_build`]), kernel sources and references live here.
 //!
 //! The functions here are the integer references the kernels must match bit for bit, in CHW layout. Requantisation:
 //! `acc = bias + Σ x·w`; `m = acc ≥ 0 ? mp : mn`; `y = sat8((acc·m + 2^(S−1)) >> S)`.
@@ -14,6 +18,33 @@ pub const KERNEL_SOURCES: &[(&str, &str)] = &[
     ("maxpool2_i8.cc", include_str!("../../kernels/maxpool2_i8.cc")),
     ("upadd_i8.cc", include_str!("../../kernels/upadd_i8.cc")),
 ];
+
+/// aiecc flags for chained designs: each stage switch becomes explicit writes plus a teardown of the previous stage,
+/// instead of a firmware PDI load and reset (SFace 6.96 → 4.67 ms, bit-exact; docs/face-unlock.md).
+pub const RECONFIG_FLAGS: &[&str] = &["--expand-load-pdis", "--reconfig-teardown"];
+
+/// Compile `objects` (in parallel) and `mlir` into `dir/design.elf` (entry `main:run`).
+pub fn build(mlir: &str, objects: &[super::cache::Object], flags: &[&str], dir: &std::path::Path, tc: &crate::toolchain::Toolchain) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("design.mlir"), mlir).map_err(|e| e.to_string())?;
+    let src = dir.join("src");
+    write_kernel_sources(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let src = &src;
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = objects.iter().map(|o| s.spawn(move || tc.compile_kernel(&src.join(&o.src), &dir.join(&o.obj), &o.defs))).collect();
+        jobs.into_iter().try_for_each(|j| j.join().unwrap())
+    })?;
+    tc.build_full_elf_with(dir, "design.mlir", "design.elf", flags)
+}
+
+/// [`build`] through the shared cache ([`super::cache`]): `<root>/<key>/design.elf`, built only when missing (`tc`:
+/// `None` at run time, load only).
+pub fn cached_build(mlir: &str, objects: &[super::cache::Object], flags: &[&str], root: &std::path::Path, tc: Option<&crate::toolchain::Toolchain>) -> Result<std::path::PathBuf, String> {
+    let key = super::cache::key(mlir, objects, KERNEL_SOURCES, flags);
+    let b = tc.map(|tc| move |d: &std::path::Path| build(mlir, objects, flags, d, tc).map(|_| ()));
+    let dir = super::cache::get(root, &key, &["design.elf", "design.mlir"], b.as_ref().map(|f| f as &dyn Fn(&std::path::Path) -> Result<(), String>))?;
+    Ok(dir.join("design.elf"))
+}
 
 /// Write [`KERNEL_SOURCES`] into `dir`.
 pub fn write_kernel_sources(dir: &std::path::Path) -> std::io::Result<()> {

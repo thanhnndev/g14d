@@ -6,7 +6,8 @@ pub mod conv;
 pub mod dprnn;
 pub mod gru;
 pub mod gru_seq;
-pub mod int8;
+pub mod cache;
+pub mod chain;
 pub mod linear;
 pub mod worker;
 

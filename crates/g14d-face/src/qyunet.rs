@@ -13,8 +13,8 @@
 //! Requantisation is the SFace scheme: acc·m (m = mp for acc ≥ 0, mn for acc < 0; ReLU is mn = 0, linear is
 //! mn = mp), rounding shift S per layer, saturate to int8. `UpAdd` is sat8((a·ma + b·mb + 2^(S−1)) >> S).
 
-use g14d_npu::ops::int8;
 use crate::yunet::{Face, Op, T, YConv, YuNet};
+use g14d_npu::ops::chain;
 
 /// Channels of the im2col input of layer 0 (9 taps + 7 zero).
 pub const IM2COL_C: usize = 16;
@@ -426,23 +426,53 @@ pub fn im2col(grey: &[f32], h: usize, w: usize) -> QT {
 }
 
 fn pw_i8(q: &QStep, x: &QT, cout: usize, cin: usize) -> QT {
-    let r = int8::Requant { b: q.b.clone(), mp: q.mp.clone(), mn: q.mn.clone(), shift: q.shift };
+    let r = chain::Requant {
+        b: q.b.clone(),
+        mp: q.mp.clone(),
+        mn: q.mn.clone(),
+        shift: q.shift,
+    };
     let n = x.h * x.w;
-    QT { c: cout, h: x.h, w: x.w, d: int8::pw(&x.d[..cin * n], cin, n, &q.w[..cout * cin], &r) }
+    QT {
+        c: cout,
+        h: x.h,
+        w: x.w,
+        d: chain::pw(&x.d[..cin * n], cin, n, &q.w[..cout * cin], &r),
+    }
 }
 
 fn dw_i8(q: &QStep, x: &QT, c: &YConv) -> QT {
     assert!(c.k == 3 && c.pad == 1 && c.groups == c.cin && c.stride == 1);
-    let r = int8::Requant { b: q.b.clone(), mp: q.mp.clone(), mn: q.mn.clone(), shift: q.shift };
-    QT { c: c.cout, h: x.h, w: x.w, d: int8::dw3x3(&x.d, c.cout, x.h, x.w, 1, &q.w, &r) }
+    let r = chain::Requant {
+        b: q.b.clone(),
+        mp: q.mp.clone(),
+        mn: q.mn.clone(),
+        shift: q.shift,
+    };
+    QT {
+        c: c.cout,
+        h: x.h,
+        w: x.w,
+        d: chain::dw3x3(&x.d, c.cout, x.h, x.w, 1, &q.w, &r),
+    }
 }
 
 fn maxpool_i8(x: &QT) -> QT {
-    QT { c: x.c, h: x.h / 2, w: x.w / 2, d: int8::maxpool2(&x.d, x.c, x.h, x.w) }
+    QT {
+        c: x.c,
+        h: x.h / 2,
+        w: x.w / 2,
+        d: chain::maxpool2(&x.d, x.c, x.h, x.w),
+    }
 }
 
 fn upadd_i8(q: &QStep, low: &QT, high: &QT) -> QT {
     let (c, h, w) = (high.c, high.h, high.w);
     assert_eq!((low.c, low.h * 2, low.w * 2), (c, h, w));
-    QT { c, h, w, d: int8::upadd(&low.d, &high.d, c, h, w, &q.mp, &q.mn, q.shift) }
+    QT {
+        c,
+        h,
+        w,
+        d: chain::upadd(&low.d, &high.d, c, h, w, &q.mp, &q.mn, q.shift),
+    }
 }

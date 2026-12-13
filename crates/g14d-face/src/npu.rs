@@ -1120,21 +1120,57 @@ pub fn mlir_grouped(p: &Plan, group: usize) -> String {
     m
 }
 
-/// aiecc flags for chained designs: each stage switch becomes explicit writes plus a teardown of the previous stage,
-/// instead of a firmware PDI load and reset (SFace 6.96 → 4.67 ms, bit-exact; docs/face-unlock.md).
-pub const RECONFIG_FLAGS: &[&str] = &["--expand-load-pdis", "--reconfig-teardown"];
+pub use g14d_npu::ops::chain::RECONFIG_FLAGS;
 
 /// One layer per stage (`npu2_1col`).
 pub fn mlir(p: &Plan) -> String {
     mlir_grouped(p, 1)
 }
 
-/// The int8 kernel sources, written from the copies embedded in `g14d_npu::ops::int8` into `<dir>/src` (an
-/// installed setup binary must not depend on the source tree it was built from).
-pub fn kernel_dir(dir: &Path) -> Result<PathBuf, String> {
-    let src = dir.join("src");
-    g14d_npu::ops::int8::write_kernel_sources(&src).map_err(|e| format!("{}: {e}", src.display()))?;
-    Ok(src)
+/// The kernel objects of `layers`, for [`g14d_npu::ops::chain::cached_build`]. `G14D_NPU_KERNEL_DEFS` adds defines
+/// (research hook, e.g. `-DKERNEL_NOP` to time data movement alone; part of the cache key).
+pub fn objects(layers: &[Layer]) -> Vec<g14d_npu::ops::cache::Object> {
+    let more: Vec<String> = std::env::var("G14D_NPU_KERNEL_DEFS")
+        .map(|m| m.split_whitespace().map(String::from).collect())
+        .unwrap_or_default();
+    layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let (src, defs) = l.kernel(i);
+            g14d_npu::ops::cache::Object {
+                src: src.into(),
+                obj: format!("{}.o", l.symbol(i)),
+                defs: defs
+                    .split(' ')
+                    .map(String::from)
+                    .chain(more.iter().cloned())
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// Build (or take from the shared cache, `g14d_npu::ops::cache::root()`) and copy the ELF to `dir/design.elf`.
+pub fn build_into(
+    mlir: &str,
+    layers: &[Layer],
+    flags: &[&str],
+    dir: &Path,
+    tc: &Toolchain,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let elf = g14d_npu::ops::chain::cached_build(
+        mlir,
+        &objects(layers),
+        flags,
+        &g14d_npu::ops::cache::root(),
+        Some(tc),
+    )?;
+    let out = dir.join("design.elf");
+    std::fs::copy(&elf, &out).map_err(|e| format!("{}: {e}", out.display()))?;
+    std::fs::write(dir.join("design.mlir"), mlir).map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 /// Write the design into `dir`, compile each layer's kernel with Peano and the module with `aiecc` → `dir/design.elf`.
@@ -1149,7 +1185,6 @@ pub fn build_grouped(
     tc: &Toolchain,
     group: usize,
 ) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let text = match std::env::var("G14D_NPU_SPLIT")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -1157,33 +1192,7 @@ pub fn build_grouped(
         Some(k) => mlir_split(p, k),
         None => mlir_grouped(p, group),
     };
-    std::fs::write(dir.join("design.mlir"), text).map_err(|e| e.to_string())?;
-    let kdir = kernel_dir(dir)?;
-    let kdir = &kdir;
-    std::thread::scope(|s| {
-        let jobs: Vec<_> = p
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                s.spawn(move || {
-                    let (src, defs) = l.kernel(i);
-                    let mut extra: Vec<String> = defs.split(' ').map(String::from).collect();
-                    // research hook, e.g. G14D_NPU_KERNEL_DEFS=-DKERNEL_NOP to time data movement alone
-                    if let Ok(more) = std::env::var("G14D_NPU_KERNEL_DEFS") {
-                        extra.extend(more.split_whitespace().map(String::from));
-                    }
-                    tc.compile_kernel(
-                        &kdir.join(src),
-                        &dir.join(format!("{}.o", l.symbol(i))),
-                        &extra,
-                    )
-                })
-            })
-            .collect();
-        jobs.into_iter().try_for_each(|j| j.join().unwrap())
-    })?;
-    tc.build_full_elf_with(dir, "design.mlir", "design.elf", RECONFIG_FLAGS)
+    build_into(&text, &p.layers, RECONFIG_FLAGS, dir, tc)
 }
 
 /// YuNet plan. Tensor 0 (the im2col input) is `in`; the three head tensors are packed into `out` (at

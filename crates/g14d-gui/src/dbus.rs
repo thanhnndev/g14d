@@ -103,6 +103,103 @@ pub trait Slash {
     fn brightness(&self) -> zbus::Result<u8>;
     #[zbus(property)]
     fn set_brightness(&self, v: u8) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn mode(&self) -> zbus::Result<u8>;
+    #[zbus(property)]
+    fn set_mode(&self, v: u8) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn interval(&self) -> zbus::Result<u8>;
+    #[zbus(property)]
+    fn set_interval(&self, v: u8) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn show_on_boot(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_show_on_boot(&self, v: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn show_on_shutdown(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_show_on_shutdown(&self, v: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn show_on_sleep(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_show_on_sleep(&self, v: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn show_on_battery(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_show_on_battery(&self, v: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn show_on_lid_closed(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_show_on_lid_closed(&self, v: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn show_battery_warning(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_show_battery_warning(&self, v: bool) -> zbus::Result<()>;
+}
+
+/// Slash animations: asusd's numeric Mode and asusctl's name (read back from `asusctl slash set --mode` on the
+/// GA403WM).
+pub const SLASH_MODES: [(u8, &str); 16] = [
+    (6, "Static"),
+    (16, "Bounce"),
+    (18, "Slash"),
+    (19, "Loading"),
+    (29, "BitStream"),
+    (26, "Transmission"),
+    (25, "Flow"),
+    (37, "Flux"),
+    (36, "Phantom"),
+    (38, "Spectrum"),
+    (50, "Hazard"),
+    (51, "Interfacing"),
+    (52, "Ramp"),
+    (66, "GameOver"),
+    (67, "Start"),
+    (68, "Buzzer"),
+];
+
+pub fn slash_mode_name(mode: u8) -> String {
+    SLASH_MODES
+        .iter()
+        .find(|m| m.0 == mode)
+        .map_or_else(|| format!("Mode {mode}"), |m| m.1.to_string())
+}
+
+/// When the Slash bar plays on its own, in [`Slash::show`] order.
+pub const SLASH_SHOW: [&str; 6] = [
+    "Boot",
+    "Shutdown",
+    "Sleep",
+    "On battery",
+    "Lid closed",
+    "Low battery warning",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slash {
+    pub enabled: bool,
+    pub brightness: u8,
+    pub mode: u8,
+    /// 0–5, pause between repeats of the animation.
+    pub interval: u8,
+    pub show: [bool; 6],
+}
+
+async fn load_slash(s: &SlashProxy<'_>) -> zbus::Result<Slash> {
+    Ok(Slash {
+        enabled: s.enabled().await?,
+        brightness: s.brightness().await?,
+        mode: s.mode().await?,
+        interval: s.interval().await?,
+        show: [
+            s.show_on_boot().await?,
+            s.show_on_shutdown().await?,
+            s.show_on_sleep().await?,
+            s.show_on_battery().await?,
+            s.show_on_lid_closed().await?,
+            s.show_battery_warning().await?,
+        ],
+    })
 }
 
 #[proxy(
@@ -205,7 +302,7 @@ pub struct Aura {
     pub brightness: u32,
     pub data: LedModeData,
     pub modes: Vec<u32>,
-    pub slash: Option<(bool, u8)>,
+    pub slash: Option<Slash>,
 }
 
 /// Everything the settings window shows from asusd.
@@ -352,10 +449,7 @@ pub async fn load_asus(conn: Connection) -> Result<Asus, String> {
                 .build()
                 .await
                 .map_err(err)?;
-            let slash = match (s.enabled().await, s.brightness().await) {
-                (Ok(e), Ok(b)) => Some((e, b)),
-                _ => None,
-            };
+            let slash = load_slash(&s).await.ok();
             Some(Aura {
                 brightness: a.brightness().await.map_err(err)?,
                 data: a.led_mode_data().await.map_err(err)?,
@@ -421,7 +515,19 @@ pub enum Write {
     AuraMode(String, LedModeData),
     SlashEnabled(String, bool),
     SlashBrightness(String, u8),
+    SlashMode(String, u8),
+    SlashInterval(String, u8),
+    /// Index into [`SLASH_SHOW`].
+    SlashShow(String, usize, bool),
     SpeakerPreset(String),
+}
+
+async fn slash(sys: &Connection, path: String) -> Result<SlashProxy<'_>, String> {
+    SlashProxy::builder(sys)
+        .path(path)
+        .build()
+        .await
+        .map_err(err)
 }
 
 pub async fn apply(buses: Buses, w: Write) -> Result<(), String> {
@@ -474,6 +580,19 @@ pub async fn apply(buses: Buses, w: Write) -> Result<(), String> {
                 .await
                 .map_err(err)?;
             px.set_brightness(v).await
+        }
+        Write::SlashMode(path, v) => slash(sys, path).await?.set_mode(v).await,
+        Write::SlashInterval(path, v) => slash(sys, path).await?.set_interval(v.min(5)).await,
+        Write::SlashShow(path, i, v) => {
+            let px = slash(sys, path).await?;
+            match i {
+                0 => px.set_show_on_boot(v).await,
+                1 => px.set_show_on_shutdown(v).await,
+                2 => px.set_show_on_sleep(v).await,
+                3 => px.set_show_on_battery(v).await,
+                4 => px.set_show_on_lid_closed(v).await,
+                _ => px.set_show_battery_warning(v).await,
+            }
         }
         Write::AuraMode(path, d) => {
             let px = AuraProxy::builder(sys)

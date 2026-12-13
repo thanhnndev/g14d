@@ -7,9 +7,9 @@ local G14D_SINK = "g14d.speaker.input"
 
 -- Options for `choices`: a label, the value sent to g14d-shell, an optional glyph.
 local PROFILES = {
-	{ label = "Quiet", value = "quiet", glyph = "leaf" },
-	{ label = "Balanced", value = "balanced", glyph = "scale" },
-	{ label = "Performance", value = "performance", glyph = "rocket" },
+	{ label = "Quiet", value = "quiet" },
+	{ label = "Balanced", value = "balanced" },
+	{ label = "Performance", value = "performance" },
 }
 local KEYBOARD = {
 	{ label = "Off", value = "0" },
@@ -17,6 +17,11 @@ local KEYBOARD = {
 	{ label = "Med", value = "2" },
 	{ label = "High", value = "3" },
 }
+
+local INTERVALS = {}
+for i = 0, 5 do
+	table.insert(INTERVALS, { label = tostring(i), value = tostring(i) })
+end
 
 local state = nil
 local lastError = nil
@@ -59,14 +64,6 @@ local function find(list, pred)
 	return nil, nil
 end
 
--- 0-based index of the option with this value, for ui.segmented.
-local function selectedOf(options, value)
-	local _, i = find(options, function(o)
-		return o.value == value
-	end)
-	return i and (i - 1) or -1
-end
-
 local function defaultDevice(s, kind)
 	local current = s["default_" .. kind]
 	return (find(s[kind .. "s"], function(d)
@@ -106,7 +103,9 @@ local function muted(text)
 	return ui.label({ text = text, fontSize = 12, color = "on_surface_variant" })
 end
 
-local function card(glyph, title, right, children)
+-- A card: icon, title, optional right-hand element, then the body. `grow` lets the last card of a column take
+-- the leftover height, so both columns end on one line.
+local function card(glyph, title, right, children, grow)
 	local head = ui.row({ gap = 8, align = "center" }, {
 		ui.glyph({ name = glyph, size = 16, color = "primary" }),
 		ui.label({ text = title, fontSize = 13, fontWeight = "medium" }),
@@ -117,7 +116,7 @@ local function card(glyph, title, right, children)
 	for _, c in ipairs(children) do
 		table.insert(body, c)
 	end
-	return ui.column({ fill = "surface_container", radius = 14, padding = 12, gap = 10 }, body)
+	return ui.column({ fill = "surface_container", radius = 14, padding = 12, gap = 10, flexGrow = grow and 1 or 0 }, body)
 end
 
 -- Device picker, volume slider with a mute button.
@@ -194,7 +193,7 @@ local function deviceControls(s, kind)
 end
 
 -- Segmented control made of buttons, so it fills the card (ui.segmented keeps its natural width).
-local function choices(options, selected, onPick)
+local function choices(options, selected, onPick, grow)
 	local buttons = {}
 	for _, o in ipairs(options) do
 		local on = o.value == selected
@@ -212,24 +211,34 @@ local function choices(options, selected, onPick)
 			end,
 		}))
 	end
-	return ui.row({ gap = 2, padding = 3, radius = 12, fill = "surface_container_high" }, buttons)
+	return ui.row({ gap = 2, padding = 3, radius = 12, fill = "surface_container_high", flexGrow = grow and 1 or 0 }, buttons)
 end
 
 -- Sections ------------------------------------------------------------------------------------------------
 
+local function capital(word)
+	return string.upper(string.sub(word, 1, 1)) .. string.sub(word, 2)
+end
+
+-- Battery level and what the charger is doing, so the charge limit below makes sense at a glance.
 local function header(s)
-	local battery = ""
-	local glyph = "plug"
+	local status, glyph = "", "plug"
 	if s and s.battery and s.battery ~= "" then
-		battery = s.battery .. " %"
-		glyph = s.on_battery == "true" and "battery-2" or "battery-charging"
+		local pct, limit = tonumber(s.battery) or 0, tonumber(s.charge_limit or "") or 100
+		if s.on_battery == "true" then
+			status, glyph = s.battery .. " % · on battery", "battery-2"
+		elseif pct >= limit - 1 then
+			status, glyph = s.battery .. " % · plugged in, held at the " .. limit .. " % limit", "plug"
+		else
+			status, glyph = s.battery .. " % · charging to " .. limit .. " %", "battery-charging"
+		end
 	end
 	return ui.row({ gap = 8, align = "center", paddingH = 4 }, {
 		ui.glyph({ name = "device-laptop", size = 18, color = "primary" }),
 		ui.label({ text = "Zephyrus G14", fontSize = 15, fontWeight = "semibold" }),
 		ui.spacer({}),
 		ui.glyph({ name = glyph, size = 14, color = "on_surface_variant" }),
-		muted(battery),
+		muted(status),
 		ui.button({
 			glyph = "settings",
 			variant = "ghost",
@@ -244,23 +253,100 @@ local function header(s)
 end
 
 local function performance(s)
-	local other = s.on_battery == "true" and s.profile_ac or s.profile_battery
-	local note = (s.on_battery == "true" and "On battery" or "Plugged in")
-	if other and other ~= "" and other ~= s.profile then
-		local name = string.upper(string.sub(other, 1, 1)) .. string.sub(other, 2)
-		note = note .. " · " .. name .. (s.on_battery == "true" and " plugged in" or " on battery")
-	end
+	-- The profile applies to the power source in use; show what the other one will get.
+	local onBattery = s.on_battery == "true"
+	local other = onBattery and s.profile_ac or s.profile_battery
+	local note = other and other ~= "" and ((onBattery and "Plugged in: " or "On battery: ") .. capital(other)) or ""
 	return card("gauge", "Performance", muted(note), {
 		choices(PROFILES, s.profile, function(value)
-				act(function(st)
-					st.profile = value
-				end, { "profile", value })
-			end),
+			act(function(st)
+				st.profile = value
+			end, { "profile", value })
+		end),
 	})
 end
 
+local GPU_MODES = {
+	{ label = "Hybrid", value = "hybrid" },
+	{ label = "Discrete", value = "discrete" },
+}
+
+local function gpu(s)
+	if s.gpu_mux == nil then
+		return nil
+	end
+	local active = s.gpu_active or s.gpu_mux
+	local summary = (active == "discrete" and "Discrete") or (s.dgpu == "off" and "Hybrid · RTX off") or "Hybrid · RTX on"
+	local children = {
+		choices(GPU_MODES, s.gpu_mux, function(value)
+			act(function(st)
+				st.gpu_mux = value
+			end, { "gpu-mode", value })
+		end),
+	}
+	if s.dgpu ~= nil then
+		local canToggle = active == "hybrid" and s.gpu_mux == "hybrid"
+		table.insert(children, ui.row({ gap = 8, align = "center" }, {
+			ui.column({ gap = 2, flexGrow = 1 }, {
+				ui.label({ text = "NVIDIA RTX", fontSize = 13 }),
+				muted(canToggle and "Off saves the most power" or "Always on in Discrete mode"),
+			}),
+			ui.toggle({
+				checked = s.dgpu ~= "off",
+				enabled = canToggle,
+				onChange = function(v)
+					local on = v == "true"
+					act(function(st)
+						st.dgpu = on and "on" or "off"
+					end, { "rtx", on and "on" or "off" })
+				end,
+			}),
+		}))
+	end
+	if s.gpu_mux ~= active then
+		table.insert(children, ui.label({
+			text = "Restart to switch to " .. capital(s.gpu_mux),
+			fontSize = 12,
+			color = "error",
+		}))
+	end
+	return card("cpu", "GPU", muted(summary), children)
+end
+
+local CHARGE = {
+	{ label = "60 %", value = "60" },
+	{ label = "80 %", value = "80" },
+	{ label = "100 %", value = "100" },
+}
+
+local function chargeLimit(s)
+	local limit = s.charge_limit or ""
+	local children = {
+		choices(CHARGE, limit, function(value)
+			act(function(st)
+				st.charge_limit = value
+			end, { "charge-limit", value })
+		end),
+	}
+	if limit ~= "" and not find(CHARGE, function(o)
+		return o.value == limit
+	end) then
+		table.insert(children, muted("Now " .. limit .. " %, set in the settings window"))
+	end
+	local once = ui.button({
+		text = "Full charge once",
+		variant = "ghost",
+		controlSize = "sm",
+		tooltip = "Charge to 100 % this time, then back to the limit",
+		onClick = function()
+			run({ "charge-once" })
+		end,
+	})
+	return card("battery-charging", "Charge limit", once, children, true)
+end
+
 -- Sound modes of the g14d speaker processing: a profile picker, then its options (IEQ, Custom toggles).
-local function soundModes(s)
+local function soundModes(s, enabled)
 	if s.speaker == nil then
 		return { muted("Sound modes: the g14d daemon isn't running.") }
 	end
@@ -282,6 +368,7 @@ local function soundModes(s)
 		ui.row({ gap = 8, align = "center" }, {
 			ui.label({ text = "Sound mode", fontSize = 13, flexGrow = 1 }),
 			ui.select({
+				enabled = enabled,
 				options = profiles,
 				selectedIndex = (pIndex or 1) - 1,
 				onChange = function(i, _text)
@@ -305,7 +392,7 @@ local function soundModes(s)
 				table.insert(options, { label = string.match(p.name, " · (.*)$") or "Default", value = p.id })
 			end
 		end
-		if #options > 1 then
+		if #options > 1 and enabled then
 			table.insert(out, choices(options, s.speaker, function(value)
 					act(function(st)
 						st.speaker = value
@@ -322,19 +409,20 @@ local function soundModes(s)
 	return out
 end
 
-local function sound(s)
+
+local function output(s)
 	local children = deviceControls(s, "output")
-	if s.default_output == G14D_SINK then
-		for _, c in ipairs(soundModes(s)) do
-			table.insert(children, c)
-		end
-	else
-		table.insert(children, muted("Sound modes apply to the laptop speakers."))
+	local speakers = s.default_output == G14D_SINK
+	for _, c in ipairs(soundModes(s, speakers)) do
+		table.insert(children, c)
 	end
-	return card("volume", "Sound", nil, children)
+	if not speakers then
+		table.insert(children, muted("Sound modes only apply to the laptop speakers"))
+	end
+	return card("volume", "Output", nil, children)
 end
 
-local function microphone(s)
+local function input(s)
 	local children = deviceControls(s, "input")
 	local noise = s.noise or ""
 	local installed = noise == "on" or noise == "off"
@@ -354,54 +442,94 @@ local function microphone(s)
 			end,
 		}),
 	}))
-	return card("microphone", "Microphone", nil, children)
+	return card("microphone", "Input", nil, children, true)
 end
 
-local function tile(glyph, title, value, detail)
-	return ui.column({ fill = "surface_container", radius = 14, padding = 12, gap = 4, flexGrow = 1 }, {
-		ui.row({ gap = 6, align = "center" }, {
-			ui.glyph({ name = glyph, size = 14, color = "primary" }),
-			muted(title),
-		}),
-		ui.label({ text = value, fontSize = 16, fontWeight = "semibold" }),
-		detail,
-	})
+local function rowLabel(text)
+	return ui.label({ text = text, fontSize = 13, minWidth = 72 })
 end
 
-local function tiles(s)
-	local gpu = s.gpu_mux == "discrete" and "Discrete" or "Hybrid"
-	return ui.row({ gap = 10 }, {
-		tile("cpu", "GPU", gpu, muted(s.dgpu == "off" and "RTX off" or "RTX on")),
-		tile(
-			"battery-charging",
-			"Charge limit",
-			(s.charge_limit or "?") .. " %",
-			ui.button({
-				text = "Full charge once",
-				variant = "ghost",
-				controlSize = "sm",
-				fontSize = 12,
-				contentAlign = "start",
-				tooltip = "Charge to 100 % this time, then back to the limit",
-				onClick = function()
-					run({ "charge-once" })
-				end,
-			})
-		),
-	})
-end
-
-local function keyboard(s)
-	if s.keyboard == nil then
-		return nil
-	end
-	return card("keyboard", "Keyboard light", nil, {
-		choices(KEYBOARD, s.keyboard, function(value)
+-- Keyboard brightness and the Slash bar. When Slash plays on its own (boot, sleep…) is in the settings window.
+local function lighting(s)
+	local children = {}
+	if s.keyboard ~= nil then
+		table.insert(children, ui.row({ gap = 10, align = "center" }, {
+			rowLabel("Keyboard"),
+			choices(KEYBOARD, s.keyboard, function(value)
 				act(function(st)
 					st.keyboard = value
 				end, { "keyboard", value })
-			end),
-	})
+			end, true),
+		}))
+	end
+	if s.slash ~= nil then
+		local modes = {}
+		for name in string.gmatch(s.slash_modes or "", "[^,]+") do
+			table.insert(modes, name)
+		end
+		local _, modeIndex = find(modes, function(m)
+			return m == s.slash_mode
+		end)
+		local on = s.slash == "on"
+		local raw = tonumber(s.slash_brightness or "") or 0
+		local bright = (dragging and dragging.kind == "slash") and dragging.value or math.floor(raw * 100 / 255 + 0.5)
+		table.insert(children, ui.row({ gap = 10, align = "center" }, {
+			rowLabel("Slash"),
+			ui.toggle({
+				checked = on,
+				onChange = function(v)
+					local value = v == "true" and "on" or "off"
+					act(function(st)
+						st.slash = value
+					end, { "slash", value })
+				end,
+			}),
+			ui.select({
+				options = modes,
+				selectedIndex = (modeIndex or 1) - 1,
+				onChange = function(i, _text)
+					local name = modes[tonumber(i) + 1]
+					if name then
+						act(function(st)
+							st.slash_mode = name
+						end, { "slash-mode", name })
+					end
+				end,
+			}),
+			ui.glyph({ name = "sun-low", size = 14, color = "on_surface_variant" }),
+			ui.slider({
+				min = 0,
+				max = 100,
+				step = 1,
+				value = bright,
+				flexGrow = 1,
+				onChange = function(v)
+					dragging = { kind = "slash", value = tonumber(v) or bright }
+					render()
+				end,
+				onDragEnd = function(v)
+					local pct = tonumber(v) or (dragging and dragging.value) or bright
+					dragging = nil
+					local value = tostring(math.floor(pct * 255 / 100 + 0.5))
+					act(function(st)
+						st.slash_brightness = value
+					end, { "slash-brightness", value })
+				end,
+			}),
+			ui.label({ text = "Interval", fontSize = 12, color = "on_surface_variant", tooltip = "Pause between repeats" }),
+			ui.row({ width = 200 }, {
+				choices(INTERVALS, s.slash_interval, function(value)
+					act(function(st)
+						st.slash_interval = value
+					end, { "slash-interval", value })
+				end),
+			}),
+		}))
+	end
+	if #children == 0 then
+		return nil
+	end
+	return card("bulb", "Lighting", muted("When Slash plays on its own: in settings"), children)
 end
 
 function render()
@@ -412,13 +540,20 @@ function render()
 	elseif s.asusd_error then
 		table.insert(children, card("alert-triangle", "asusd", nil, { muted(s.asusd_error) }))
 	else
-		table.insert(children, performance(s))
-		table.insert(children, sound(s))
-		table.insert(children, microphone(s))
-		table.insert(children, tiles(s))
-		local kb = keyboard(s)
-		if kb then
-			table.insert(children, kb)
+		-- Power on the left, sound on the right; both columns end level, lighting runs underneath.
+		local left = { performance(s) }
+		local g = gpu(s)
+		if g then
+			table.insert(left, g)
+		end
+		table.insert(left, chargeLimit(s))
+		table.insert(children, ui.row({ gap = 10, align = "stretch" }, {
+			ui.column({ gap = 10, flexGrow = 1, minWidth = 0, align = "stretch" }, left),
+			ui.column({ gap = 10, flexGrow = 1, minWidth = 0, align = "stretch" }, { output(s), input(s) }),
+		}))
+		local light = lighting(s)
+		if light then
+			table.insert(children, light)
 		end
 	end
 	if lastError then

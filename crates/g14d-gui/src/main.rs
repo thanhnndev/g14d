@@ -24,7 +24,7 @@ use g14d_gui::mic::{self, MicState, MicWrite};
 
 use dbus::{Asus, Buses, FanCurve, Power, Profile, SpeakerState, Write};
 use iced::widget::{
-    Canvas, Column, column, container, row, scrollable, slider, space, text, toggler,
+    Canvas, Column, column, container, pick_list, row, scrollable, slider, space, text, toggler,
 };
 use iced::{Element, Fill, Length, Size, Subscription, Task, Theme, time, window};
 
@@ -943,25 +943,75 @@ impl App {
             .spacing(10),
         );
         let mut page = column![brightness, effect].spacing(12);
-        if let Some((enabled, bright)) = aura.slash {
+        if let Some(sl) = aura.slash {
             let path = aura.path.clone();
-            let value = self.slash_drag.unwrap_or(bright);
+            let value = self.slash_drag.unwrap_or(sl.brightness);
+            let names: Vec<String> = dbus::SLASH_MODES.iter().map(|m| m.1.to_string()).collect();
+            let p = path.clone();
+            let mode = pick_list(
+                names,
+                Some(dbus::slash_mode_name(sl.mode)),
+                move |name: String| {
+                    let v = dbus::SLASH_MODES
+                        .iter()
+                        .find(|m| m.1 == name)
+                        .map_or(sl.mode, |m| m.0);
+                    Message::Write(Write::SlashMode(p.clone(), v), Reload::Asus)
+                },
+            )
+            .text_size(13);
+            let p = path.clone();
+            let interval = ui::segmented(
+                (0..=5u8).map(|v| (v, v.to_string())),
+                Some(sl.interval),
+                move |v| Message::Write(Write::SlashInterval(p.clone(), v), Reload::Asus),
+            );
+            let p = path.clone();
+            let show = row(dbus::SLASH_SHOW.iter().enumerate().map(|(i, name)| {
+                let p = p.clone();
+                toggler(sl.show[i])
+                    .label(*name)
+                    .text_size(12)
+                    .on_toggle(move |on| {
+                        Message::Write(Write::SlashShow(p.clone(), i, on), Reload::Asus)
+                    })
+                    .into()
+            }))
+            .spacing(18)
+            .wrap();
+            let p = path.clone();
             page = page.push(ui::section(
                 "Slash light bar",
-                Some(ui::note("Not confirmed on GA403WM").into()),
-                row![
-                    toggler(enabled)
-                        .label("On")
-                        .text_size(13)
-                        .on_toggle(move |on| {
-                            Message::Write(Write::SlashEnabled(path.clone(), on), Reload::Asus)
-                        }),
-                    space::horizontal().width(24),
-                    text("Brightness").size(13),
-                    slider(0..=255u8, value, Message::SlashDrag).on_release(Message::SlashRelease),
+                None,
+                column![
+                    row![
+                        toggler(sl.enabled)
+                            .label("On")
+                            .text_size(13)
+                            .on_toggle(move |on| {
+                                Message::Write(Write::SlashEnabled(p.clone(), on), Reload::Asus)
+                            }),
+                        space::horizontal().width(24),
+                        text("Animation").size(13),
+                        mode,
+                    ]
+                    .spacing(12)
+                    .align_y(iced::Center),
+                    row![
+                        text("Brightness").size(13).width(90),
+                        slider(0..=255u8, value, Message::SlashDrag)
+                            .on_release(Message::SlashRelease),
+                    ]
+                    .spacing(12)
+                    .align_y(iced::Center),
+                    row![text("Interval").size(13).width(90), interval]
+                        .spacing(12)
+                        .align_y(iced::Center),
+                    ui::note("Pause between repeats of the animation."),
+                    ui::label("Also play it on its own at"),
+                    show,
                 ]
-                .spacing(12)
-                .align_y(iced::Center),
+                .spacing(12),
             ));
         }
         page.into()

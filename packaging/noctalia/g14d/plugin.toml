@@ -32,9 +32,9 @@ entry = "widget.luau"
 [[panel]]
 id = "panel"
 entry = "panel.luau"
-width = 400
+width = 760
 height = "content"
-max_height = 820
+max_height = 760
 placement = "attached"
 open_near_click = true
 keyboard_focus = "on_demand"

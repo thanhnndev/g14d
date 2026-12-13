@@ -6,6 +6,10 @@
 //!   g14d-shell set speaker <preset id>
 //!   g14d-shell set keyboard <0-3>
 //!   g14d-shell set charge-once
+//!   g14d-shell set charge-limit <20-100>
+//!   g14d-shell set gpu-mode <hybrid|discrete>    (after a reboot)
+//!   g14d-shell set rtx <on|off>
+//!   g14d-shell set slash <on|off> | slash-mode <name> | slash-brightness <0-255> | slash-interval <0-5>
 //!   g14d-shell set output|input <device name>
 //!   g14d-shell set volume|mic-volume <0-150>
 //!   g14d-shell set mute|mic-mute|noise <on|off>
@@ -45,6 +49,28 @@ fn kv(out: &mut String, k: &str, v: impl AsRef<str>) {
     out.push('\n');
 }
 
+/// The GPU mode in effect since boot: which driver owns the connected internal panel. asusd reports the mode set
+/// for the next boot, so the two differ until a restart.
+fn active_mux() -> Option<&'static str> {
+    for entry in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.contains("-eDP-") {
+            continue;
+        }
+        let status = std::fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+        if status.trim() != "connected" {
+            continue;
+        }
+        let card = name.split('-').next()?;
+        let driver = std::fs::read_link(format!("/sys/class/drm/{card}/device/driver")).ok()?;
+        return match driver.file_name()?.to_str()? {
+            "nvidia" | "nouveau" => Some("discrete"),
+            _ => Some("hybrid"),
+        };
+    }
+    None
+}
+
 async fn render(buses: &Buses) -> String {
     let mut out = String::new();
     let power = dbus::read_power();
@@ -76,11 +102,22 @@ async fn render(buses: &Buses) -> String {
                     if m.value == 0 { "discrete" } else { "hybrid" },
                 );
             }
+            if let Some(active) = active_mux() {
+                kv(&mut out, "gpu_active", active);
+            }
             if let Some(d) = a.attr("dgpu_disable") {
                 kv(&mut out, "dgpu", if d.value == 1 { "off" } else { "on" });
             }
             if let Some(aura) = &a.aura {
                 kv(&mut out, "keyboard", aura.brightness.to_string());
+                if let Some(sl) = aura.slash {
+                    kv(&mut out, "slash", if sl.enabled { "on" } else { "off" });
+                    kv(&mut out, "slash_brightness", sl.brightness.to_string());
+                    kv(&mut out, "slash_mode", dbus::slash_mode_name(sl.mode));
+                    kv(&mut out, "slash_interval", sl.interval.to_string());
+                    let names: Vec<&str> = dbus::SLASH_MODES.iter().map(|m| m.1).collect();
+                    kv(&mut out, "slash_modes", names.join(","));
+                }
             }
         }
         Err(e) => kv(&mut out, "asusd_error", e),
@@ -227,6 +264,13 @@ fn percent(v: &str) -> Result<u32, String> {
         .map_err(|_| format!("bad volume `{v}`"))
 }
 
+fn aura_path(buses: &Buses) -> Result<String, String> {
+    Ok(zbus::block_on(dbus::load_asus(buses.system.clone()))?
+        .aura
+        .ok_or("no keyboard lighting")?
+        .path)
+}
+
 fn set(buses: Buses, what: &str, value: Option<&str>) -> Result<(), String> {
     let sound = match (what, value) {
         ("output", Some(v)) => Some(AudioWrite::Output(v.into())),
@@ -252,6 +296,23 @@ fn set(buses: Buses, what: &str, value: Option<&str>) -> Result<(), String> {
             Write::ProfileNow(p, dbus::read_power().on_ac == Some(false))
         }
         ("speaker", Some(id)) => Write::SpeakerPreset(id.to_string()),
+        ("slash", Some(v)) => Write::SlashEnabled(aura_path(&buses)?, on_off(v)?),
+        ("slash-brightness", Some(v)) => Write::SlashBrightness(
+            aura_path(&buses)?,
+            v.parse().map_err(|_| format!("bad brightness `{v}`"))?,
+        ),
+        ("slash-mode", Some(v)) => {
+            let mode = dbus::SLASH_MODES
+                .iter()
+                .find(|m| m.1.eq_ignore_ascii_case(v))
+                .ok_or_else(|| format!("unknown animation `{v}`"))?
+                .0;
+            Write::SlashMode(aura_path(&buses)?, mode)
+        }
+        ("slash-interval", Some(v)) => Write::SlashInterval(
+            aura_path(&buses)?,
+            v.parse().map_err(|_| format!("bad interval `{v}`"))?,
+        ),
         ("keyboard", Some(v)) => {
             let level: u32 = v.parse().map_err(|_| format!("bad level `{v}`"))?;
             let path = zbus::block_on(dbus::load_asus(buses.system.clone()))?
@@ -261,13 +322,27 @@ fn set(buses: Buses, what: &str, value: Option<&str>) -> Result<(), String> {
             Write::AuraBrightness(path, level.min(3))
         }
         ("charge-once", None) => Write::FullChargeOnce,
+        ("gpu-mode", Some(v)) => Write::Attr(
+            "gpu_mux_mode".into(),
+            match v {
+                "hybrid" => 1,
+                "discrete" => 0,
+                _ => return Err(format!("unknown GPU mode `{v}`")),
+            },
+        ),
+        ("rtx", Some(v)) => Write::Attr("dgpu_disable".into(), i32::from(!on_off(v)?)),
+        ("charge-limit", Some(v)) => {
+            let pct: u8 = v.parse().map_err(|_| format!("bad charge limit `{v}`"))?;
+            Write::ChargeLimit(pct.clamp(20, 100))
+        }
         _ => return Err(format!("unknown setting `{what}`")),
     };
     zbus::block_on(dbus::apply(buses, w))
 }
 
 const USAGE: &str = "usage: g14d-shell state | watch | set profile <quiet|balanced|performance> | \
-set speaker <id> | set keyboard <0-3> | set charge-once | set output|input <device> | \
+set speaker <id> | set keyboard <0-3> | set charge-once | set charge-limit <20-100> | set gpu-mode <hybrid|discrete> | set rtx <on|off> | set slash <on|off> | set slash-mode <name> | set slash-brightness <0-255> | \
+set slash-interval <0-5> | set output|input <device> | \
 set volume|mic-volume <0-150> | set mute|mic-mute|noise <on|off>";
 
 fn main() -> ExitCode {

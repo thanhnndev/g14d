@@ -3,7 +3,8 @@
 //! [`crate::mlir`]. Mic (DPDFNet2, bf16) and face (int8 convs) both build on it. Interface: see
 //! `docs/npu-architecture.md` and the review notes; this module grows op by op, each tested on the NPU.
 pub mod gru;
-pub mod single;
+pub mod linear;
+pub mod worker;
 
 use std::path::PathBuf;
 

@@ -27,30 +27,20 @@ fn sig(x: f32) -> f32 {
 }
 
 impl GruStream {
-    /// Floats in the per-step input buffer: a flags word, 15 pad, then x.
-    pub fn in_len(&self) -> usize {
-        16 + self.n_in
-    }
-    pub fn out_len(&self) -> usize {
-        self.h
-    }
-    /// Kernel source and defines; `sym` prefixes the three entry points (`sym_begin`, `sym_chunk`, `sym_end`).
-    pub fn kernel(&self, sym: &str, ch: usize) -> (&'static str, Vec<String>) {
+    /// Arguments of `g14d_gru_begin` after the arena: ctx, x (bf16[in]), hs (f32[h] state), hb (bf16[h] copy of the
+    /// new h, or -1), work (f32[12h]), z (bf16[in + h]), then the sizes and gate order.
+    pub fn begin_args(&self, ctx: usize, x: usize, hs: usize, hb: Option<usize>, work: usize, z: usize) -> Vec<i64> {
         assert!(self.n_in.is_multiple_of(64) && self.h.is_multiple_of(64), "GRU sizes must be multiples of 64");
         let o = match self.order {
             GateOrder::Torch => 0,
             GateOrder::Onnx => 1,
         };
-        (
-            "gru_stream_bf16.cc",
-            vec![
-                format!("-DGRU_SYM={sym}"),
-                format!("-DGRU_IN={}", self.n_in),
-                format!("-DGRU_H={}", self.h),
-                format!("-DGRU_ORDER={o}"),
-                format!("-DGRU_CH={ch}"),
-            ],
-        )
+        let hb = hb.map_or(-1, |v| v as i64);
+        vec![ctx as i64, x as i64, hs as i64, hb, work as i64, z as i64, self.n_in as i64, self.h as i64, o]
+    }
+    pub const CTX: usize = 320;
+    pub fn work_bytes(&self) -> usize {
+        48 * self.h
     }
     /// The weight stream (bf16 slots), padded to whole chunks of `ch`.
     pub fn stream(&self, ch: usize) -> Vec<u16> {

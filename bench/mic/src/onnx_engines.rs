@@ -286,3 +286,57 @@ impl Hop16 for Dtln {
         }
     }
 }
+
+/// DTLN in plain Rust f32 from the ONNX weights (no ONNX Runtime): the reference the NPU build is checked against.
+pub struct DtlnRs(crate::dtln::Cpu);
+impl DtlnRs {
+    pub fn new() -> Self {
+        DtlnRs(crate::dtln::Cpu::new(
+            crate::dtln::Weights::load(&crate::onnx::models_dir().join("dtln")).unwrap(),
+        ))
+    }
+}
+impl Hop16 for DtlnRs {
+    fn hop(&self) -> usize {
+        128
+    }
+    fn latency16(&self) -> usize {
+        384
+    }
+    fn run(&mut self, inp: &[f32], out: &mut [f32]) {
+        self.0.hop(inp, out)
+    }
+    fn reset(&mut self) {
+        self.0.reset()
+    }
+}
+
+/// The whole DTLN hop on the XDNA2 NPU, one dispatch per hop (bench/npu `build-dtln` makes the xclbin).
+pub struct DtlnNpu(crate::dtln::Npu);
+// XRT handles are used from one thread at a time; the engine only moves between threads, never shares.
+unsafe impl Send for DtlnNpu {}
+impl DtlnNpu {
+    pub fn new() -> Self {
+        let d = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../npu/data/dtln"));
+        DtlnNpu(
+            crate::dtln::Npu::open(&d)
+                .unwrap_or_else(|e| panic!("dtln-npu: {e} (run bench/npu build-dtln)")),
+        )
+    }
+}
+impl Hop16 for DtlnNpu {
+    fn hop(&self) -> usize {
+        128
+    }
+    fn latency16(&self) -> usize {
+        384
+    }
+    fn run(&mut self, inp: &[f32], out: &mut [f32]) {
+        self.0
+            .hop(inp, out)
+            .unwrap_or_else(|e| panic!("dtln-npu: {e}"))
+    }
+    fn reset(&mut self) {
+        self.0.reset()
+    }
+}

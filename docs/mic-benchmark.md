@@ -161,6 +161,27 @@ offline. The runtime library itself is chosen with `ORT_DYLIB_PATH`:
 - For shipping (or to reproduce on a clean machine): Arch `extra/onnxruntime-cpu` 1.29 (MIT, 6.97 MiB download, 25.6 MiB
   installed, plus `cpuinfo` 0.1 MiB) is a system install and the user's call; or `ort`'s own `download-binaries`.
 
+## DTLN on the NPU (tested 2026-12-13)
+
+DTLN now also runs whole on the NPU, from our own kernel, built and run from Rust (details and design:
+[npu-rust.md](npu-rust.md)). Three new `bench/mic` engines and two subcommands:
+
+- `dtln-rs`: DTLN in plain Rust f32 from the ONNX weights, no ONNX Runtime. It equals `dtln` (ORT) at 124 dB SNR. This is
+  a reference, not a fast path (naive mat-vec, ~0.9× real time).
+- `dtln-npu`: the whole hop on the NPU. It differs from `dtln` by 48.4 dB SNR with the same DNSMOS and the same 32 ms latency.
+- `dtln-cmp [--in x.wav]`: the three DTLN engines on one input (SNR vs ORT, DNSMOS).
+- `pace [--engines a,b]`: each engine live-paced (one 10 ms frame every 10 ms), CPU of the whole process:
+
+| engine | CPU % of one core, live-paced | call p50 / p99 / max |
+|---|---|---|
+| rnnoise | 1.79 | 0.16 / 0.37 / 2.5 ms |
+| webrtc-ns-moderate | 0.84 | 0.07 / 0.12 / 0.13 ms |
+| gtcrn (ORT) | 10.4 | 1.2 / 2.8 / 6.5 ms |
+| dtln (ORT) | 6.5–7.1 | 0.69 / 1.4 / 1.9 ms |
+| **dtln-npu** | **1.2–1.9** | 0.83 / 2.1 / 3.1 ms (synchronous here; the node will run it one hop behind) |
+
+Live-paced CPU is higher than the back-to-back figures above because an idle CPU clocks down.
+
 ## Will they run on the NPU? (from the ops and AMD's docs; not tested)
 
 Not answered by a run yet: that needs the Ryzen AI SDK's Vitis AI EP ([npu-onnx.md](npu-onnx.md)). What can be said now,

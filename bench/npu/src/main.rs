@@ -2,6 +2,9 @@
 //! Artifacts: AMD's `xrt_smi_strx.a` (xrt-smi validate archive), extracted into `data/strx/`
 //! (git-ignored). See docs/npu-rust.md.
 #![allow(clippy::chunks_exact_to_as_chunks)]
+#[allow(dead_code)] // reset() is used by bench/mic, which shares this file
+mod dtln;
+mod onnx_pb;
 mod xrt;
 
 use std::path::PathBuf;
@@ -172,171 +175,10 @@ fn sanity(iters: usize) -> Result<(), String> {
 
 /// IRON-built artifacts (xclbin + insts.bin, kernel `MLIR_AIE`): args are
 /// (opcode 3, instruction bo, instruction words, buffers...), buffers in the kernel's arg groups.
-pub struct Iron {
-    pub npu: Npu,
-    pub instr: xrt::Bo,
-    pub n_instr: u32,
-}
-
-impl Iron {
-    pub fn open(xclbin: &std::path::Path, insts: &std::path::Path) -> Result<Iron, String> {
-        let npu = Npu::open_xclbin(xclbin, "MLIR_AIE")?;
-        let words = std::fs::read(insts).map_err(|e| e.to_string())?;
-        let mut instr = npu.bo_group(words.len(), 1, true)?;
-        instr.as_mut_slice().copy_from_slice(&words);
-        instr.sync_to_device()?;
-        Ok(Iron {
-            npu,
-            instr,
-            n_instr: (words.len() / 4) as u32,
-        })
-    }
-    /// A run with opcode, instructions and the given buffers at args 3.. already set.
-    pub fn run(&self, bufs: &[&xrt::Bo]) -> Result<xrt::Run, String> {
-        let r = self.npu.run()?;
-        r.set_u32(0, 3)?;
-        r.set_bo(1, &self.instr)?;
-        r.set_u32(2, self.n_instr)?;
-        for (i, b) in bufs.iter().enumerate() {
-            r.set_bo(3 + i as i32, b)?;
-        }
-        Ok(r)
-    }
-}
-
-fn iron_dir() -> PathBuf {
-    concat!(env!("CARGO_MANIFEST_DIR"), "/data/iron").into()
-}
-
-/// IRON `matrix_vector` (M = K = 288, int16 in, int32 out) built for npu2, run from Rust.
-fn mv(iters: usize, period_us: u64) -> Result<(), String> {
-    const M: usize = 288;
-    const K: usize = 288;
-    let d = iron_dir();
-    let t0 = Instant::now();
-    let ir = Iron::open(&d.join("mv_288.xclbin"), &d.join("mv_288_insts.bin"))?;
-    let open_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let mut seed = 1u64;
-    let mut rnd = || {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((seed >> 33) % 2000) as i16 - 1000
-    };
-    let a: Vec<i16> = (0..M * K).map(|_| rnd()).collect();
-    let b: Vec<i16> = (0..K).map(|_| rnd()).collect();
-    let want: Vec<i32> = (0..M)
-        .map(|r| {
-            (0..K)
-                .map(|c| a[r * K + c] as i64 * b[c] as i64)
-                .sum::<i64>() as i32
-        })
-        .collect();
-    let mut ba = ir.npu.bo_group(M * K * 2, 3, false)?;
-    let mut bb = ir.npu.bo_group(K * 2, 4, false)?;
-    let mut bc = ir.npu.bo_group(M * 4, 5, false)?;
-    let le = |v: &[i16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-    ba.as_mut_slice().copy_from_slice(&le(&a));
-    bb.as_mut_slice().copy_from_slice(&le(&b));
-    ba.sync_to_device()?;
-    bb.sync_to_device()?;
-    let run = ir.run(&[&ba, &bb, &bc])?;
-    let mut t = Vec::with_capacity(iters);
-    let mut ok = 0;
-    let start = Instant::now();
-    for i in 0..iters {
-        if period_us > 0 {
-            let due = start + std::time::Duration::from_micros(period_us * i as u64);
-            if let Some(dl) = due.checked_duration_since(Instant::now()) {
-                std::thread::sleep(dl);
-            }
-        }
-        bc.as_mut_slice().fill(0);
-        bc.sync_to_device()?;
-        let s = Instant::now();
-        let st = run.exec(1000)?;
-        t.push(s.elapsed().as_secs_f64() * 1e6);
-        if st != COMPLETED {
-            return Err(format!("mv state {st}"));
-        }
-        bc.sync_from_device()?;
-        let got: Vec<i32> = bc
-            .as_mut_slice()
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        if got == want {
-            ok += 1;
-        }
-    }
-    println!("open (xclbin + hw context + instructions): {open_ms:.1} ms");
-    println!("output == CPU A·b (exact, int32): {ok} of {iters} runs\n");
-    header();
-    let label = if period_us == 0 {
-        "mv 288×288 back-to-back".to_string()
-    } else {
-        format!("mv 288×288 every {} ms", period_us as f64 / 1000.0)
-    };
-    stats(&label, t);
-    Ok(())
-}
-
-fn bf16(x: f32) -> u16 {
-    let b = x.to_bits();
-    ((b + 0x7FFF + ((b >> 16) & 1)) >> 16) as u16 // round to nearest even
-}
-fn from_bf16(h: u16) -> f32 {
-    f32::from_bits((h as u32) << 16)
-}
-fn sigm(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-/// ONNX LSTM cell update from gate pre-activations (gate order i, o, f, c), in place.
-fn lstm_update(g: &[f32], h: &mut [f32], c: &mut [f32]) {
-    let n = h.len();
-    for j in 0..n {
-        let (i, o, f, cc) = (
-            sigm(g[j]),
-            sigm(g[n + j]),
-            sigm(g[2 * n + j]),
-            g[3 * n + j].tanh(),
-        );
-        c[j] = f * c[j] + i * cc;
-        h[j] = o * c[j].tanh();
-    }
-}
-
-/// DTLN `model_1` first LSTM (257 -> 128): gate mat-vec on the NPU (IRON, bf16), cell update on the CPU,
-/// against an all-f32 CPU reference over a sequence of 512-point magnitude spectra, hop 128 (DTLN's input).
-fn lstm(steps: usize, period_us: u64) -> Result<(), String> {
-    const M: usize = 512;
-    const K: usize = 448;
-    const IN: usize = 257;
-    const H: usize = 128;
-    let d = iron_dir();
-    let w: Vec<f32> = std::fs::read(d.join("lstm1_wcat_f32.bin"))
-        .map_err(|e| format!("lstm1_wcat_f32.bin: {e} (run iron/lstm_gates.py export)"))?
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let ir = Iron::open(
-        &d.join("lstm_gates.xclbin"),
-        &d.join("lstm_gates_insts.bin"),
-    )?;
-    let mut ba = ir.npu.bo_group(M * K * 2, 3, false)?;
-    let mut bb = ir.npu.bo_group(K * 2, 4, false)?;
-    let mut bc = ir.npu.bo_group(M * 2, 5, false)?;
-    for (dst, v) in ba.as_mut_slice().chunks_exact_mut(2).zip(&w) {
-        dst.copy_from_slice(&bf16(*v).to_le_bytes());
-    }
-    ba.sync_to_device()?;
-    let run = ir.run(&[&ba, &bb, &bc])?;
-
-    // Speech-like test input: harmonics of a gliding f0 with syllable envelope plus noise, 16 kHz.
-    let n = 128 * steps + 512;
+/// Speech-like test signal at 16 kHz: harmonics of a gliding f0, syllable envelope, plus noise.
+fn speechy(n: usize, noise: f32) -> Vec<f32> {
     let mut seed = 7u64;
-    let sig: Vec<f32> = (0..n)
+    (0..n)
         .map(|i| {
             let t = i as f32 / 16000.0;
             let f0 = 140.0 + 30.0 * (2.0 * std::f32::consts::PI * 0.5 * t).sin();
@@ -346,84 +188,164 @@ fn lstm(steps: usize, period_us: u64) -> Result<(), String> {
                 v += (2.0 * std::f32::consts::PI * f0 * k as f32 * t).sin() / k as f32;
             }
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            0.05 * env * v + 0.003 * (((seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5)
+            0.05 * env * v + noise * (((seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5)
         })
-        .collect();
-    let (cosv, sinv): (Vec<f32>, Vec<f32>) = (0..IN * 512)
-        .map(|q| {
-            let (k, j) = (q / 512, q % 512);
-            let a = 2.0 * std::f32::consts::PI * (k * j) as f32 / 512.0;
-            (a.cos(), a.sin())
-        })
-        .unzip();
+        .collect()
+}
 
-    let (mut h_ref, mut c_ref) = (vec![0f32; H], vec![0f32; H]);
-    let (mut h_npu, mut c_npu) = (vec![0f32; H], vec![0f32; H]);
-    let mut z = vec![0f32; K];
-    let mut g = vec![0f32; M];
-    let (mut t_exec, mut t_step, mut t_cpu) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut max_err, mut sum_err, mut max_h) = (0f32, 0f64, 0f32);
+#[repr(C)]
+struct Timespec {
+    sec: i64,
+    nsec: i64,
+}
+unsafe extern "C" {
+    fn clock_gettime(clk: i32, ts: *mut Timespec) -> i32;
+}
+/// CPU time (user + system) of the calling thread or the whole process, up to now.
+/// (/proc/thread-self/schedstat is not current for a running thread: it lags until the next reschedule.)
+fn cpu_s(clock: i32) -> f64 {
+    let mut t = Timespec { sec: 0, nsec: 0 };
+    unsafe { clock_gettime(clock, &mut t) };
+    t.sec as f64 + t.nsec as f64 * 1e-9
+}
+fn thread_cpu_s() -> f64 {
+    cpu_s(3) // CLOCK_THREAD_CPUTIME_ID
+}
+fn process_cpu_s() -> f64 {
+    cpu_s(2) // CLOCK_PROCESS_CPUTIME_ID
+}
+
+/// The NPU engine alone, paced like a live stream (one hop every 8 ms): CPU time of the whole process
+/// (all XRT threads included) over the wall time.
+fn dtln_pace(hops: usize) -> Result<(), String> {
+    let mut npu = dtln::Npu::open(&dtln_dir())?;
+    let sig = speechy(128 * hops, 0.02);
+    let mut y = vec![0f32; 128 * hops];
+    let mut t_hop = Vec::new();
+    let (c0, w0) = (process_cpu_s(), Instant::now());
+    for h in 0..hops {
+        let due = w0 + std::time::Duration::from_micros(8000 * h as u64);
+        if let Some(dl) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(dl);
+        }
+        let r = h * 128..(h + 1) * 128;
+        let t = Instant::now();
+        npu.hop(&sig[r.clone()], &mut y[r])?;
+        t_hop.push(t.elapsed().as_secs_f64() * 1e6);
+    }
+    let (cpu, wall) = (process_cpu_s() - c0, w0.elapsed().as_secs_f64());
+    println!(
+        "{hops} hops paced at 8 ms ({wall:.1} s): process CPU {cpu:.3} s = {:.2} % of one core; {:.1} µs CPU per hop\n",
+        100.0 * cpu / wall,
+        1e6 * cpu / hops as f64
+    );
+    header();
+    stats(
+        "NPU DTLN hop (FFT, pack, sync, dispatch + wait, sync, OLA), every 8 ms",
+        t_hop,
+    );
+    Ok(())
+}
+
+fn dtln_dir() -> PathBuf {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/data/dtln").into()
+}
+fn models_dir() -> PathBuf {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../mic/data/models/dtln").into()
+}
+
+/// Whole DTLN on the NPU vs the f32 CPU reference, hop by hop on the same input.
+fn dtln_cmp(hops: usize, period_us: u64) -> Result<(), String> {
+    let wts = dtln::Weights::load(&models_dir())?;
+    let mut cpu_b = dtln::Cpu::new(wts.rounded_bf16());
+    let mut emu = dtln::Emu::new(&wts);
+    let mut emu_f = dtln::Emu::new(&wts);
+    emu_f.round_z = false;
+    let (mut ye, mut yf) = (vec![0f32; 128 * hops], vec![0f32; 128 * hops]);
+    let mut cpu = dtln::Cpu::new(wts);
+    let mut npu = dtln::Npu::open(&dtln_dir())?;
+    let sig = speechy(128 * hops, 0.02);
+    let (mut yc, mut yn) = (vec![0f32; 128 * hops], vec![0f32; 128 * hops]);
+    let mut yb = vec![0f32; 128 * hops];
+    let (mut t_exec, mut t_hop) = (Vec::new(), Vec::new());
     let start = Instant::now();
-    for s in 0..steps {
+    let mut cpu_npu = 0.0;
+    for h in 0..hops {
         if period_us > 0 {
-            let due = start + std::time::Duration::from_micros(period_us * s as u64);
+            let due = start + std::time::Duration::from_micros(period_us * h as u64);
             if let Some(dl) = due.checked_duration_since(Instant::now()) {
                 std::thread::sleep(dl);
             }
         }
-        let blk = &sig[s * 128..s * 128 + 512];
-        let mut x = [0f32; IN];
-        for (k, xv) in x.iter_mut().enumerate() {
-            let (mut re, mut im) = (0f32, 0f32);
-            for j in 0..512 {
-                re += blk[j] * cosv[k * 512 + j];
-                im -= blk[j] * sinv[k * 512 + j];
-            }
-            *xv = re.hypot(im);
-        }
-        // CPU f32 reference step
-        let c0 = Instant::now();
-        z[..IN].copy_from_slice(&x);
-        z[IN..IN + H].copy_from_slice(&h_ref);
-        z[IN + H] = 1.0;
-        for (r, gv) in g.iter_mut().enumerate() {
-            *gv = w[r * K..(r + 1) * K]
-                .iter()
-                .zip(&z)
-                .map(|(a, b)| a * b)
-                .sum();
-        }
-        lstm_update(&g, &mut h_ref, &mut c_ref);
-        t_cpu.push(c0.elapsed().as_secs_f64() * 1e6);
-        // NPU step
-        let s0 = Instant::now();
-        z[IN..IN + H].copy_from_slice(&h_npu);
-        for (dst, v) in bb.as_mut_slice().chunks_exact_mut(2).zip(&z) {
-            dst.copy_from_slice(&bf16(*v).to_le_bytes());
-        }
-        bb.sync_to_device()?;
-        let e0 = Instant::now();
-        let st = run.exec(1000)?;
-        t_exec.push(e0.elapsed().as_secs_f64() * 1e6);
-        if st != COMPLETED {
-            return Err(format!("lstm state {st}"));
-        }
-        bc.sync_from_device()?;
-        for (gv, src) in g.iter_mut().zip(bc.as_mut_slice().chunks_exact(2)) {
-            *gv = from_bf16(u16::from_le_bytes([src[0], src[1]]));
-        }
-        lstm_update(&g, &mut h_npu, &mut c_npu);
-        t_step.push(s0.elapsed().as_secs_f64() * 1e6);
-        for j in 0..H {
-            let e = (h_npu[j] - h_ref[j]).abs();
-            max_err = max_err.max(e);
-            sum_err += e as f64;
-            max_h = max_h.max(h_ref[j].abs());
-        }
+        let r = h * 128..(h + 1) * 128;
+        let c0 = thread_cpu_s();
+        let t = Instant::now();
+        npu.hop(&sig[r.clone()], &mut yn[r.clone()])?;
+        t_hop.push(t.elapsed().as_secs_f64() * 1e6);
+        cpu_npu += thread_cpu_s() - c0;
+        t_exec.push(npu.last_exec_us);
+        cpu.hop(&sig[r.clone()], &mut yc[r.clone()]);
+        cpu_b.hop(&sig[r.clone()], &mut yb[r.clone()]);
+        emu.hop(&sig[r.clone()], &mut ye[r.clone()]);
+        emu_f.hop(&sig[r.clone()], &mut yf[r]);
     }
+    let seg = |y: &[f32]| -> String {
+        yc.chunks(16000)
+            .zip(y.chunks(16000))
+            .map(|(a, b)| {
+                let e: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+                let p: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum();
+                format!("{:.0}", 10.0 * (p / e).log10())
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    println!("SNR vs CPU f32 per second (dB): NPU          {}", seg(&yn));
     println!(
-        "{steps} LSTM steps (DTLN model_1 layer 1, 257->128), NPU bf16 gates vs CPU f32: h max |err| {max_err:.4}, mean |err| {:.5}, max |h| {max_h:.3}\n",
-        sum_err / (steps * H) as f64
+        "SNR vs CPU f32 per second (dB): CPU, bf16 weights {}",
+        seg(&yb)
+    );
+    println!(
+        "SNR vs CPU f32 per second (dB): emu, packed bf16 w, f32 z {}",
+        seg(&yf)
+    );
+    println!(
+        "SNR vs CPU f32 per second (dB): emu, packed bf16 w, bf16 z {}",
+        seg(&ye)
+    );
+    let lev: Vec<String> = yc
+        .chunks(16000)
+        .map(|a| {
+            format!(
+                "{:.0}",
+                10.0 * (a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / 16000.0).log10()
+            )
+        })
+        .collect();
+    println!("CPU f32 output level per second (dBFS): {}", lev.join(" "));
+    let wall = hops as f64 * 0.008;
+    println!(
+        "CPU time spent in the NPU engine's hop (this thread, incl. waiting in XRT): {:.3} s per {wall:.1} s of audio = {:.2} % of one core",
+        cpu_npu,
+        100.0 * cpu_npu / wall
+    );
+    let e: f64 = yc
+        .iter()
+        .zip(&yn)
+        .map(|(a, b)| ((a - b) as f64).powi(2))
+        .sum();
+    let p: f64 = yc.iter().map(|a| (*a as f64).powi(2)).sum();
+    let pin: f64 = sig.iter().map(|a| (*a as f64).powi(2)).sum();
+    let maxd = yc
+        .iter()
+        .zip(&yn)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    println!(
+        "{hops} hops ({:.1} s audio): NPU vs CPU f32 reference SNR {:.1} dB, max |diff| {maxd:.5}; output/input energy {:.2} dB\n",
+        hops as f64 * 0.008,
+        10.0 * (p / e).log10(),
+        10.0 * (p / pin).log10()
     );
     header();
     let tag = if period_us == 0 {
@@ -431,12 +353,14 @@ fn lstm(steps: usize, period_us: u64) -> Result<(), String> {
     } else {
         format!("every {} ms", period_us as f64 / 1000.0)
     };
-    stats(&format!("NPU exec (start+wait), {tag}"), t_exec);
     stats(
-        &format!("NPU whole step (bf16 pack, sync, exec, sync, cell update), {tag}"),
-        t_step,
+        &format!("NPU exec (one dispatch = whole DTLN hop), {tag}"),
+        t_exec,
     );
-    stats("CPU f32 reference step (naive Rust mat-vec)", t_cpu);
+    stats(
+        &format!("NPU hop incl. DFT (naive f64 here), pack, sync, OLA, {tag}"),
+        t_hop,
+    );
     Ok(())
 }
 
@@ -447,11 +371,26 @@ fn main() {
         Some("nop") => nop(n(10_000)),
         Some("nop-paced") => nop_paced(n(2_000), a.get(2).map_or(8_000, |v| v.parse().unwrap())),
         Some("sanity") => sanity(n(50)),
-        Some("lstm") => lstm(n(1000), a.get(2).map_or(0, |v| v.parse().unwrap())),
-        Some("mv") => mv(n(1000), a.get(2).map_or(0, |v| v.parse().unwrap())),
+        Some("build-dtln") => dtln::build(&models_dir(), &dtln_dir()),
+        Some("dtln-pace") => dtln_pace(n(1250)),
+        Some("dtln") => dtln_cmp(n(1000), a.get(2).map_or(0, |v| v.parse().unwrap())),
+        Some("onnx-dump") => {
+            let t = onnx_pb::float_tensors(&std::fs::read(&a[1]).unwrap());
+            let mut k: Vec<_> = t.iter().collect();
+            k.sort_by_key(|(n, _)| n.as_str());
+            for (n, v) in k {
+                let head: Vec<_> = v.data.iter().take(4).collect();
+                println!("{n} {:?} {head:?}", v.dims);
+            }
+            Ok(())
+        }
         _ => {
             eprintln!(
-                "usage: g14d-bench-npu nop [iters] | nop-paced [iters] [period_us] | sanity [iters]"
+                "usage: g14d-bench-npu nop [iters] | nop-paced [iters] [period_us] | sanity [iters]\n\
+                 \x20      | build-dtln          (ONNX -> xclbin + insts + bf16 weights; Peano + aiecc, no Python)\n\
+                 \x20      | dtln [hops] [period_us]   (NPU vs Rust f32 reference, bf16 emulation, timing)\n\
+                 \x20      | dtln-pace [hops]    (NPU engine alone, live-paced, process CPU %)\n\
+                 \x20      | onnx-dump model.onnx"
             );
             std::process::exit(2);
         }

@@ -11,7 +11,7 @@ Last reviewed 2026-12-12.
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
-| NPU bring-up | `xrt-smi validate` passes; **Rust drives the NPU via XRT** (no-op p50 58–67 µs back to back, ~0.2 ms / p99 ≤ 0.8 ms paced per audio hop; AMD's 53.6 MB sanity net bit-exact in 15–16 ms); own IRON kernels from Rust incl. a DTLN LSTM step ([Rust route](docs/npu-rust.md)) | Whole DTLN in one NPU dispatch, battery power vs CPU | — |
+| NPU bring-up | `xrt-smi validate` passes; **Rust drives the NPU via XRT** (no-op p50 58–67 µs back to back, ~0.2 ms / p99 ≤ 0.8 ms paced per audio hop; AMD's 53.6 MB sanity net bit-exact in 15–16 ms); **whole DTLN on the NPU, one dispatch per hop, built + run from Rust without Python**: = ORT output at 48 dB, same DNSMOS, 1.2–1.9 % vs 6.5–7.1 % of a core live-paced ([Rust route](docs/npu-rust.md)) | Battery power; node with NPU one hop behind + CPU fallback | — |
 | Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN; DNSMOS scorer ([plan](docs/mic-benchmark.md)) | Quality numbers on the user's own recordings (DNSMOS + listening) | User's recordings; DFN3 / VCTK-DEMAND / PESQ downloads (ask first); NPU column parked until ONNX runs on the NPU |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
@@ -65,9 +65,9 @@ variants become an extra column. Design, first numbers and download questions: [
 - ☑ Measure per-dispatch latency (p50 / p99) from Rust: no-op back to back 58–67 / 95–121 µs; paced one per 8–16 ms (the
   audio case) ~0.2 ms / 0.4–0.8 ms, max up to ~10 ms. So an NPU denoiser runs one hop behind on a worker with a CPU
   fallback. NPU `--pmode performance` not tried yet (needs root).
-- ◐ Compile our own model with mlir-aie / IRON + Peano (no Vitis; installed user-local 2026-12-13) and run it from Rust:
-  ☑ IRON `matrix_vector` (exact 1000/1000); ☑ DTLN's first LSTM step, gate mat-vec bf16 on the NPU, h within 0.024 of
-  f32 over 1000 steps, whole step p50 ~180 µs / p99 ≤ 0.7 ms at one per 8 ms; ☐ whole DTLN in one dispatch, battery power.
+- ☑ Compile our own model and run it from Rust, no Python (Peano clang + aiecc native, Rust builder; 2026-12-13):
+  whole DTLN in one dispatch per 8 ms hop, output vs ONNX Runtime 48.4 dB, DNSMOS identical, 32 ms latency,
+  CPU 1.2–1.9 % vs 6.5–7.1 % of one core live-paced, NPU hop p50 ~0.69 ms. ☐ battery power, ☐ multi-core layout.
 
 ### 1b. Candidates
 
@@ -75,7 +75,7 @@ variants become an extra column. Design, first numbers and download questions: [
 |---|---|---|---|
 | GTCRN | NPU, CPU | 48K params, ONNX, streaming variant, 16 kHz (needs resampling), MIT | ◐ measured: 32.0 ms delay, 2.5 % of a core |
 | DeepFilterNet3 | NPU (if ops map), CPU | 48 kHz, Rust implementation, heavier, MIT/Apache-2.0 | ⚠ download (LADSPA 52.7 MB or ONNX 8 MB) |
-| DTLN | NPU, CPU | LSTM; likely partial CPU fallback on NPU, MIT | ◐ measured: 32.0 ms delay, 1.7 % of a core |
+| DTLN | NPU, CPU | LSTM, MIT; **runs whole on the NPU** (own kernel) | ◐ measured: 32.0 ms delay; CPU 1.7 % (ORT, back to back); live-paced ORT 6.5–7.1 % vs NPU 1.2–1.9 % |
 | RNNoise | CPU | system `librnnoise` 0.2 (installed); `nnnoiseless` is the pure-Rust option | ◐ measured: 20.0 ms delay, 0.44 % of a core |
 | WebRTC NS + AGC + AEC | CPU | built into PipeWire `module-echo-cancel`; the only one with echo cancellation | ◐ NS measured: 7.0 ms delay, 0.08 % of a core |
 

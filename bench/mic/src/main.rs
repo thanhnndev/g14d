@@ -2,13 +2,23 @@
 //! See docs/mic-benchmark.md for the design and what each number means.
 #![allow(clippy::chunks_exact_to_as_chunks)]
 mod dnsmos;
+// Shared with bench/npu: the XRT shim, an ONNX weight reader, DTLN on the CPU (f32 reference) and on the NPU.
 mod dsp;
+#[path = "../../npu/src/dtln.rs"]
+#[allow(dead_code)]
+mod dtln;
 mod engines;
 mod metrics;
 mod onnx;
 mod onnx_engines;
+#[path = "../../npu/src/onnx_pb.rs"]
+#[allow(dead_code)]
+mod onnx_pb;
 mod signals;
 mod wav;
+#[path = "../../npu/src/xrt.rs"]
+#[allow(dead_code)]
+mod xrt;
 
 use engines::{FRAME, NAMES, RATE, make, run_all};
 use std::{path::PathBuf, time::Instant};
@@ -308,6 +318,127 @@ fn cmd_eval(a: &[String]) {
     }
 }
 
+#[repr(C)]
+struct Timespec {
+    sec: i64,
+    nsec: i64,
+}
+unsafe extern "C" {
+    fn clock_gettime(clk: i32, ts: *mut Timespec) -> i32;
+}
+fn process_cpu_s() -> f64 {
+    let mut t = Timespec { sec: 0, nsec: 0 };
+    unsafe { clock_gettime(2, &mut t) }; // CLOCK_PROCESS_CPUTIME_ID
+    t.sec as f64 + t.nsec as f64 * 1e-9
+}
+
+/// Each engine paced like a live 48 kHz stream (one 10 ms frame every 10 ms): CPU time of the whole
+/// process (all threads: ONNX Runtime's, XRT's) over wall time, and per-frame call time.
+fn cmd_pace(a: &[String]) {
+    let secs: f64 = arg(a, "--seconds").map_or(10.0, |v| v.parse().unwrap());
+    let names: Vec<String> = match arg(a, "--engines") {
+        Some(v) => v.split(',').map(str::to_owned).collect(),
+        None => NAMES.iter().map(|s| s.to_string()).collect(),
+    };
+    let n = (secs * 100.0) as usize;
+    let mut x = signals::voiced(n * FRAME, RATE, 1);
+    signals::scale_to(&mut x, -26.0);
+    println!(
+        "| engine | CPU % of one core (process) | CPU µs per 10 ms | call p50 µs | p99 µs | max µs |"
+    );
+    println!("|---|---|---|---|---|---|");
+    for name in names {
+        let mut e = make(&name).unwrap();
+        let mut out = vec![0f32; FRAME];
+        for f in x.chunks_exact(FRAME).take(20) {
+            e.process(f, &mut out); // warm-up
+        }
+        let mut t = Vec::with_capacity(n);
+        let (c0, w0) = (process_cpu_s(), Instant::now());
+        for (i, f) in x.chunks_exact(FRAME).enumerate() {
+            let due = w0 + std::time::Duration::from_micros(10_000 * i as u64);
+            if let Some(dl) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(dl);
+            }
+            let t0 = Instant::now();
+            e.process(f, &mut out);
+            t.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        let (cpu, wall) = (process_cpu_s() - c0, w0.elapsed().as_secs_f64());
+        t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let q = |p: f64| t[((t.len() - 1) as f64 * p) as usize];
+        println!(
+            "| {name} | {:.2} | {:.0} | {:.0} | {:.0} | {:.0} |",
+            100.0 * cpu / wall,
+            1e6 * cpu / n as f64,
+            q(0.5),
+            q(0.99),
+            t[t.len() - 1]
+        );
+    }
+}
+
+/// DTLN three ways on the same input: ONNX Runtime (`dtln`), plain Rust f32 (`dtln-rs`), NPU (`dtln-npu`).
+/// Prints how far each output is from the ONNX Runtime one, DNSMOS of each, and the NPU engine's timing.
+fn cmd_dtln_cmp(a: &[String]) {
+    let x: Vec<f32> = match arg(a, "--in") {
+        Some(p) => load_mono48(p, arg(a, "--channel").unwrap_or("0")),
+        None => {
+            // synthetic: voiced + pink noise at 5 dB SNR, 20 s (not speech; for equivalence, not quality)
+            let n = 20 * RATE as usize;
+            let mut v = signals::voiced(n, RATE, 1);
+            signals::scale_to(&mut v, -26.0);
+            let p = signals::pink(n, -31.0, 2);
+            v.iter().zip(&p).map(|(a, b)| a + b).collect()
+        }
+    };
+    let names = ["dtln", "dtln-rs", "dtln-npu"];
+    let mut outs = Vec::new();
+    for n in names {
+        let mut e = make(n).unwrap();
+        let t = Instant::now();
+        let y = run_all(e.as_mut(), &x);
+        println!(
+            "{n}: {:.2} s for {:.1} s of audio",
+            t.elapsed().as_secs_f64(),
+            x.len() as f64 / RATE as f64
+        );
+        outs.push(y);
+    }
+    let snr = |r: &[f32], y: &[f32]| {
+        let e: f64 = r.iter().zip(y).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+        let p: f64 = r.iter().map(|a| (*a as f64).powi(2)).sum();
+        10.0 * (p / e).log10()
+    };
+    println!("\n| engine | SNR vs dtln (ORT) dB | DNSMOS SIG | BAK | OVRL | P.808 |");
+    println!("|---|---|---|---|---|---|");
+    let mut d = dnsmos::Dnsmos::new();
+    let s = d.score(&x, RATE);
+    println!(
+        "| input | — | {:.2} | {:.2} | {:.2} | {:.2} |",
+        s.sig, s.bak, s.ovrl, s.p808
+    );
+    for (n, y) in names.iter().zip(&outs) {
+        let s = d.score(y, RATE);
+        let r = if *n == "dtln" {
+            "—".to_string()
+        } else {
+            format!("{:.1}", snr(&outs[0], y))
+        };
+        println!(
+            "| {n} | {r} | {:.2} | {:.2} | {:.2} | {:.2} |",
+            s.sig, s.bak, s.ovrl, s.p808
+        );
+    }
+    if let Some(o) = arg(a, "--out") {
+        let o = PathBuf::from(o);
+        std::fs::create_dir_all(&o).unwrap();
+        for (n, y) in names.iter().zip(&outs) {
+            wav::write_mono_f32(&o.join(format!("{n}.wav")), RATE, y).unwrap();
+        }
+    }
+}
+
 fn cmd_run(a: &[String]) {
     let name = arg(a, "--engine").expect("--engine");
     let x = load_mono48(
@@ -357,6 +488,8 @@ fn main() {
         Some("noise") => cmd_noise(),
         Some("eval") => cmd_eval(&a),
         Some("run") => cmd_run(&a),
+        Some("dtln-cmp") => cmd_dtln_cmp(&a),
+        Some("pace") => cmd_pace(&a),
         Some("real") => cmd_real(&a),
         Some("dnsmos") => {
             let mut d = dnsmos::Dnsmos::new();

@@ -1,5 +1,5 @@
 //! Engines under test, each behind `g14d_denoise::Denoiser`. Mono, 48 kHz, 10 ms frames.
-use crate::onnx_engines::{Dtln, Gtcrn, Wrap16};
+use crate::onnx_engines::{Dtln, DtlnNpu, DtlnRs, Gtcrn, Wrap16};
 use g14d_denoise::Denoiser;
 use std::ffi::c_void;
 
@@ -143,6 +143,8 @@ pub const NAMES: &[&str] = &[
     "gtcrn",
     "gtcrn-simple",
     "dtln",
+    "dtln-rs",
+    "dtln-npu",
 ];
 
 pub fn make(name: &str) -> Option<Box<dyn Denoiser>> {
@@ -156,6 +158,8 @@ pub fn make(name: &str) -> Option<Box<dyn Denoiser>> {
         "gtcrn" => Box::new(Wrap16::new(Gtcrn::new("gtcrn/gtcrn.onnx"))),
         "gtcrn-simple" => Box::new(Wrap16::new(Gtcrn::new("gtcrn/gtcrn_simple.onnx"))),
         "dtln" => Box::new(Wrap16::new(Dtln::new())),
+        "dtln-rs" => Box::new(Wrap16::new(DtlnRs::new())),
+        "dtln-npu" => Box::new(Wrap16::new(DtlnNpu::new())),
         _ => return None,
     })
 }

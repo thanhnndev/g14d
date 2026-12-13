@@ -290,7 +290,7 @@ Needs the factory ICC files from the Windows backup (`GA403WM_1002_834C419C*.icm
     `SetPreset` blocks the bus thread for the ~120 ms of the fade.
 - ◐ CLI against the daemon: `g14 speaker get`, `g14 speaker set <preset>` done; `g14 mic status`, `g14 display rules`
   to do.
-- ☐ Tray (StatusNotifierItem via `ksni`); check that Noctalia shows it.
+- ◐ Tray `g14d-tray` built (enabled by `g14 setup` when Noctalia is missing); not checked on a desktop without Noctalia.
 - ◐ Idle cost, measured over 60 s (release build, nothing playing, private bus): `g14d` 0 CPU ticks (< 0.02 %), RSS
   4.2 MB; its filter-chain child 0 ticks, RSS 10.2 MB. CPU while audio plays through the chain is still to measure
   (Phase 2).
@@ -307,10 +307,11 @@ Needs the factory ICC files from the Windows backup (`GA403WM_1002_834C419C*.icm
   tray unit when Noctalia is not installed.
 - ☑ `packaging/arch/PKGBUILD` (`g14d-git`): builds and passes its `check()` with `makepkg` (offline, local clone); not
   installed with pacman yet, not on the AUR.
-- ☐ First tagged release (`v0.1.0`): needs the version bump and a tag push; the workflows have not run on GitHub yet.
+- ☐ First tagged release (`v0.1.0`): bump the version, then `packaging/release/publish.sh` on this machine (needs XRT).
 - ☐ Check that Noctalia loads plugins from `/usr/share/noctalia/plugins` (the package's location; it reads
   `XDG_DATA_DIRS`, not tested).
-- ☐ Release bundle built on Ubuntu 22.04 (glibc 2.35): check it runs on CachyOS.
+- ☐ The bundle is built on CachyOS (glibc of this machine) and links XRT, so it runs only on current Arch-based
+  systems with `xrt` installed. Fine for a G14-only app; say so on the release page.
 
 ## Phase 5 — GUI
 
@@ -352,7 +353,7 @@ Findings on this laptop:
   dGPU" cannot be read from `runtime_status`; check instead that the GUI process never opens `/dev/nvidia*`.
   Why Umbriel keeps the dGPU awake is a battery question for the compositor, outside g14d (noted under Open questions).
 
-- ☐ Benchmark iced and Slint (GPUI Kit only if wanted) with the same small window: 6 presets, a 10-band EQ curve
+- ☑ (superseded: iced chosen and built in the iced GUI branch, merged 2026-12-13; no Slint benchmark was run) Benchmark iced and Slint (GPUI Kit only if wanted) with the same small window: 6 presets, a 10-band EQ curve
   (~512 points, log axis) redrawn only when a slider moves, a 60 fps meter on fake data, a 20-row table, dark theme.
   iced in tiny-skia and wgpu (+ `VK_DRIVER_FILES`) mode, Slint in software and Skia/FemtoVG mode. Measure:
   - time to first frame; VmRSS after 5 s and VmHWM;
@@ -362,8 +363,10 @@ Findings on this laptop:
   - stripped release binary size, clean build time, one-line rebuild time; fractional scaling at 125 % and 150 %.
   Downloads needed (rough estimate, ask first): iced ~250–350 crates, ~150–250 MB sources, 1.5–3 GB `target/`;
   Slint similar (more if Skia fetches prebuilt binaries); GPUI Kit ~500–700 crates, ~400–600 MB, 4–8 GB `target/`.
-- ☐ Settings window: speaker presets with live EQ curve, mic engine and level meter, per-app display rules.
-- ☐ Optional quick panel (layer-shell) or a Noctalia plugin talking to the g14d D-Bus API.
+- ◐ Settings window (`g14d-gui`, ROG look approved 2026-12-13): Performance, GPU, Battery, Lighting, Audio, Display,
+  General, Microphone (engine, striped meters, Listen live), Face unlock. Per-app display rules wait for Phase 3.
+- ◐ Quick panel: Noctalia plugin `thanhnn/g14d` and an Umbriel popover (`g14d-shell`); the tray (`g14d-tray`) for
+  desktops without Noctalia.
 
 ## Phase 6 — Gaps in asusctl (only if confirmed)
 
@@ -512,7 +515,6 @@ Stage 2 — greeter + GNOME keyring (done 2026-12-13, measured at boot):
 - ☐ `packaging/xrt-plugin-amdxdna/` holds about 1.7 GB of makepkg build output (sources, `pkg/`, `src/`, the built
   package, `build.log`). It is git-ignored; delete it once the installed package is confirmed working
   (`makepkg` can rebuild from the PKGBUILD).
-- ☐ README "Layout" says `g14d-core` holds config; config does not exist yet.
 
 ## Open questions
 

@@ -53,7 +53,10 @@ pub fn key(mlir: &str, objects: &[Object], sources: &[(&str, &str)], flags: &[&s
 
 /// `<root>/<key>/` holding `files`: reused when they are all there, else made by `build(tmp)` (`None`: an error
 /// saying it is not built). The build runs in a temporary directory, renamed into place only when complete.
-pub fn get(root: &Path, key: &str, files: &[&str], build: Option<&dyn Fn(&Path) -> Result<(), String>>) -> Result<PathBuf, String> {
+/// Builds a design into the directory it is given.
+pub type BuildFn<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
+
+pub fn get(root: &Path, key: &str, files: &[&str], build: Option<BuildFn>) -> Result<PathBuf, String> {
     let dir = root.join(key);
     if files.iter().all(|f| dir.join(f).is_file()) {
         return Ok(dir);

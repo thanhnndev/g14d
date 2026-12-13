@@ -153,6 +153,7 @@ pub const NAMES: &[&str] = &[
     "dpdfnet2-bf16",
     "dpdfnet2-bf16s",
     "dpdfnet2-npu",
+    "dpdfnet2-npu-mid",
     "opennc",
     "dfn3",
 ];
@@ -174,7 +175,8 @@ pub fn make(name: &str) -> Option<Box<dyn Denoiser>> {
         "dpdfnet8" => Box::new(crate::dfn::Dpdfnet::new("dpdfnet/dpdfnet8_48khz_hr.onnx")),
         "dpdfnet2-rs" => Box::new(crate::dfn::Dpdfnet::with("dpdfnet/dpdfnet2_48khz_hr.onnx", true)),
         "dpdfnet2-st" => Box::new(crate::dfn::Dpdfnet::structured("dpdfnet/dpdfnet2_48khz_hr.onnx", false)),
-        "dpdfnet2-npu" => Box::new(crate::dfn::Dpdfnet::npu("dpdfnet/dpdfnet2_48khz_hr.onnx")),
+        "dpdfnet2-npu" => Box::new(crate::dfn::Dpdfnet::npu("dpdfnet/dpdfnet2_48khz_hr.onnx", true)),
+        "dpdfnet2-npu-mid" => Box::new(crate::dfn::Dpdfnet::npu("dpdfnet/dpdfnet2_48khz_hr.onnx", false)),
         "dpdfnet2-bf16s" => {
             crate::dpdf::BF16_STORE.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::dpdf::BF16_ACT.store(true, std::sync::atomic::Ordering::Relaxed);

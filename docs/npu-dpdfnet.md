@@ -127,3 +127,37 @@ W0 → W1 ∥ W2), weights streamed (4.3 MB per hop), GRU states on the cores. T
 Library pieces this needed: workers with several ops in an arena, run-time sized kernels (one object per kernel
 type), a FIFO carrying two elements per dispatch (a core has two input DMA channels; one is the weights), shared
 temporaries per worker, element-wise add/tanh/relu.
+
+### Step: both dual-path RNN paths on the NPU; per-dispatch state in host memory (2026-12-13)
+
+**No state may stay in core memory between dispatches.** With the mid design and two RNN designs loaded, the
+inter-frame GRU state was lost every hop (the NPU output matched the CPU run with the state zeroed each hop), while a
+lone design kept it. Each design is its own hardware context, and the driver runs every context on all columns in
+turn: npu4 firmware ≥ 6.12 sets `AIE2_TEMPORAL_ONLY` (`xdna-driver/drivers/accel/amdxdna/npu4_regs.c`, used in
+`aie2_ctx.c: aie2_alloc_resource`), so another context's dispatch overwrites core memory. Face unlock shares the NPU
+the same way. Library change: `Builder::state(bytes)` hands out offsets in a per-worker state element (a FIFO element
+bound to arena slot 15). The runtime sequence fills it from the weight buffer at the head of the worker's weight
+stream and the core releases it back there at the end; `Session::reset_state` zeroes it by syncing the weight buffer
+again. The GRU cell op keeps its h there now. ops-check: gru 64 3.6e-7, chain 3.0e-5 (unchanged).
+
+New ops (`ops::dprnn`, kernels `pos_linear_bf16.cc`, `gru_gates_bf16.cc`, `ln_res_bf16.cc`): position-wise linear
+(input-major weights, broadcast MAC over outputs), GRU gate update of 16 hidden units at every position, LayerNorm +
+residual (f32 math). `GruBatch` runs DPDFNet2's inter-frame GRU (one cell per position) as 4 groups of 16 units:
+two position-wise projections + the gate update. ops-check `gbatch 40`: 1.96e-3 over 10 steps (bf16 state, 1 ulp),
+890 µs.
+
+Design per path (`dpdf_npu::rnn_design`), two blocks of three cores: R_f and R_b run the intra BiGRU directions
+(`gru_seq`); R_f also copies x into its output (`[x | y_f]`); a memtile joins `[x | y_f]` and `y_b` into the tail
+core D (fc_intra, LN + residual, inter GRU batch with its state in the state element, fc_inter, LN + residual).
+(Joining x straight from the previous block's output at the memtile failed once D had a second output: aiecc's pool
+check reports "segment 2 has no drainer".) Per-core arenas now have their own sizes (`Worker::arena`).
+
+| check | result |
+|---|---|
+| engine `dpdfnet2-npu` (mid + both RNN paths on the NPU) vs ORT, p257_008 | 52.6 dB (bf16-store emulation 52.5 dB; NPU vs emulation 58.8 dB) |
+| per hop, erb RNN vs CPU blocks (`G14D_DEBUG_RNN`) | max abs gap ≤ 3.8e-2 over 559 hops (values up to 4) |
+| café quick check, 10 files | SI-SDR 17.02, STOI 0.932, SIG 3.36, BAK 3.98, OVRL 3.07, P.808 3.52 (= f32) |
+| dispatch p50 / p99 per hop | mid 1.40 / 1.95 ms, erb RNN 3.84 / 4.51 ms, df RNN 4.43 / 5.06 ms |
+
+Too slow as it stands: 9.7 ms of dispatches per 10 ms hop. Next: speed (fewer dispatches, the D core's serial
+work, gate math), then the encoders and the erb decoder.

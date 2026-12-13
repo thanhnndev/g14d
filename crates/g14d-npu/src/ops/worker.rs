@@ -1,7 +1,10 @@
 //! Workers: one core each, running a fixed sequence of ops per dispatch in its arena, fed by FIFOs (from the host
 //! or another worker) and by one weight FIFO streaming all its ops' weights in canonical chunks. Emits the whole
 //! design (one `aie.device`, every worker a core, one dispatch per step) as MLIR text, and the kernel objects to
-//! build. State (GRU h, …) stays in the arenas between dispatches.
+//! build. Nothing persists in core memory between dispatches: the driver time-shares all columns between hardware
+//! contexts (npu4 firmware ≥ 6.12, `AIE2_TEMPORAL_ONLY`), so another context's dispatch overwrites it. State that
+//! carries from one dispatch to the next (GRU h, …) lives in a worker's state element instead ([`Builder::state`]): read
+//! from host memory at the start of a dispatch, written back at the end.
 use crate::mlir::{bd, contiguous, memref};
 use std::fmt::Write;
 
@@ -55,6 +58,9 @@ pub enum Kernel {
     /// Element-wise (no weights): add / tanh / relu.
     Ew,
     GruSeq,
+    PosLinear,
+    Gates,
+    LnRes,
 }
 impl Kernel {
     fn file(self) -> &'static str {
@@ -63,6 +69,9 @@ impl Kernel {
             Kernel::Linear => "linear_bf16.cc",
             Kernel::Ew => "ew_bf16.cc",
             Kernel::GruSeq => "gru_seq_bf16.cc",
+            Kernel::PosLinear => "pos_linear_bf16.cc",
+            Kernel::Gates => "gru_gates_bf16.cc",
+            Kernel::LnRes => "ln_res_bf16.cc",
         }
     }
     fn obj(self) -> &'static str {
@@ -71,6 +80,9 @@ impl Kernel {
             Kernel::Linear => "linear_bf16.o",
             Kernel::Ew => "ew_bf16.o",
             Kernel::GruSeq => "gru_seq_bf16.o",
+            Kernel::PosLinear => "pos_linear_bf16.o",
+            Kernel::Gates => "gru_gates_bf16.o",
+            Kernel::LnRes => "ln_res_bf16.o",
         }
     }
     fn sym(self) -> &'static str {
@@ -79,6 +91,9 @@ impl Kernel {
             Kernel::Linear => "g14d_lin",
             Kernel::Ew => "g14d_ew",
             Kernel::GruSeq => "g14d_gseq",
+            Kernel::PosLinear => "g14d_posl",
+            Kernel::Gates => "g14d_gates",
+            Kernel::LnRes => "g14d_lnres",
         }
     }
     fn n_args(self) -> usize {
@@ -87,6 +102,9 @@ impl Kernel {
             Kernel::Linear => 8,
             Kernel::Ew => 6,
             Kernel::GruSeq => 10,
+            Kernel::PosLinear => 9,
+            Kernel::Gates => 7,
+            Kernel::LnRes => 5,
         }
     }
 }
@@ -94,8 +112,14 @@ impl Kernel {
 #[derive(Debug, Clone, Default)]
 pub struct Worker {
     pub items: Vec<Item>,
+    /// Weight FIFO depth (0 = default 2; 1 saves a chunk buffer of core memory at the cost of overlap).
+    pub wdepth: usize,
+    /// Arena bytes of this core (0 = the design's `arena`).
+    pub arena: usize,
     /// All its ops' weight streams, in item order (bf16 bits).
     pub stream: Vec<u16>,
+    /// Bytes of its state element's payload (a multiple of a weight chunk; 0 = none), see [`Builder::state`].
+    pub state: usize,
 }
 
 /// Bump allocator for a worker's arena (64-byte aligned; bytes 0..64 are the control header).
@@ -129,8 +153,22 @@ pub struct Builder {
     pub w: Worker,
     /// Temporaries shared by the ops of this worker (they run one after another): (offset, bytes).
     scratch: Vec<(usize, usize)>,
+    state: usize,
 }
+/// Arena slot holding the state element.
+pub const STATE_SLOT: usize = 15;
+
 impl Builder {
+    /// `bytes` of state carried from one dispatch to the next (zero after `Session::reset_state`): a bound offset.
+    pub fn state(&mut self, bytes: usize) -> usize {
+        let o = self.state;
+        self.state += bytes.div_ceil(64) * 64;
+        bound(STATE_SLOT, o)
+    }
+    /// An op context: ops run one after another, so they all share one region (each begin re-initialises it).
+    fn ctx(&mut self, bytes: usize) -> usize {
+        self.tmp(15, bytes.max(1152))
+    }
     /// A temporary region of at least `bytes`, valid until the next op that uses scratch slot `slot`.
     fn tmp(&mut self, slot: usize, bytes: usize) -> usize {
         while self.scratch.len() <= slot {
@@ -153,7 +191,7 @@ impl Builder {
     /// Linear on the bf16 input at `x`; returns (f32 output, bf16 output if `bf16_out`).
     pub fn linear(&mut self, l: &super::linear::Linear, x: usize, bf16_out: bool) -> (usize, Option<usize>) {
         // with a bf16 output the f32 accumulator is a temporary
-        let ctx = self.arena.alloc(super::linear::Linear::CTX);
+        let ctx = self.ctx(super::linear::Linear::CTX);
         let y = if bf16_out { self.tmp(0, 4 * l.n_out()) } else { self.arena.alloc(4 * l.n_out()) };
         let yb = bf16_out.then(|| self.arena.alloc(2 * l.n_out()));
         self.linear_into(l, x, ctx, y, yb);
@@ -167,7 +205,7 @@ impl Builder {
     }
     /// GRU step on the bf16 input at `x`; returns (f32 state, bf16 copy of the new state if `bf16_out`).
     pub fn gru(&mut self, g: &super::gru::GruStream, x: usize, bf16_out: bool) -> (usize, Option<usize>) {
-        let (ctx, hs) = (self.arena.alloc(super::gru::GruStream::CTX), self.arena.alloc(4 * g.h));
+        let (ctx, hs) = (self.ctx(super::gru::GruStream::CTX), self.state(4 * g.h));
         let (work, z) = (self.tmp(1, g.work_bytes()), self.tmp(2, 2 * (g.n_in + g.h)));
         let hb = bf16_out.then(|| self.arena.alloc(2 * g.h));
         let s = g.stream(CH);
@@ -185,13 +223,48 @@ impl Builder {
     }
     /// One GRU direction over a sequence: x, y may be bound references. Returns nothing (y is the output).
     pub fn gru_seq(&mut self, g: &super::gru_seq::GruSeq, x: usize, y: usize) {
-        let ctx = self.arena.alloc(super::gru_seq::GruSeq::CTX);
+        let ctx = self.ctx(super::gru_seq::GruSeq::CTX);
         let (r, gx, bias) = (self.tmp(3, super::gru_seq::GruSeq::R_BYTES), self.tmp(4, g.gx_bytes()), self.tmp(5, super::gru_seq::GruSeq::BIAS_BYTES));
         let s = g.stream(CH);
         self.w.items.push(Item::Op { kernel: Kernel::GruSeq, args: g.begin_args(ctx, x, y, r, gx, bias), chunks: s.len() / CH, ctx });
         self.w.stream.extend(s);
     }
-    pub fn finish(self) -> (Worker, usize) {
+    /// Position-wise linear into `y` (f32 [w][go]).
+    pub fn pos_linear(&mut self, l: &super::dprnn::PosLinear, x0: usize, x1: Option<usize>, y: usize, w: usize) {
+        let ctx = self.ctx(super::dprnn::PosLinear::CTX);
+        let s = l.stream(CH);
+        self.w.items.push(Item::Op { kernel: Kernel::PosLinear, args: l.begin_args(ctx, x0, x1, y, w), chunks: s.len() / CH, ctx });
+        self.w.stream.extend(s);
+    }
+    /// LayerNorm(o) + x → y (bf16 [w][64]).
+    pub fn ln_res(&mut self, l: &super::dprnn::LnRes, o: usize, x: usize, y: usize, w: usize) {
+        let ctx = self.ctx(super::dprnn::LnRes::CTX);
+        let s = l.stream(CH);
+        self.w.items.push(Item::Op { kernel: Kernel::LnRes, args: l.begin_args(ctx, o, x, y, w), chunks: s.len() / CH, ctx });
+        self.w.stream.extend(s);
+    }
+    /// A batch of per-position GRU cells: state `hs` (bf16 [w][64], persistent), input `x` (bf16 [w][64]); `hn` is a
+    /// [w][64] bf16 temporary, `gi`/`gh` f32 [w][48] temporaries. The new state ends up in `hs`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gru_batch(&mut self, g: &super::dprnn::GruBatch, x: usize, hs: usize, hn: usize, gi: usize, gh: usize, w: usize) {
+        self.ew_raw(4, 0, None, hs, 128 * w); // zero the state on reset
+        for k in 0..4 {
+            let (pi, ph) = g.group(k);
+            self.pos_linear(&pi, x, None, gi, w);
+            self.pos_linear(&ph, hs, None, gh, w);
+            let args = vec![gi as i64, gh as i64, hs as i64, hn as i64, 16 * k as i64, w as i64, (k == 3) as i64];
+            self.w.items.push(Item::Op { kernel: Kernel::Gates, args, chunks: 0, ctx: 0 });
+        }
+    }
+    /// Raw element-wise call (ops 3 copy / 4 zero-on-reset take byte counts).
+    pub fn ew_raw(&mut self, op: i64, x0: usize, x1: Option<usize>, y: usize, n: usize) {
+        let o = |v: Option<usize>| v.map_or(-1, |v| v as i64);
+        self.w.items.push(Item::Op { kernel: Kernel::Ew, args: vec![op, x0 as i64, o(x1), y as i64, -1, n as i64], chunks: 0, ctx: 0 });
+    }
+    /// The worker (its arena sized to what was allocated) and that size.
+    pub fn finish(mut self) -> (Worker, usize) {
+        self.w.arena = self.arena.0;
+        self.w.state = self.state.div_ceil(2 * CH) * 2 * CH;
         (self.w, self.arena.0)
     }
 }
@@ -215,6 +288,8 @@ pub struct HostLayout {
     pub in_bytes: usize,
     /// (worker, offset, bytes) of each weight stream in the weight buffer.
     pub weights: Vec<(usize, usize, usize)>,
+    /// (worker, offset, payload bytes) of each state element (header + payload) in the weight buffer.
+    pub states: Vec<(usize, usize, usize)>,
     pub w_bytes: usize,
     pub outs: Vec<(usize, usize)>,
     pub out_bytes: usize,
@@ -222,7 +297,7 @@ pub struct HostLayout {
 
 impl Design {
     pub fn host_layout(&self) -> HostLayout {
-        let (mut ins, mut outs, mut weights) = (vec![], vec![], vec![]);
+        let (mut ins, mut outs, mut weights, mut states) = (vec![], vec![], vec![], vec![]);
         let (mut ib, mut ob, mut wb) = (0, 0, 0);
         for (i, f) in self.fifos.iter().enumerate() {
             if f.from == End::Host {
@@ -236,18 +311,27 @@ impl Design {
             }
         }
         for (k, w) in self.workers.iter().enumerate() {
+            if w.state > 0 {
+                states.push((k, wb, w.state));
+                wb += HDR + w.state;
+            }
             if !w.stream.is_empty() {
                 weights.push((k, wb, 2 * w.stream.len()));
                 wb += 2 * w.stream.len();
             }
         }
-        HostLayout { ins, in_bytes: ib.max(64), weights, w_bytes: wb.max(64), outs, out_bytes: ob.max(64) }
+        HostLayout { ins, in_bytes: ib.max(64), weights, states, w_bytes: wb.max(64), outs, out_bytes: ob.max(64) }
     }
 
     /// The weight buffer's contents.
     pub fn weight_blob(&self) -> Vec<u8> {
-        let mut b: Vec<u8> = self.workers.iter().flat_map(|w| w.stream.iter().flat_map(|v| v.to_le_bytes())).collect();
-        b.resize(self.host_layout().w_bytes, 0);
+        let lay = self.host_layout();
+        let mut b = vec![0u8; lay.w_bytes];
+        for &(k, off, n) in &lay.weights {
+            for (d, v) in b[off..off + n].chunks_mut(2).zip(&self.workers[k].stream) {
+                d.copy_from_slice(&v.to_le_bytes());
+            }
+        }
         b
     }
 
@@ -268,11 +352,21 @@ impl Design {
         for (i, f) in self.fifos.iter().enumerate() {
             v.push(("io.cc".into(), format!("io_f{i}.o"), vec![format!("-DIO_SYM=g14d_io_f{i}"), format!("-DIO_N={}", HDR + f.bytes)]));
         }
+        for (k, w) in self.workers.iter().enumerate() {
+            if w.state > 0 {
+                v.push(("io.cc".into(), format!("io_s{k}.o"), vec![format!("-DIO_SYM=g14d_io_s{k}"), format!("-DIO_N={}", HDR + w.state)]));
+            }
+        }
+        if self.workers.iter().any(|w| w.state > 0) {
+            v.push(("state.cc".into(), "state.o".into(), vec![]));
+        }
         v
     }
 
     pub fn mlir(&self) -> String {
-        let ar = memref(self.arena, "i8");
+        // kernels take the arena as a fixed nominal type (they get a bare pointer and are told offsets), and each core
+        // reinterprets its own arena, of its own size, to that type
+        let ar = "memref<64xi8>".to_string();
         let wt = memref(2 * CH, "i8");
         let el = |i: usize| memref(HDR + self.fifos[i].bytes, "i8");
         let lay = self.host_layout();
@@ -314,11 +408,17 @@ impl Design {
             let _ = writeln!(m, "    aie.objectfifo.link [{}] -> [@f{dst}] ([{}] [])", names.join(", "), offs.join(", "));
         }
         for (k, w) in self.workers.iter().enumerate() {
-            if !w.stream.is_empty() {
+            if !w.stream.is_empty() || w.state > 0 {
+                // one shim tile per worker: weights (and the state's way in) down, the state back up
                 let s = shim(&mut m);
-                let _ = writeln!(m, "    aie.objectfifo @w{k}({s}, {{%core{k}}}, 2 : i32) : !aie.objectfifo<{wt}>");
+                if w.state > 0 {
+                    let _ = writeln!(m, "    aie.objectfifo @s{k}(%core{k}, {{{s}}}, 1 : i32) : !aie.objectfifo<{}>", memref(HDR + w.state, "i8"));
+                }
+                let depth = if w.wdepth == 0 { 2 } else { w.wdepth };
+                let _ = writeln!(m, "    aie.objectfifo @w{k}({s}, {{%core{k}}}, {depth} : i32) : !aie.objectfifo<{wt}>");
             }
-            let _ = writeln!(m, "    %arena{k} = aie.buffer(%core{k}) {{sym_name = \"arena{k}\"}} : {ar}");
+            let n = if w.arena == 0 { self.arena } else { w.arena.div_ceil(64) * 64 };
+            let _ = writeln!(m, "    %arenas{k} = aie.buffer(%core{k}) {{sym_name = \"arena{k}\"}} : {}", memref(n, "i8"));
         }
         // declarations
         let mut kinds: Vec<Kernel> = vec![];
@@ -336,6 +436,14 @@ impl Design {
             let _ = writeln!(m, "    func.func private @{}_begin({ar}, {ints}) attributes {{link_with = \"{}\"}}", k.sym(), k.obj());
             let _ = writeln!(m, "    func.func private @{}_chunk({ar}, {wt}, i32) attributes {{link_with = \"{}\"}}", k.sym(), k.obj());
         }
+        for (k, w) in self.workers.iter().enumerate() {
+            if w.state > 0 {
+                let _ = writeln!(m, "    func.func private @g14d_io_s{k}_bind({ar}, {}, i32, i32) attributes {{link_with = \"io_s{k}.o\"}}", memref(HDR + w.state, "i8"));
+            }
+        }
+        if self.workers.iter().any(|w| w.state > 0) {
+            let _ = writeln!(m, "    func.func private @g14d_state_in({ar}, {wt}, i32) attributes {{link_with = \"state.o\"}}");
+        }
         for i in 0..self.fifos.len() {
             for d in ["in", "out", "bind"] {
                 let _ = writeln!(m, "    func.func private @g14d_io_f{i}_{d}({ar}, {}, i32, i32) attributes {{link_with = \"io_f{i}.o\"}}", el(i));
@@ -343,7 +451,9 @@ impl Design {
         }
         // cores
         for (k, w) in self.workers.iter().enumerate() {
+            let n = if w.arena == 0 { self.arena } else { w.arena.div_ceil(64) * 64 };
             let _ = writeln!(m, "    %c{k} = aie.core(%core{k}) {{\n      %i0 = arith.constant 0 : index\n      %i1 = arith.constant 1 : index");
+            let _ = writeln!(m, "      %arena{k} = memref.reinterpret_cast %arenas{k} to offset: [0], sizes: [64], strides: [1] : {} to {ar}", memref(n, "i8"));
             let _ = writeln!(m, "      scf.while : () -> () {{\n        %true = arith.constant true\n        scf.condition(%true)\n      }} do {{");
             let mut n = 0;
             let mut cst = |m: &mut String, v: i64| {
@@ -351,6 +461,19 @@ impl Design {
                 let _ = writeln!(m, "        %k{n} = arith.constant {v} : i32");
                 format!("%k{n}")
             };
+            if w.state > 0 {
+                // bind the state element (producer side) to its slot, fill it from the head of the weight stream
+                let e = memref(HDR + w.state, "i8");
+                let (a, b) = (cst(&mut m, STATE_SLOT as i64), cst(&mut m, 2));
+                let _ = writeln!(m, "        %sb = aie.objectfifo.acquire @s{k}(Produce, 1) : {e}");
+                let _ = writeln!(m, "        func.call @g14d_io_s{k}_bind(%arena{k}, %sb, {a}, {b}) : ({ar}, {e}, i32, i32) -> ()");
+                for c in 0..w.state / (2 * CH) {
+                    let o = cst(&mut m, (c * 2 * CH) as i64);
+                    let _ = writeln!(m, "        %sw{c} = aie.objectfifo.acquire @w{k}(Consume, 1) : {wt}");
+                    let _ = writeln!(m, "        func.call @g14d_state_in(%arena{k}, %sw{c}, {o}) : ({ar}, {wt}, i32) -> ()");
+                    let _ = writeln!(m, "        aie.objectfifo.release @w{k}(Consume, 1)");
+                }
+            }
             for (j, it) in w.items.iter().enumerate() {
                 match it {
                     Item::In { fifo, off } | Item::Out { fifo, off } => {
@@ -387,6 +510,9 @@ impl Design {
                     }
                 }
             }
+            if w.state > 0 {
+                let _ = writeln!(m, "        aie.objectfifo.release @s{k}(Produce, 1)");
+            }
             let _ = writeln!(m, "        scf.yield\n      }}\n      aie.end\n    }} {{stack_size = {} : i32}}", self.stack);
         }
         // runtime sequence
@@ -404,12 +530,21 @@ impl Design {
             let n = self.fifos[f].count * (HDR + self.fifos[f].bytes);
             tasks.push((task(&mut m, format!("f{f}"), bd("%in", ti, off, contiguous(n, 1)), false), false));
         }
-        for &(k, off, n) in &lay.weights {
-            tasks.push((task(&mut m, format!("w{k}"), bd("%wts", tw, off, contiguous(n, 1)), false), false));
+        for (k, _) in self.workers.iter().enumerate() {
+            // the state payload, then the weights, through the worker's weight FIFO
+            if let Some(&(_, off, n)) = lay.states.iter().find(|s| s.0 == k) {
+                tasks.push((task(&mut m, format!("w{k}"), bd("%wts", tw, off + HDR, contiguous(n, 1)), false), false));
+            }
+            if let Some(&(_, off, n)) = lay.weights.iter().find(|s| s.0 == k) {
+                tasks.push((task(&mut m, format!("w{k}"), bd("%wts", tw, off, contiguous(n, 1)), false), false));
+            }
         }
         for &(f, off) in &lay.outs {
             let n = HDR + self.fifos[f].bytes;
             tasks.push((task(&mut m, format!("f{f}"), bd("%out", to, off, contiguous(n, 1)), true), true));
+        }
+        for &(k, off, n) in &lay.states {
+            tasks.push((task(&mut m, format!("s{k}"), bd("%wts", tw, off, contiguous(HDR + n, 1)), true), true));
         }
         for &(id, out) in &tasks {
             if out {
@@ -465,6 +600,11 @@ impl Session {
     pub fn output(&self, fifo: usize, d: &Design) -> &[u8] {
         let off = self.layout.outs.iter().find(|x| x.0 == fifo).expect("not a host output").1;
         &self.design.buffer(Self::OUT)[off + HDR..off + HDR + d.fifos[fifo].bytes]
+    }
+    /// Zero every worker's state (the host copy of the weight buffer never holds anything else there): the next run
+    /// syncs the weight buffer again.
+    pub fn reset_state(&mut self) {
+        self.first = true;
     }
     pub fn run(&mut self, timeout_ms: u32) -> crate::xrt::Result<()> {
         let to = if self.first { 1 << Self::IN | 1 << Self::W } else { 1 << Self::IN };

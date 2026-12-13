@@ -96,6 +96,7 @@ impl NpuMid {
     }
     pub fn reset(&mut self) {
         self.reset = true;
+        self.s.reset_state();
     }
     fn put(&mut self, k: usize, v: &[f32]) {
         let r = self.reset;
@@ -133,6 +134,158 @@ impl Drop for NpuMid {
         if t.len() > 10 {
             t.sort_by(|a, b| a.partial_cmp(b).unwrap());
             eprintln!("dpdf-npu mid: {} hops, dispatch p50 {:.0} µs, p99 {:.0} µs, max {:.0} µs", t.len(), t[t.len() / 2], t[t.len() * 99 / 100], t[t.len() - 1]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Dual-path RNN path (two blocks) on the NPU. Per block: two GRU-direction workers (R resident, W streamed per tile
+// of positions) and a tail worker D (fc_intra, LN + residual, inter-frame GRU batch with its state on the core,
+// fc_inter, LN + residual); a memory tile joins [x | y_fwd | y_bwd] into D's one input FIFO.
+//
+//   host ─x─▶ {Rf0, Rb0, mem0} ; Rf0, Rb0 ─y─▶ mem0 ─join─▶ D0 ─x─▶ {Rf1, Rb1, mem1} ; … ─▶ D1 ─x─▶ host
+
+use crate::dpdf::{Dprnn, Rnn};
+use g14d_npu::ops::dprnn::{GruBatch, LnRes, PosLinear};
+use g14d_npu::ops::gru_seq::GruSeq;
+use g14d_npu::ops::worker::{Item, Worker, bound};
+
+pub fn rnn_design(blocks: &[Dprnn; 2], w: usize) -> Design {
+    let bytes = 128 * w;
+    let mut fifos = vec![];
+    let mut workers: Vec<Worker> = vec![];
+    let mut links = vec![];
+    let mut arenas = vec![];
+    let mut src = End::Host;
+    for (bi, blk) in blocks.iter().enumerate() {
+        let (rf, rb, dk) = (3 * bi, 3 * bi + 1, 3 * bi + 2);
+        let fx = fifos.len();
+        // R_f passes x on in its own output element ([x | y_f]), so the tail's output goes to cores only (a state
+        // FIFO next to an output that also feeds a memtile join fails aiecc's pool check: "segment has no drainer")
+        fifos.push(Fifo { bytes, count: 1, from: src, to: vec![End::Worker(rf), End::Worker(rb)] });
+        let (fyf, fyb, fj) = (fx + 1, fx + 2, fx + 3);
+        fifos.push(Fifo { bytes: 2 * bytes, count: 1, from: End::Worker(rf), to: vec![End::Mem(bi)] });
+        fifos.push(Fifo { bytes, count: 1, from: End::Worker(rb), to: vec![End::Mem(bi)] });
+        fifos.push(Fifo { bytes: 3 * bytes + HDR, count: 1, from: End::Mem(bi), to: vec![End::Worker(dk)] });
+        links.push((vec![fyf, fyb], fj));
+        // GRU directions
+        for (dir, fy) in [(0usize, fyf), (1, fyb)] {
+            let g = &blk.intra;
+            let o = dir * 192 * 64;
+            let gs = GruSeq {
+                w: g.w[o..o + 192 * 64].to_vec(),
+                r: g.r[o..o + 192 * 64].to_vec(),
+                bi: g.b[dir * 384..dir * 384 + 192].to_vec(),
+                bh: g.b[dir * 384 + 192..dir * 384 + 384].to_vec(),
+                order: GateOrder::Onnx,
+                reverse: dir == 1,
+                len: w,
+                tile: 8,
+            };
+            let mut b = Builder::default();
+            b.w.items.push(Item::Bind { fifo: fx, slot: 0, produce: false });
+            b.w.items.push(Item::Bind { fifo: fy, slot: 1, produce: true });
+            let y = if dir == 0 {
+                b.ew_raw(3, bound(0, 0), None, bound(1, 0), bytes);
+                bound(1, bytes)
+            } else {
+                bound(1, 0)
+            };
+            b.gru_seq(&gs, bound(0, 0), y);
+            b.w.items.push(Item::Release { fifo: fx, produce: false });
+            b.w.items.push(Item::Release { fifo: fy, produce: true });
+            let (mut wk, a) = b.finish();
+            if dir == 0 {
+                wk.wdepth = 1; // room for its double-size output element
+            }
+            workers.push(wk);
+            arenas.push(a);
+        }
+        // tail D
+        // D produces the next FIFO to be pushed: block 1's input (top of the next iteration) or the host output
+        let fo = fifos.len();
+        let mut b = Builder::default();
+        let hs = b.state(2 * 64 * w);
+        let scratch = b.arena.alloc(4 * 96 * w); // o [w][64] f32, or gi | gh [w][48] f32 each
+        let (o, gi, gh) = (scratch, scratch, scratch + 4 * 48 * w);
+        b.w.items.push(Item::Bind { fifo: fj, slot: 0, produce: false });
+        let out_fifo = fo;
+        b.w.items.push(Item::Bind { fifo: out_fifo, slot: 1, produce: true });
+        let (x, yf, yb, out) = (bound(0, 0), bound(0, bytes), bound(0, 2 * bytes + HDR), bound(1, 0));
+        let fc_intra = PosLinear { k0: 64, k1: 64, go: 64, relu: false, w: blk.fc_intra_w.clone(), b: blk.fc_intra_b.clone() };
+        b.pos_linear(&fc_intra, yf, Some(yb), o, w);
+        b.ln_res(&LnRes { gamma: blk.ln_intra.0.clone(), beta: blk.ln_intra.1.clone() }, o, x, x, w);
+        let gb = GruBatch { wi: blk.inter.wi.clone(), wh: blk.inter.wh.clone(), bi: blk.inter.bi.clone(), bh: blk.inter.bh.clone() };
+        b.gru_batch(&gb, x, hs, out, gi, gh, w);
+        let fcw: Vec<f32> = (0..64).flat_map(|i| (0..64).map(move |j| blk.fc_inter_w[j * 64 + i])).collect();
+        let fc_inter = PosLinear { k0: 64, k1: 0, go: 64, relu: false, w: fcw, b: blk.fc_inter_b.clone() };
+        b.pos_linear(&fc_inter, hs, None, o, w);
+        b.ln_res(&LnRes { gamma: blk.ln_inter.0.clone(), beta: blk.ln_inter.1.clone() }, o, x, out, w);
+        b.w.items.push(Item::Release { fifo: fj, produce: false });
+        b.w.items.push(Item::Release { fifo: out_fifo, produce: true });
+        let (mut wk, a) = b.finish();
+        wk.wdepth = 1;
+        workers.push(wk);
+        arenas.push(a);
+        if bi == 1 {
+            fifos.push(Fifo { bytes, count: 1, from: End::Worker(dk), to: vec![End::Host] });
+        }
+        src = End::Worker(dk);
+    }
+    eprintln!("dpdf-npu rnn (w {w}) arenas: {arenas:?}");
+    let arena = arenas.iter().max().unwrap().div_ceil(1024) * 1024;
+    Design { fifos, links, workers, arena, stack: 5632 }
+}
+
+pub struct NpuRnn {
+    d: Design,
+    s: Session,
+    w: usize,
+    reset: bool,
+    pub times: Vec<f64>,
+}
+
+impl NpuRnn {
+    pub fn open(blocks: &[Dprnn; 2], w: usize, dir: &Path) -> Result<NpuRnn, String> {
+        let d = rnn_design(blocks, w);
+        let tc = Toolchain::discover()?;
+        let (x, i) = d.build(dir, &tc)?;
+        let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
+        Ok(NpuRnn { d, s, w, reset: true, times: vec![] })
+    }
+    pub fn reset(&mut self) {
+        self.reset = true;
+        self.s.reset_state();
+    }
+}
+
+impl Rnn for NpuRnn {
+    fn run(&mut self, x: &mut [f32]) {
+        let r = self.reset;
+        self.reset = false;
+        let buf = self.s.input(0, 0, &self.d);
+        buf[..HDR].fill(0);
+        buf[0] = u8::from(r);
+        for (i, v) in x.iter().enumerate() {
+            buf[HDR + 2 * i..HDR + 2 * i + 2].copy_from_slice(&bf16(*v).to_le_bytes());
+        }
+        let t = std::time::Instant::now();
+        self.s.run(1000).expect("NPU dispatch");
+        self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        let out_fifo = self.d.fifos.len() - 1;
+        let o = self.s.output(out_fifo, &self.d);
+        for (i, v) in x.iter_mut().enumerate().take(64 * self.w) {
+            *v = g14d_npu::ops::from_bf16(u16::from_le_bytes([o[2 * i], o[2 * i + 1]]));
+        }
+    }
+}
+
+impl Drop for NpuRnn {
+    fn drop(&mut self) {
+        let mut t = self.times.clone();
+        if t.len() > 10 {
+            t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            eprintln!("dpdf-npu rnn (w {}): {} hops, dispatch p50 {:.0} µs, p99 {:.0} µs", self.w, t.len(), t[t.len() / 2], t[t.len() * 99 / 100]);
         }
     }
 }

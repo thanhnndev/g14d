@@ -128,7 +128,7 @@ pub enum Backend {
     Ort(Session),
     Rs(crate::onnx_run::Graph),
     /// The layer-by-layer Rust model (`dpdf.rs`), the NPU port's structure.
-    St(Box<crate::dpdf::Model>, Box<crate::dpdf::State>, Box<crate::dpdf::State>, Option<Box<crate::dpdf_npu::NpuMid>>),
+    St(Box<crate::dpdf::Model>, Box<crate::dpdf::State>, Box<crate::dpdf::State>, Option<Box<NpuParts>>),
 }
 
 pub struct Dpdfnet {
@@ -141,6 +141,13 @@ pub struct Dpdfnet {
     ola: Vec<f32>,
     frame: Vec<f32>,
     spec: Vec<f32>,
+}
+
+/// The parts of DPDFNet2 that run on the NPU.
+pub struct NpuParts {
+    pub mid: Option<crate::dpdf_npu::NpuMid>,
+    pub erb: Option<crate::dpdf_npu::NpuRnn>,
+    pub df: Option<crate::dpdf_npu::NpuRnn>,
 }
 
 impl Dpdfnet {
@@ -158,12 +165,26 @@ impl Dpdfnet {
         d
     }
     /// The structured model (bf16) with its embedding GRU and decoder heads on the NPU (`dpdf_npu`).
-    pub fn npu(model: &str) -> Dpdfnet {
+    pub fn npu(model: &str, rnn: bool) -> Dpdfnet {
         crate::dpdf::BF16_ACT.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::dpdf::BF16_STORE.store(rnn, std::sync::atomic::Ordering::Relaxed);
         let mut d = Self::structured(model, true);
-        if let Backend::St(m, _, _, mid) = &mut d.s {
-            let dir = std::env::temp_dir().join("g14d-dpdf-mid");
-            *mid = Some(Box::new(crate::dpdf_npu::NpuMid::open(m, &dir).expect("NPU DPDFNet2 stage")));
+        if let Backend::St(m, _, _, parts) = &mut d.s {
+            let t = std::env::temp_dir();
+            // G14D_NPU_ONLY=erb: only the erb RNN design (debugging context switches)
+            let only_erb = std::env::var("G14D_NPU_ONLY").is_ok_and(|v| v == "erb");
+            let mid = (!only_erb).then(|| crate::dpdf_npu::NpuMid::open(m, &t.join("g14d-dpdf-mid")).expect("NPU DPDFNet2 stage"));
+            let (erb, df) = if only_erb {
+                (Some(crate::dpdf_npu::NpuRnn::open(&m.dprnn_erb, 40, &t.join("g14d-dpdf-rnn-erb")).expect("NPU erb RNN")), None)
+            } else if rnn {
+                (
+                    Some(crate::dpdf_npu::NpuRnn::open(&m.dprnn_erb, 40, &t.join("g14d-dpdf-rnn-erb")).expect("NPU erb RNN")),
+                    Some(crate::dpdf_npu::NpuRnn::open(&m.dprnn_df, 48, &t.join("g14d-dpdf-rnn-df")).expect("NPU df RNN")),
+                )
+            } else {
+                (None, None)
+            };
+            *parts = Some(Box::new(NpuParts { mid, erb, df }));
         }
         d
     }
@@ -243,8 +264,16 @@ impl Denoiser for Dpdfnet {
                 self.spec.copy_from_slice(o["spec_e"].f());
                 self.state.copy_from_slice(o["state_out"].f());
             }
-            Backend::St(m, st, _, mid) => {
-                let o = m.hop_mid(st, &self.spec, mid.as_deref_mut().map(|x| x as &mut dyn crate::dpdf::Mid));
+            Backend::St(m, st, _, parts) => {
+                let hooks = match parts.as_deref_mut() {
+                    Some(p) => crate::dpdf::Hooks {
+                        mid: p.mid.as_mut().map(|m| m as &mut dyn crate::dpdf::Mid),
+                        erb_rnn: p.erb.as_mut().map(|r| r as &mut dyn crate::dpdf::Rnn),
+                        df_rnn: p.df.as_mut().map(|r| r as &mut dyn crate::dpdf::Rnn),
+                    },
+                    None => crate::dpdf::Hooks::default(),
+                };
+                let o = m.hop_mid(st, &self.spec, hooks);
                 self.spec.copy_from_slice(&o);
             }
         }
@@ -257,10 +286,11 @@ impl Denoiser for Dpdfnet {
         self.ola[HOP..].fill(0.0);
     }
     fn reset(&mut self) {
-        if let Backend::St(_, st, init, mid) = &mut self.s {
+        if let Backend::St(_, st, init, parts) = &mut self.s {
             **st = (**init).clone();
-            if let Some(m) = mid {
-                m.reset();
+            if let Some(p) = parts {
+                p.mid.iter_mut().for_each(|m| m.reset());
+                p.erb.iter_mut().chain(p.df.iter_mut()).for_each(|r| r.reset());
             }
         }
         self.state.copy_from_slice(&self.init);

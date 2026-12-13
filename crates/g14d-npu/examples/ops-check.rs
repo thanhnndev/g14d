@@ -120,6 +120,75 @@ fn check(name: &str, ops: Vec<Op>, n_in: usize, steps: usize) -> R<()> {
 }
 
 /// One GRU direction over `len` positions, x and y bound in place in their FIFO elements.
+/// A batch of `w` per-position GRU cells (hidden 64, PyTorch gate order), state on the core across dispatches.
+fn gbatch(w: usize, steps: usize) -> R<()> {
+    use g14d_npu::ops::dprnn::GruBatch;
+    use g14d_npu::ops::round_bf16 as rb;
+    use g14d_npu::ops::worker::{Builder, bound};
+    let mut rng = Rng(0x2468_ace0);
+    let sc = 2.0 / 8.0;
+    let g = GruBatch { wi: rng.vec(192 * 64, sc), wh: rng.vec(192 * 64, sc), bi: rng.vec(192, 0.5), bh: rng.vec(192, 0.5) };
+    let mut b = Builder::default();
+    let hs = b.state(128 * w);
+    let gi = b.arena.alloc(4 * 96 * w);
+    b.w.items.push(Item::Bind { fifo: 0, slot: 0, produce: false });
+    b.w.items.push(Item::Bind { fifo: 1, slot: 1, produce: true });
+    b.gru_batch(&g, bound(0, 0), hs, bound(1, 0), gi, gi + 4 * 48 * w, w);
+    b.w.items.push(Item::Release { fifo: 0, produce: false });
+    b.w.items.push(Item::Release { fifo: 1, produce: true });
+    let (wk, arena) = b.finish();
+    let d = Design {
+        fifos: vec![Fifo { bytes: 128 * w, count: 1, from: End::Host, to: vec![End::Worker(0)] }, Fifo { bytes: 128 * w, count: 1, from: End::Worker(0), to: vec![End::Host] }],
+        links: vec![],
+        workers: vec![wk],
+        arena: arena.div_ceil(1024) * 1024,
+        stack: 5632,
+    };
+    let tc = Toolchain::discover()?;
+    let (xclbin, insts) = d.build(&std::env::temp_dir().join(format!("g14d-ops-gbatch-{w}")), &tc)?;
+    let mut s = Session::open(&d, &xclbin, &insts)?;
+    println!("gbatch w {w}: arena {} B, {} KB weights per dispatch", d.arena, d.workers[0].stream.len() / 512);
+    let mut h = vec![0f32; 64 * w];
+    let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+    let (mut worst, mut times) = (0f32, vec![]);
+    for t in 0..steps {
+        let x: Vec<f32> = rng.vec(64 * w, 1.5).into_iter().map(rb).collect();
+        let buf = s.input(0, 0, &d);
+        buf.fill(0);
+        buf[0] = u8::from(t == 0);
+        for (i, v) in x.iter().enumerate() {
+            buf[64 + 2 * i..66 + 2 * i].copy_from_slice(&bf16(*v).to_le_bytes());
+        }
+        let t0 = Instant::now();
+        s.run(1000)?;
+        times.push(t0.elapsed().as_secs_f64() * 1e6);
+        let got: Vec<f32> = s.output(1, &d).chunks(2).map(|b| g14d_npu::ops::from_bf16(u16::from_le_bytes([b[0], b[1]]))).collect();
+        let mut e = 0f32;
+        for p in 0..w {
+            let (xp, hp) = (&x[64 * p..64 * p + 64], &h[64 * p..64 * p + 64]);
+            let mv = |m: &[f32], r: usize, v: &[f32]| -> f32 { (0..64).map(|k| rb(m[r * 64 + k]) * rb(v[k])).sum() };
+            let mut hn = [0f32; 64];
+            for j in 0..64 {
+                let r = sig(mv(&g.wi, j, xp) + g.bi[j] + mv(&g.wh, j, hp) + g.bh[j]);
+                let z = sig(mv(&g.wi, 64 + j, xp) + g.bi[64 + j] + mv(&g.wh, 64 + j, hp) + g.bh[64 + j]);
+                let n = (mv(&g.wi, 128 + j, xp) + g.bi[128 + j] + r * (mv(&g.wh, 128 + j, hp) + g.bh[128 + j])).tanh();
+                hn[j] = (hp[j] - n) * z + n;
+            }
+            for j in 0..64 {
+                e = e.max((hn[j] - got[64 * p + j]).abs());
+            }
+        }
+        if t < 4 {
+            println!("  step {t}: max err {e:.2e}; got[0..4] {:?}", &got[..4]);
+        }
+        worst = worst.max(e);
+        h.copy_from_slice(&got); // one-step error: continue from the NPU's state
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("  worst {worst:.2e} over {steps} steps; dispatch p50 {:.0} µs", times[times.len() / 2]);
+    Ok(())
+}
+
 fn gseq(len: usize, tile: usize, reverse: bool, steps: usize) -> R<()> {
     use g14d_npu::ops::gru_seq::GruSeq;
     use g14d_npu::ops::worker::{Builder, bound};
@@ -199,6 +268,7 @@ fn main() -> R<()> {
             let (g, gi, go) = (n(1, 16), n(2, 16), n(3, 32));
             check(&format!("lin-{g}-{gi}-{go}"), vec![Op::Lin(lin(&mut rng, g, gi, go, true))], g * gi, n(4, 10))
         }
+        Some("gbatch") => gbatch(n(1, 40), 10),
         Some("gseq") => gseq(n(1, 48), n(2, 8), a.get(3).is_some_and(|v| v == "rev"), 10),
         Some("chain") => {
             let ops = vec![Op::Lin(lin(&mut rng, 1, 512, 256, true)), Op::Gru(gru(&mut rng, 256, 256, GateOrder::Torch)), Op::Lin(lin(&mut rng, 16, 16, 32, true))];

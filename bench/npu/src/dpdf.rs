@@ -111,14 +111,14 @@ fn layer_norm(x: &mut [f32], w: &[f32], b: &[f32]) {
 /// One dual-path RNN block on `[w][64]`: intra BiGRU over positions + fc + LN + residual, then a per-position GRU cell
 /// across frames (state `h`, `[w][64]`) + fc + LN + residual.
 pub struct Dprnn {
-    intra: BiGru,
-    fc_intra_w: Vec<f32>, // [128][64] (in × out)
-    fc_intra_b: Vec<f32>,
-    ln_intra: (Vec<f32>, Vec<f32>),
-    inter: GruCell,
-    fc_inter_w: Vec<f32>, // [64][64] (out × in)
-    fc_inter_b: Vec<f32>,
-    ln_inter: (Vec<f32>, Vec<f32>),
+    pub intra: BiGru,
+    pub fc_intra_w: Vec<f32>, // [128][64] (in × out)
+    pub fc_intra_b: Vec<f32>,
+    pub ln_intra: (Vec<f32>, Vec<f32>),
+    pub inter: GruCell,
+    pub fc_inter_w: Vec<f32>, // [64][64] (out × in)
+    pub fc_inter_b: Vec<f32>,
+    pub ln_inter: (Vec<f32>, Vec<f32>),
 }
 impl Dprnn {
     fn load(g: &Graph, base: &str) -> Dprnn {
@@ -301,15 +301,26 @@ impl Skip {
 pub trait Mid {
     fn run(&mut self, xe: &[f32], xd: &[f32]) -> (Vec<f32>, Vec<f32>);
 }
+/// Replaces both dual-path RNN blocks of one path (in place on `[w][64]`).
+pub trait Rnn {
+    fn run(&mut self, x: &mut [f32]);
+}
+/// Stages run elsewhere (the NPU) instead of on the CPU.
+#[derive(Default)]
+pub struct Hooks<'a> {
+    pub mid: Option<&'a mut dyn Mid>,
+    pub erb_rnn: Option<&'a mut dyn Rnn>,
+    pub df_rnn: Option<&'a mut dyn Rnn>,
+}
 
 pub struct Model {
     wnorm: f32,
     erb_conv0: (Vec<f32>, Vec<f32>), // [64][1][3][3], bias
     erb_conv: [DwPw; 3],
-    dprnn_erb: [Dprnn; 2],
+    pub dprnn_erb: [Dprnn; 2],
     df_conv0: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), // re [32][1][3][3], im [32][1][3][3], pw [64][64], pw bias
     df_conv1: DwPw,
-    dprnn_df: [Dprnn; 2],
+    pub dprnn_df: [Dprnn; 2],
     pub df_fc_emb: Grouped,
     pub erb_fc_emb: Grouped,
     pub emb_in: Grouped,
@@ -418,7 +429,7 @@ impl Model {
 
     /// One hop. `spec`: [481][2] unscaled; returns the enhanced spectrum [481][2] (unscaled).
     pub fn hop(&self, st: &mut State, spec: &[f32]) -> Vec<f32> {
-        self.hop_mid(st, spec, None)
+        self.hop_mid(st, spec, Hooks::default())
     }
 
     /// Embedding GRU and the two decoder heads on the CPU: returns d ([40][64], erb decoder input after erb_fc_emb)
@@ -451,7 +462,7 @@ impl Model {
         (d, coefs)
     }
 
-    pub fn hop_mid(&self, st: &mut State, spec: &[f32], mid: Option<&mut dyn Mid>) -> Vec<f32> {
+    pub fn hop_mid(&self, st: &mut State, spec: &[f32], hooks: Hooks) -> Vec<f32> {
         // ---- features (host) ----
         let s: Vec<f32> = spec.iter().map(|v| v * self.wnorm).collect();
         let mut erb = [0f32; NB];
@@ -495,8 +506,26 @@ impl Model {
         let e2 = self.erb_conv[1].run(&e1, 160);
         let e3 = self.erb_conv[2].run(&e2, 80);
         let mut xe = e3.clone();
-        for (b, blk) in self.dprnn_erb.iter().enumerate() {
-            blk.run(&mut xe, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C]);
+        match hooks.erb_rnn {
+            Some(r) => {
+                let x0 = xe.clone();
+                r.run(&mut xe);
+                // G14D_DEBUG_RNN: also run the CPU blocks (on their own state) and print the gap per hop
+                if std::env::var_os("G14D_DEBUG_RNN").is_some() {
+                    let mut xc = x0;
+                    for (b, blk) in self.dprnn_erb.iter().enumerate() {
+                        blk.run(&mut xc, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C]);
+                    }
+                    let e = xc.iter().zip(&xe).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    let m = xc.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    eprintln!("erb rnn: max |npu - cpu| {e:.3e} (max |cpu| {m:.3}); cpu[0..4] {:?} npu[0..4] {:?}", &xc[..4], &xe[..4]);
+                }
+            }
+            None => {
+                for (b, blk) in self.dprnn_erb.iter().enumerate() {
+                    blk.run(&mut xe, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C]);
+                }
+            }
         }
 
         // ---- df encoder ----
@@ -520,12 +549,17 @@ impl Model {
         }
         let c0 = pointwise(&c0, NDF, pw, pb, C);
         let mut xd = self.df_conv1.run(&c0, NDF);
-        for (b, blk) in self.dprnn_df.iter().enumerate() {
-            blk.run(&mut xd, W_DF, &mut st.h_df[b * W_DF * C..(b + 1) * W_DF * C]);
+        match hooks.df_rnn {
+            Some(r) => r.run(&mut xd),
+            None => {
+                for (b, blk) in self.dprnn_df.iter().enumerate() {
+                    blk.run(&mut xd, W_DF, &mut st.h_df[b * W_DF * C..(b + 1) * W_DF * C]);
+                }
+            }
         }
 
         // ---- embedding + decoder heads (on the NPU when `mid` is given) ----
-        let (mut d, mut coefs) = match mid {
+        let (mut d, mut coefs) = match hooks.mid {
             Some(m) => m.run(&xe, &xd),
             None => self.mid_cpu(st, &xe, &xd),
         };

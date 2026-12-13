@@ -53,7 +53,7 @@ fn one_core(ops: &[Op], n_in: usize) -> Design {
     }
     w.items.push(Item::Out { fifo: 1, off: out.0 });
     Design {
-        fifos: vec![Fifo { bytes: 2 * n_in, from: End::Host, to: vec![End::Worker(0)] }, Fifo { bytes: out.1, from: End::Worker(0), to: vec![End::Host] }],
+        fifos: vec![Fifo { bytes: 2 * n_in, count: 1, from: End::Host, to: vec![End::Worker(0)] }, Fifo { bytes: out.1, count: 1, from: End::Worker(0), to: vec![End::Host] }],
         workers: vec![w],
         arena: a.0.div_ceil(1024) * 1024,
         stack: 6144,
@@ -90,7 +90,7 @@ fn check(name: &str, ops: Vec<Op>, n_in: usize, steps: usize) -> R<()> {
     let (mut worst, mut times) = (0f32, vec![]);
     for t in 0..steps {
         let x = rng.vec(n_in, 1.5);
-        let buf = s.input(0, &d);
+        let buf = s.input(0, 0, &d);
         buf.fill(0);
         buf[0] = u8::from(t == 0);
         for (i, v) in x.iter().enumerate() {

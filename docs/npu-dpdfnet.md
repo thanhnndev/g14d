@@ -110,3 +110,20 @@ Library rules agreed with the coordinator (2026-12-13): every bf16 kernel sets `
 `ops::build` for chained designs passes `--expand-load-pdis --reconfig-teardown` by default (via
 `Toolchain::build_full_elf_with`; SFace 6.96 → 4.67 ms, bit-exact). To do when DTLN is next touched: rerun it with
 `conv_even` and report whether its 48.4 dB gap to ORT closes.
+
+### Step: embedding + decoder heads on the NPU (2026-12-13)
+
+`bench/npu/src/dpdf_npu.rs` builds DPDFNet2's middle (erb/df fc_emb, embedding GRU, erb-decoder head with 2 GRUs,
+df-decoder head with 2 GRUs + skip + tanh; 2.3 M weights) from `g14d_npu::ops` as three workers (one core each,
+W0 → W1 ∥ W2), weights streamed (4.3 MB per hop), GRU states on the cores. The rest of the hop stays on the CPU
+(`dpdf.rs`, bf16 emulation). Engine `dpdfnet2-npu`:
+
+| check | result |
+|---|---|
+| vs ORT (p257_008) | 56.0 dB (bf16 emulation: 55.9 dB; NPU vs emulation 62.3 dB) |
+| café quick check, 10 files | SI-SDR 17.02, STOI 0.932, SIG 3.36, BAK 3.98, OVRL 3.07, P.808 3.52 (= f32) |
+| dispatch per hop | p50 1.19 ms, p99 1.60 ms, max 2.05 ms |
+
+Library pieces this needed: workers with several ops in an arena, run-time sized kernels (one object per kernel
+type), a FIFO carrying two elements per dispatch (a core has two input DMA channels; one is the weights), shared
+temporaries per worker, element-wise add/tanh/relu.

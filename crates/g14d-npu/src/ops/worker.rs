@@ -20,6 +20,8 @@ pub enum End {
 #[derive(Debug, Clone)]
 pub struct Fifo {
     pub bytes: usize,
+    /// Elements per dispatch (a host input may carry several, e.g. two tensors through one DMA channel).
+    pub count: usize,
     pub from: End,
     pub to: Vec<End>,
 }
@@ -38,30 +40,36 @@ pub enum Item {
 pub enum Kernel {
     Gru,
     Linear,
+    /// Element-wise (no weights): add / tanh / relu.
+    Ew,
 }
 impl Kernel {
     fn file(self) -> &'static str {
         match self {
             Kernel::Gru => "gru_bf16.cc",
             Kernel::Linear => "linear_bf16.cc",
+            Kernel::Ew => "ew_bf16.cc",
         }
     }
     fn obj(self) -> &'static str {
         match self {
             Kernel::Gru => "gru_bf16.o",
             Kernel::Linear => "linear_bf16.o",
+            Kernel::Ew => "ew_bf16.o",
         }
     }
     fn sym(self) -> &'static str {
         match self {
             Kernel::Gru => "g14d_gru",
             Kernel::Linear => "g14d_lin",
+            Kernel::Ew => "g14d_ew",
         }
     }
     fn n_args(self) -> usize {
         match self {
             Kernel::Gru => 9,
             Kernel::Linear => 8,
+            Kernel::Ew => 6,
         }
     }
 }
@@ -86,6 +94,80 @@ impl Arena {
         let o = self.0;
         self.0 += bytes.div_ceil(64) * 64;
         o
+    }
+}
+
+/// Element-wise op codes of `Kernel::Ew`.
+#[derive(Debug, Clone, Copy)]
+pub enum Ew {
+    Add = 0,
+    Tanh = 1,
+    Relu = 2,
+}
+
+/// Builds one worker: allocates its arena and appends items. Offsets returned are arena byte offsets.
+#[derive(Debug, Default)]
+pub struct Builder {
+    pub arena: Arena,
+    pub w: Worker,
+    /// Temporaries shared by the ops of this worker (they run one after another): (offset, bytes).
+    scratch: Vec<(usize, usize)>,
+}
+impl Builder {
+    /// A temporary region of at least `bytes`, valid until the next op that uses scratch slot `slot`.
+    fn tmp(&mut self, slot: usize, bytes: usize) -> usize {
+        while self.scratch.len() <= slot {
+            self.scratch.push((0, 0));
+        }
+        if self.scratch[slot].1 < bytes {
+            self.scratch[slot] = (self.arena.alloc(bytes), bytes);
+        }
+        self.scratch[slot].0
+    }
+    /// Receive FIFO `fifo` of `bytes` payload into a new arena region; returns its offset.
+    pub fn input(&mut self, fifo: usize, bytes: usize) -> usize {
+        let off = self.arena.alloc(bytes);
+        self.w.items.push(Item::In { fifo, off });
+        off
+    }
+    pub fn output(&mut self, fifo: usize, off: usize) {
+        self.w.items.push(Item::Out { fifo, off });
+    }
+    /// Linear on the bf16 input at `x`; returns (f32 output, bf16 output if `bf16_out`).
+    pub fn linear(&mut self, l: &super::linear::Linear, x: usize, bf16_out: bool) -> (usize, Option<usize>) {
+        // with a bf16 output the f32 accumulator is a temporary
+        let ctx = self.arena.alloc(super::linear::Linear::CTX);
+        let y = if bf16_out { self.tmp(0, 4 * l.n_out()) } else { self.arena.alloc(4 * l.n_out()) };
+        let yb = bf16_out.then(|| self.arena.alloc(2 * l.n_out()));
+        self.linear_into(l, x, ctx, y, yb);
+        (y, yb)
+    }
+    /// Linear writing to given regions (e.g. a slice of a larger buffer).
+    pub fn linear_into(&mut self, l: &super::linear::Linear, x: usize, ctx: usize, y: usize, yb: Option<usize>) {
+        let s = l.stream(CH);
+        self.w.items.push(Item::Op { kernel: Kernel::Linear, args: l.begin_args(ctx, x, y, yb), chunks: s.len() / CH, ctx });
+        self.w.stream.extend(s);
+    }
+    /// GRU step on the bf16 input at `x`; returns (f32 state, bf16 copy of the new state if `bf16_out`).
+    pub fn gru(&mut self, g: &super::gru::GruStream, x: usize, bf16_out: bool) -> (usize, Option<usize>) {
+        let (ctx, hs) = (self.arena.alloc(super::gru::GruStream::CTX), self.arena.alloc(4 * g.h));
+        let (work, z) = (self.tmp(1, g.work_bytes()), self.tmp(2, 2 * (g.n_in + g.h)));
+        let hb = bf16_out.then(|| self.arena.alloc(2 * g.h));
+        let s = g.stream(CH);
+        self.w.items.push(Item::Op { kernel: Kernel::Gru, args: g.begin_args(ctx, x, hs, hb, work, z), chunks: s.len() / CH, ctx });
+        self.w.stream.extend(s);
+        (hs, hb)
+    }
+    /// Element-wise op on f32 inputs; returns (f32 output, bf16 output) as requested.
+    pub fn ew(&mut self, op: Ew, x0: usize, x1: Option<usize>, n: usize, f32_out: bool, bf16_out: bool) -> (Option<usize>, Option<usize>) {
+        let y = f32_out.then(|| self.arena.alloc(4 * n));
+        let yb = bf16_out.then(|| self.arena.alloc(2 * n));
+        let o = |v: Option<usize>| v.map_or(-1, |v| v as i64);
+        self.w.items.push(Item::Op { kernel: Kernel::Ew, args: vec![op as i64, x0 as i64, o(x1), o(y), o(yb), n as i64], chunks: 0, ctx: 0 });
+        (y, yb)
+    }
+    pub fn finish(self) -> (Worker, usize) {
+        (self.w, self.arena.0)
     }
 }
 
@@ -118,9 +200,10 @@ impl Design {
         for (i, f) in self.fifos.iter().enumerate() {
             if f.from == End::Host {
                 ins.push((i, ib));
-                ib += HDR + f.bytes;
+                ib += f.count * (HDR + f.bytes);
             }
             if f.to.contains(&End::Host) {
+                assert_eq!(f.count, 1, "host outputs carry one element");
                 outs.push((i, ob));
                 ob += HDR + f.bytes;
             }
@@ -262,7 +345,7 @@ impl Design {
             t
         };
         for &(f, off) in &lay.ins {
-            let n = HDR + self.fifos[f].bytes;
+            let n = self.fifos[f].count * (HDR + self.fifos[f].bytes);
             tasks.push((task(&mut m, format!("f{f}"), bd("%in", ti, off, contiguous(n, 1)), false), false));
         }
         for &(k, off, n) in &lay.weights {
@@ -317,10 +400,11 @@ impl Session {
         design.buffer_mut(Self::W).copy_from_slice(&d.weight_blob());
         Ok(Session { design, layout, first: true })
     }
-    /// Payload of host input FIFO `fifo` (after its header), to fill before `run`.
-    pub fn input(&mut self, fifo: usize, d: &Design) -> &mut [u8] {
+    /// Element `k` (header + payload) of host input FIFO `fifo`, to fill before `run`.
+    pub fn input(&mut self, fifo: usize, k: usize, d: &Design) -> &mut [u8] {
         let off = self.layout.ins.iter().find(|x| x.0 == fifo).expect("not a host input").1;
-        &mut self.design.buffer_mut(Self::IN)[off..off + HDR + d.fifos[fifo].bytes]
+        let e = HDR + d.fifos[fifo].bytes;
+        &mut self.design.buffer_mut(Self::IN)[off + k * e..off + (k + 1) * e]
     }
     pub fn output(&self, fifo: usize, d: &Design) -> &[u8] {
         let off = self.layout.outs.iter().find(|x| x.0 == fifo).expect("not a host output").1;

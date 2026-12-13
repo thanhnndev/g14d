@@ -128,7 +128,7 @@ pub enum Backend {
     Ort(Session),
     Rs(crate::onnx_run::Graph),
     /// The layer-by-layer Rust model (`dpdf.rs`), the NPU port's structure.
-    St(Box<crate::dpdf::Model>, Box<crate::dpdf::State>, Box<crate::dpdf::State>),
+    St(Box<crate::dpdf::Model>, Box<crate::dpdf::State>, Box<crate::dpdf::State>, Option<Box<crate::dpdf_npu::NpuMid>>),
 }
 
 pub struct Dpdfnet {
@@ -153,7 +153,17 @@ impl Dpdfnet {
         if let Backend::Rs(g) = &d.s {
             let m = crate::dpdf::Model::load(&if bf16 { g.weights_bf16() } else { g.clone() });
             let st = m.state(&d.init[..481], &d.init[481..577]);
-            d.s = Backend::St(Box::new(m), Box::new(st.clone()), Box::new(st));
+            d.s = Backend::St(Box::new(m), Box::new(st.clone()), Box::new(st), None);
+        }
+        d
+    }
+    /// The structured model (bf16) with its embedding GRU and decoder heads on the NPU (`dpdf_npu`).
+    pub fn npu(model: &str) -> Dpdfnet {
+        crate::dpdf::BF16_ACT.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut d = Self::structured(model, true);
+        if let Backend::St(m, _, _, mid) = &mut d.s {
+            let dir = std::env::temp_dir().join("g14d-dpdf-mid");
+            *mid = Some(Box::new(crate::dpdf_npu::NpuMid::open(m, &dir).expect("NPU DPDFNet2 stage")));
         }
         d
     }
@@ -233,8 +243,8 @@ impl Denoiser for Dpdfnet {
                 self.spec.copy_from_slice(o["spec_e"].f());
                 self.state.copy_from_slice(o["state_out"].f());
             }
-            Backend::St(m, st, _) => {
-                let o = m.hop(st, &self.spec);
+            Backend::St(m, st, _, mid) => {
+                let o = m.hop_mid(st, &self.spec, mid.as_deref_mut().map(|x| x as &mut dyn crate::dpdf::Mid));
                 self.spec.copy_from_slice(&o);
             }
         }
@@ -247,8 +257,11 @@ impl Denoiser for Dpdfnet {
         self.ola[HOP..].fill(0.0);
     }
     fn reset(&mut self) {
-        if let Backend::St(_, st, init) = &mut self.s {
+        if let Backend::St(_, st, init, mid) = &mut self.s {
             **st = (**init).clone();
+            if let Some(m) = mid {
+                m.reset();
+            }
         }
         self.state.copy_from_slice(&self.init);
         self.buf.fill(0.0);

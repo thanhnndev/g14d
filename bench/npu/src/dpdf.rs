@@ -208,11 +208,11 @@ fn pointwise(x: &[f32], w: usize, pw: &[f32], b: &[f32], n: usize) -> Vec<f32> {
 
 /// Grouped linear (`[G][in][out]` weights), + bias, optional ReLU.
 pub struct Grouped {
-    w: Vec<f32>,
-    b: Vec<f32>,
-    g: usize,
-    gi: usize,
-    go: usize,
+    pub w: Vec<f32>,
+    pub b: Vec<f32>,
+    pub g: usize,
+    pub gi: usize,
+    pub go: usize,
 }
 impl Grouped {
     fn load(gr: &Graph, base: &str) -> Grouped {
@@ -290,6 +290,11 @@ impl Skip {
     }
 }
 
+/// Replaces [`Model::mid_cpu`] (the NPU stage).
+pub trait Mid {
+    fn run(&mut self, xe: &[f32], xd: &[f32]) -> (Vec<f32>, Vec<f32>);
+}
+
 pub struct Model {
     wnorm: f32,
     erb_conv0: (Vec<f32>, Vec<f32>), // [64][1][3][3], bias
@@ -298,22 +303,22 @@ pub struct Model {
     df_conv0: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), // re [32][1][3][3], im [32][1][3][3], pw [64][64], pw bias
     df_conv1: DwPw,
     dprnn_df: [Dprnn; 2],
-    df_fc_emb: Grouped,
-    erb_fc_emb: Grouped,
-    emb_in: Grouped,
-    emb_gru: GruCell,
-    emb_out: Grouped,
-    ed_in: Grouped,
-    ed_gru: [GruCell; 2],
-    ed_out: Grouped,
-    ed_fc: Grouped,
+    pub df_fc_emb: Grouped,
+    pub erb_fc_emb: Grouped,
+    pub emb_in: Grouped,
+    pub emb_gru: GruCell,
+    pub emb_out: Grouped,
+    pub ed_in: Grouped,
+    pub ed_gru: [GruCell; 2],
+    pub ed_out: Grouped,
+    pub ed_fc: Grouped,
     skips: [Skip; 4], // conv3p, conv2p, conv1p, conv0p
     ups: [Up; 3],     // convt3 (k2), convt2 (k2), convt1 (k3)
     out_conv: (Vec<f32>, f32), // [64][3] ([1][64][1][3]), bias
-    dd_in: Grouped,
-    dd_gru: [GruCell; 2],
-    dd_skip: Grouped,
-    dd_out: Grouped,
+    pub dd_in: Grouped,
+    pub dd_gru: [GruCell; 2],
+    pub dd_skip: Grouped,
+    pub dd_out: Grouped,
     convp: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), // convs.0 [5][32][5][1], convs.1, pw [10][10], pw bias
 }
 
@@ -406,6 +411,40 @@ impl Model {
 
     /// One hop. `spec`: [481][2] unscaled; returns the enhanced spectrum [481][2] (unscaled).
     pub fn hop(&self, st: &mut State, spec: &[f32]) -> Vec<f32> {
+        self.hop_mid(st, spec, None)
+    }
+
+    /// Embedding GRU and the two decoder heads on the CPU: returns d ([40][64], erb decoder input after erb_fc_emb)
+    /// and the df coefficients before the temporal conv ([96][10], after tanh).
+    pub fn mid_cpu(&self, st: &mut State, xe: &[f32], xd: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let mut cat = self.erb_fc_emb.run(xe, true);
+        cat.extend(self.df_fc_emb.run(xd, true));
+        let x = self.emb_in.run(&cat, true);
+        self.emb_gru.step(&x, &mut st.h_emb);
+        let emb = self.emb_out.run(&st.h_emb, true);
+        let mut x = self.ed_in.run(&emb, true);
+        for (l, cell) in self.ed_gru.iter().enumerate() {
+            let h = &mut st.h_ed[l * H..(l + 1) * H];
+            cell.step(&x, h);
+            x = h.to_vec();
+        }
+        let x = self.ed_out.run(&x, true);
+        let d = self.ed_fc.run(&x, true);
+        let mut x = self.dd_in.run(&emb, true);
+        for (l, cell) in self.dd_gru.iter().enumerate() {
+            let h = &mut st.h_dd[l * H..(l + 1) * H];
+            cell.step(&x, h);
+            x = h.to_vec();
+        }
+        let skip = self.dd_skip.run(&emb, false);
+        for (a, b) in x.iter_mut().zip(&skip) {
+            *a += b;
+        }
+        let coefs = self.dd_out.run(&x, false).iter().map(|v| v.tanh()).collect();
+        (d, coefs)
+    }
+
+    pub fn hop_mid(&self, st: &mut State, spec: &[f32], mid: Option<&mut dyn Mid>) -> Vec<f32> {
         // ---- features (host) ----
         let s: Vec<f32> = spec.iter().map(|v| v * self.wnorm).collect();
         let mut erb = [0f32; NB];
@@ -478,22 +517,11 @@ impl Model {
             blk.run(&mut xd, W_DF, &mut st.h_df[b * W_DF * C..(b + 1) * W_DF * C]);
         }
 
-        // ---- embedding ----
-        let mut cat = self.erb_fc_emb.run(&xe, true);
-        cat.extend(self.df_fc_emb.run(&xd, true));
-        let x = self.emb_in.run(&cat, true);
-        self.emb_gru.step(&x, &mut st.h_emb);
-        let emb = self.emb_out.run(&st.h_emb, true);
-
-        // ---- erb decoder → mask ----
-        let mut x = self.ed_in.run(&emb, true);
-        for (l, cell) in self.ed_gru.iter().enumerate() {
-            let h = &mut st.h_ed[l * H..(l + 1) * H];
-            cell.step(&x, h);
-            x = h.to_vec();
-        }
-        let x = self.ed_out.run(&x, true);
-        let mut d = self.ed_fc.run(&x, true); // [40][64]
+        // ---- embedding + decoder heads (on the NPU when `mid` is given) ----
+        let (mut d, mut coefs) = match mid {
+            Some(m) => m.run(&xe, &xd),
+            None => self.mid_cpu(st, &xe, &xd),
+        };
         self.skips[0].add(&e3, &mut d);
         let mut d = self.ups[0].run(&d, 40);
         self.skips[1].add(&e2, &mut d);
@@ -516,18 +544,6 @@ impl Model {
         }
         mask[480] = mask[478];
 
-        // ---- df decoder → coefs [96][5][2] ----
-        let mut x = self.dd_in.run(&emb, true);
-        for (l, cell) in self.dd_gru.iter().enumerate() {
-            let h = &mut st.h_dd[l * H..(l + 1) * H];
-            cell.step(&x, h);
-            x = h.to_vec();
-        }
-        let skip = self.dd_skip.run(&emb, false);
-        for (a, b) in x.iter_mut().zip(&skip) {
-            *a += b;
-        }
-        let mut coefs: Vec<f32> = self.dd_out.run(&x, false).iter().map(|v| v.tanh()).collect();
         st.convp_buf.copy_within(NDF * C.., 0);
         st.convp_buf[4 * NDF * C..].copy_from_slice(&c0);
         let (k0, k1, pw, pb) = &self.convp;

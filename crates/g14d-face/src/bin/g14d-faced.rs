@@ -25,6 +25,7 @@ const PATH: &str = "/dev/thanhnn/G14d/Face";
 const JOB_IFACE: &str = "dev.thanhnn.G14d1.Face.Job";
 const ACTION_SELF: &str = "dev.thanhnn.g14d.face.enroll-self";
 const ACTION_CONFIGURE: &str = "dev.thanhnn.g14d.face.configure";
+const ACTION_KEYRING: &str = "dev.thanhnn.g14d.face.keyring";
 const MAX_LINE: usize = 512;
 
 /// uid of a user name.
@@ -78,6 +79,34 @@ fn serve_pam(core: &Core, mut s: UnixStream, root: bool) {
         let _ = s.write_all(format!("{l}\n").as_bytes());
     };
     let f: Vec<&str> = line.trim_end().split(' ').collect();
+    let Some(peer) = peer_uid(&s) else {
+        return reply(&mut s, "UNAVAIL no peer credentials");
+    };
+    // The login keyring's password, for pam_g14face.so keyring at login. Root callers only: root can read the
+    // sealed file anyway.
+    if let ["G14FACE1", "SECRET", service, user] = f.as_slice() {
+        if !root || peer != 0 {
+            return reply(&mut s, "UNAVAIL refused");
+        }
+        let Some(uid) = uid_of(user) else {
+            return reply(&mut s, "UNAVAIL unknown user");
+        };
+        let r = g14d_face::keyring::unseal(&core.cfg.state_dir, uid);
+        eprintln!(
+            "g14d-faced: keyring secret for {service} uid {uid}: {}",
+            r.as_ref().map_or_else(|e| e.as_str(), |_| "given")
+        );
+        return match r {
+            Ok(mut secret) => {
+                reply(
+                    &mut s,
+                    &format!("SECRET {}", g14d_face::keyring::base64(&secret)),
+                );
+                secret.fill(0);
+            }
+            Err(e) => reply(&mut s, &format!("UNAVAIL {e}")),
+        };
+    }
     let (service, user, timeout) = match f.as_slice() {
         ["G14FACE1", "AUTH", service, user, t] => (
             *service,
@@ -85,9 +114,6 @@ fn serve_pam(core: &Core, mut s: UnixStream, root: bool) {
             t.parse::<u64>().unwrap_or(2500).clamp(500, 10_000),
         ),
         _ => return reply(&mut s, "UNAVAIL bad request"),
-    };
-    let Some(peer) = peer_uid(&s) else {
-        return reply(&mut s, "UNAVAIL no peer credentials");
     };
     let Some(uid) = uid_of(user) else {
         return reply(&mut s, "UNAVAIL unknown user");
@@ -319,6 +345,12 @@ impl Face {
             Value::from(n as u32).try_into().unwrap(),
         );
         m.insert(
+            "keyring".into(),
+            Value::from(g14d_face::keyring::exists(&self.core.cfg.state_dir, uid))
+                .try_into()
+                .unwrap(),
+        );
+        m.insert(
             "backend".into(),
             Value::from(st.backend).try_into().unwrap(),
         );
@@ -448,6 +480,39 @@ impl Face {
             Outcome::NoMatch { score } => (false, score as f64, String::new(), ms),
             Outcome::Unavail(r) => return Err(failed(r)),
         })
+    }
+
+    /// Keep `secret` (the caller's new login keyring password) sealed with the TPM, for face logins.
+    async fn set_keyring_secret(
+        &self,
+        secret: Vec<u8>,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<()> {
+        if self.user_mode {
+            return Err(failed("the keyring secret needs the system service"));
+        }
+        let uid = self.authorize(conn, &hdr, ACTION_KEYRING).await?;
+        let dir = self.core.cfg.state_dir.clone();
+        let r = blocking::unblock(move || g14d_face::keyring::seal(&dir, uid, &secret)).await;
+        eprintln!("g14d-faced: keyring secret sealed for uid {uid}: {r:?}");
+        r.map_err(failed)
+    }
+
+    /// Give the caller their sealed login keyring password (to move the keyring back to a password) and forget it.
+    async fn take_keyring_secret(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<Vec<u8>> {
+        let uid = self.authorize(conn, &hdr, ACTION_KEYRING).await?;
+        let dir = self.core.cfg.state_dir.clone();
+        let secret = blocking::unblock(move || g14d_face::keyring::unseal(&dir, uid))
+            .await
+            .map_err(failed)?;
+        g14d_face::keyring::remove(&self.core.cfg.state_dir, uid).map_err(failed)?;
+        eprintln!("g14d-faced: keyring secret taken back by uid {uid}");
+        Ok(secret)
     }
 
     async fn get_settings(&self) -> HashMap<String, OwnedValue> {

@@ -16,6 +16,10 @@
 //! - `off`: return `PAM_AUTHINFO_UNAVAIL` at once.
 //! - `timeout_ms=N`: what the service may spend (default 2500); the module waits N + 1000 ms at most.
 //! - `socket_dir=DIR`: use `DIR/{root,user}.sock` instead of `/run/g14d-face` (tests).
+//! - `quiet`: show no `INFO` text (for greeters that answer the first message with the typed password).
+//! - `keyring`: no face; as root, fetch the user's sealed login keyring password from the service and set it as
+//!   `PAM_AUTHTOK` for `pam_gnome_keyring.so` on the next line. Always returns `PAM_IGNORE`. Put it after the face
+//!   and password lines of the greeter's stack, so a face login and a password login both unlock the keyring.
 //!
 //! The env `G14FACE_SOCKET_DIR` also overrides the directory, but only when the process does not run as root and is
 //! not setuid/setgid (`secure_getenv`), so a user cannot point `sudo` at a fake service. With the default
@@ -102,6 +106,8 @@ const MAX_TIMEOUT_MS: u32 = 30_000;
 
 struct Args {
     off: bool,
+    quiet: bool,
+    keyring: bool,
     timeout_ms: u32,
     socket_dir: Option<PathBuf>,
 }
@@ -111,6 +117,8 @@ struct Args {
 unsafe fn parse_args(argc: c_int, argv: *const *const c_char) -> Args {
     let mut a = Args {
         off: false,
+        quiet: false,
+        keyring: false,
         timeout_ms: DEFAULT_TIMEOUT_MS,
         socket_dir: None,
     };
@@ -129,6 +137,10 @@ unsafe fn parse_args(argc: c_int, argv: *const *const c_char) -> Args {
         };
         if arg == "off" {
             a.off = true;
+        } else if arg == "quiet" {
+            a.quiet = true;
+        } else if arg == "keyring" {
+            a.keyring = true;
         } else if let Some(v) = arg.strip_prefix("timeout_ms=") {
             if let Ok(n) = v.parse::<u32>() {
                 a.timeout_ms = n.clamp(1, MAX_TIMEOUT_MS);
@@ -195,14 +207,19 @@ fn text_info(pamh: *mut pam_handle_t, text: &str) {
 }
 
 fn authenticate(pamh: *mut pam_handle_t, flags: c_int, args: Args) -> c_int {
+    let unavail = if args.keyring {
+        PAM_IGNORE
+    } else {
+        PAM_AUTHINFO_UNAVAIL
+    };
     if args.off {
-        return PAM_AUTHINFO_UNAVAIL;
+        return unavail;
     }
     // SAFETY: pamh comes from PAM.
     if unsafe { get_str_item(pamh, PAM_RHOST) }.is_some_and(|h| !h.is_empty())
         || env_set(pamh, c"SSH_CONNECTION")
     {
-        return PAM_AUTHINFO_UNAVAIL;
+        return unavail;
     }
     // SAFETY: as above.
     let service = unsafe { get_str_item(pamh, PAM_SERVICE) };
@@ -210,7 +227,7 @@ fn authenticate(pamh: *mut pam_handle_t, flags: c_int, args: Args) -> c_int {
     let user = field(user.as_deref());
     if user == "-" {
         // Without a user name the service cannot pick a template: don't turn the camera on for nothing.
-        return PAM_AUTHINFO_UNAVAIL;
+        return unavail;
     }
     let service = field(service.as_deref());
 
@@ -243,9 +260,23 @@ fn authenticate(pamh: *mut pam_handle_t, flags: c_int, args: Args) -> c_int {
     let path = dir.join(if root { "root.sock" } else { "user.sock" });
 
     let Some(stream) = connect(&path, !overridden) else {
-        return PAM_AUTHINFO_UNAVAIL;
+        return unavail;
     };
-    let silent = flags & PAM_SILENT != 0;
+    if args.keyring {
+        if root
+            && let Some(secret) =
+                proto::fetch_secret(&stream, &proto::secret_request(service, user))
+        {
+            let mut buf = Vec::with_capacity(secret.as_bytes().len() + 1);
+            buf.extend_from_slice(secret.as_bytes());
+            buf.push(0);
+            // SAFETY: buf is NUL-terminated with no inner NUL (checked when decoded); PAM copies it.
+            unsafe { pam_set_item(pamh, PAM_AUTHTOK, buf.as_ptr() as *const c_void) };
+            proto::wipe(&mut buf);
+        }
+        return PAM_IGNORE;
+    }
+    let silent = args.quiet || flags & PAM_SILENT != 0;
     let allow_secret = root && service == "greetd";
     let out = exchange(
         &stream,

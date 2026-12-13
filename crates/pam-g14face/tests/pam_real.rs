@@ -216,3 +216,32 @@ fn secret_ignored_on_user_sock() {
     assert!(tok.starts_with("PROMPTED"), "pam_exec saw {tok:?}");
     assert_eq!(run.conv.prompts, 1);
 }
+
+#[test]
+fn quiet_drops_info() {
+    let (run, _) = single(Script::Reply(b"INFO hi\nMATCH 0.9 m1\n"), "quiet");
+    assert_eq!(run.code, PAM_SUCCESS);
+    assert!(run.conv.infos.is_empty());
+}
+
+/// `keyring` as a normal user: asks nothing, never changes the stack's result.
+#[test]
+fn keyring_as_user_is_ignored() {
+    let s = Scratch::new();
+    s.service(
+        "g14test",
+        &format!(
+            "auth required pam_deny.so\nauth optional MODULE keyring socket_dir={}\n",
+            s.dir.display()
+        ),
+    );
+    let fake = FakeService::start(
+        &s.dir.join("user.sock"),
+        Script::Reply(b"SECRET aHVudGVyMg==\n"),
+        WAIT,
+    );
+    let run = authenticate(&s, "g14test", "tester", None, 0);
+    let req = fake.join();
+    assert_eq!(run.code, PAM_AUTH_ERR);
+    assert!(req.is_none_or(|r| !r.contains("SECRET")));
+}

@@ -88,6 +88,25 @@ pub fn request(service: &str, user: &str, timeout_ms: u32) -> String {
     format!("G14FACE1 AUTH {service} {user} {timeout_ms}\n")
 }
 
+/// `G14FACE1 SECRET <service> <user>\n`: the user's sealed login keyring password (root.sock only).
+pub fn secret_request(service: &str, user: &str) -> String {
+    format!("G14FACE1 SECRET {service} {user}\n")
+}
+
+/// Send a `SECRET` request and read `SECRET <base64>`; `None` on `UNAVAIL`, anything else, or no answer in time.
+pub fn fetch_secret(stream: &UnixStream, req: &str) -> Option<Secret> {
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    if req.len() > MAX_LINE || send_all(stream, req.as_bytes(), deadline).is_err() {
+        return None;
+    }
+    let mut lines = Lines {
+        stream,
+        buf: Vec::with_capacity(2 * MAX_LINE),
+        deadline,
+    };
+    read_secret(&mut lines)
+}
+
 /// Connect to `path` without blocking on a full backlog; `None` when it is not there or refuses.
 /// With `require_root_peer`, also `None` unless the listening process is uid 0 (`SO_PEERCRED`).
 pub fn connect(path: &Path, require_root_peer: bool) -> Option<UnixStream> {

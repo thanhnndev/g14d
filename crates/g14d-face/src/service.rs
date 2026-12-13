@@ -43,7 +43,7 @@ struct Loaded {
 
 pub struct Core {
     pub store: Store,
-    cfg: Config,
+    pub cfg: Config,
     /// The recognizer, loaded on demand; holding this lock also means owning the camera.
     busy: Mutex<Option<Loaded>>,
 }

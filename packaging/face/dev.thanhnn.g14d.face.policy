@@ -13,6 +13,15 @@
       <allow_active>auth_self_keep</allow_active>
     </defaults>
   </action>
+  <action id="dev.thanhnn.g14d.face.keyring">
+    <description>Move your login keyring to or from face login</description>
+    <message>Authentication is required to change how your login keyring is unlocked</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
   <action id="dev.thanhnn.g14d.face.configure">
     <description>Change face unlock settings for everyone on this computer</description>
     <message>Authentication is required to change face unlock settings</message>

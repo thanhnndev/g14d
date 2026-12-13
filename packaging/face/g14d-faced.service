@@ -28,6 +28,8 @@ DeviceAllow=char-video4linux rw
 DeviceAllow=char-accel rw
 # lock screen: notice a key press or touch while locked (events are counted, never kept)
 DeviceAllow=char-input r
+# the login keyring secret is sealed with the TPM (systemd-creds)
+DeviceAllow=/dev/tpmrm0 rw
 
 [Install]
 WantedBy=multi-user.target

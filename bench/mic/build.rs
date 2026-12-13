@@ -54,38 +54,6 @@ fn main() {
             println!("cargo:rustc-link-search=native={p}");
         }
     }
-    // XRT shim from bench/npu, for the `dtln-npu` engine.
-    let xobj = out.join("xrt_shim.o");
-    let xlib = out.join("libg14xrtshim.a");
-    assert!(
-        Command::new(env::var("CXX").unwrap_or_else(|_| "c++".into()))
-            .args([
-                "-std=c++17",
-                "-O2",
-                "-fPIC",
-                "-c",
-                "../npu/shim/xrt_shim.cpp",
-                "-o"
-            ])
-            .arg(&xobj)
-            .status()
-            .unwrap()
-            .success(),
-        "compiling the XRT shim failed (is `xrt` installed?)"
-    );
-    let _ = std::fs::remove_file(&xlib);
-    assert!(
-        Command::new("ar")
-            .arg("crs")
-            .arg(&xlib)
-            .arg(&xobj)
-            .status()
-            .unwrap()
-            .success()
-    );
-    println!("cargo:rustc-link-lib=static=g14xrtshim");
-    println!("cargo:rustc-link-lib=xrt_coreutil");
-    println!("cargo:rerun-if-changed=../npu/shim/xrt_shim.cpp");
     println!("cargo:rustc-link-lib=stdc++");
     println!("cargo:rerun-if-changed=shim/webrtc_shim.cpp");
     println!("cargo:rerun-if-changed=build.rs");

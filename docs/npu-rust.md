@@ -7,7 +7,7 @@ Rust with no Python anywhere.**
   ([bench/npu/aie/dtln.cc](../bench/npu/aie/dtln.cc)) with Peano `clang++` and our hand-written AIE MLIR
   ([bench/npu/aie/dtln.mlir](../bench/npu/aie/dtln.mlir)) with `aiecc`, both native binaries. It builds in ~7 s, and the
   build was checked with `env -i PATH=/usr/bin:/bin` (no Python on PATH).
-- At run time: Rust → the XRT shim → the NPU. Per hop the CPU does the 512-point FFT, the overlap-add and a 7 KB in /
+- At run time: Rust → the shared `g14d-npu` crate (one XRT shim for mic and face, [npu-architecture.md](npu-architecture.md)) → the NPU. Per hop the CPU does the 512-point FFT, the overlap-add and a 7 KB in /
   6 KB out copy. The NPU does both stages: 4 LSTMs, the mask, the inverse DFT (folded into conv1), the layer norm, and the
   dense and conv layers.
 - **Output vs ONNX Runtime's DTLN: 48.4 dB SNR, DNSMOS identical** (SIG/BAK/OVRL 2.87/3.54/2.42 vs 2.86/3.55/2.42).
@@ -32,12 +32,12 @@ aie/dtln.mlir ──────────────────────
 ```
 
 - No ONNX Runtime, no Python and no Vitis AI EP, at run time or at build time. The NPU program is a file pair, loaded like any asset.
-- `bench/npu/shim/xrt_shim.cpp` wraps the public XRT API in the same order as XRT's own recipe runner
-  (`core/common/runner/runner.cpp`): `xrt::device` → `register_xclbin` → `xrt::hw_context` → `xrt::elf` → `xrt::module`
-  → `xrt::ext::kernel("DPU")` → `xrt::run` with `xrt::ext::bo` arguments, opcode 3 in arg 0.
-- The IRON / mlir-aie flow (xclbin + `MLIR_AIE` kernel + instruction buffer in arg 1, its length in words in arg 2,
-  buffers bound to the kernel's `group_id`s) is in the shim too (`Npu::open_xclbin`, `bo_group`), used by `dtln::Npu`.
-- A Rust crate for XRT does not exist in the cargo cache; the shim is small enough that none is needed.
+- Since 2026-12-13 the XRT host and the toolchain driver live in `crates/g14d-npu` (shared with face unlock):
+  `g14d_npu::xrt::Design::xclbin_insts` + `add_buffer` + `dispatch(to_mask, from_mask, timeout)` run the DTLN design,
+  and `g14d_npu::toolchain::Toolchain` (`compile_kernel`, `build_xclbin`) builds it. This branch's own shim
+  (`bench/npu/shim`, `src/xrt.rs`) and its `nop` / `nop-paced` / `sanity` commands were removed in the port. The same
+  measurements are in `g14d-npu`'s `npu-dispatch` example. Port check: DTLN output, accuracy and timing are unchanged
+  (instruction size passed in bytes, as g14d-npu does).
 
 ## Measured (Rust, 2026-12-13, Performance profile, AC, NPU power mode `default`)
 
@@ -61,7 +61,7 @@ battery (`/sys/class/power_supply/BAT1`), which is still to do.
   An NPU denoiser therefore cannot sit synchronously in the PipeWire callback. It has to run on a worker one hop behind
   (+1 hop of latency), with a deadline and a CPU fallback for the late hop, as ROADMAP 1d already says.
 - The NPU power mode was `default` for all of this. `xrt-smi configure --pmode performance` (or `turbo`) may cut the
-  idle-wake tail; it needs root, so it is the user's step, then re-run `nop-paced`.
+  idle-wake tail; it needs root, so it is the user's step, then re-run `g14d-npu`'s `npu-dispatch` example.
 - Compute is not the problem. DTLN is ~1 M parameters, about 1 M multiply-accumulates per 8 ms hop; the NPU does
   ~28–31 INT8 TOPS here. The cost is the dispatch, not the maths. The only reason to use the NPU is CPU time and
   power: the CPU versions cost 1.7 % (DTLN) to 2.5 % (GTCRN) of one core ([mic-benchmark.md](mic-benchmark.md)).
@@ -132,12 +132,12 @@ Built with IRON's Python front end, before the Rust-only build above replaced it
 | **A. mlir-aie / IRON + Peano** (Xilinx, Apache-2.0 WITH LLVM-exception) — **in use** | xclbin + `insts.bin`, run by the Rust shim's IRON path | Yes: upstream has a guide for a non-Ubuntu distro with the in-tree `amdxdna` driver and **Peano only, no Vitis** (`docs/buildHostLinNonUbuntu.md`); there is a `cp314` wheel, and `pyxrt` for Python 3.14 is already installed by Arch `xrt` | `mlir_aie-1.5.0-cp314-cp314-manylinux_2_35_x86_64.whl` 266 MB (release v1.5.0, 2026-12-08) + `llvm_aie` (Peano) nightly wheel ~138 MB, pinned by `utils/peano-requirements.txt` + Python requirements (numpy etc., exact size shown by `uv` before install), all in a user-local `uv` venv |
 | B. Ryzen AI SDK (Vitis AI EP) | compiles ONNX on first load into a cache | Poor: Ubuntu 24.04, Python 3.12, XRT 2.26; needs a container ([npu-onnx.md](npu-onnx.md)). GRU is not in AMD's operator table; LSTM BF16 only | `ryzen_ai-1.9.0.tgz` (several GB, AMD login), `ubuntu:24.04` image |
 
-Route A is installed (2026-12-13, with the user's yes) under `~/.local/share/g14d/iron/venv`: the wheels
+Route A is installed (2026-12-13, with the user's yes): the wheels
 `mlir_aie-1.5.0-cp314` (266 MB) and `llvm-aie 22.0.0.2026120415+f09f544d` (148 MB, mlir-aie's pin). **Only their native
 parts are used:** `mlir_aie/bin/aiecc`, `mlir_aie/include` (AIE API headers) and `llvm-aie/bin/clang++`. The build
-finds them through `G14D_AIE` (default: that site-packages folder). IRON's Python front end is not used. The venv
-(numpy, ml_dtypes, pyxrt) was only needed for the first experiments and could be replaced by unpacking the two wheels.
-Nothing is installed system-wide.
+finds them through `g14d_npu::toolchain` (`$G14D_NPU_TOOLCHAIN`, default `~/.local/share/g14d/npu/mlir-aie-venv`, shared
+with face). IRON's Python front end is not used. The first copy, `~/.local/share/g14d/iron` (IRON venv + example
+sources, ~1.5 GB), is no longer used by anything; deleting it is the user's call. Nothing is installed system-wide.
 
 Route A means writing the model as AIE kernels by hand: there is no automatic ONNX import. That is what
 `aie/dtln.cc` + `aie/dtln.mlir` + `src/dtln.rs` (weight packing) are. Plan:
@@ -152,15 +152,9 @@ Route A means writing the model as AIE kernels by hand: there is no automatic ON
 
 ## Reproduce
 
-```sh
-mkdir -p bench/npu/data/strx && cd bench/npu/data/strx && ar x ~/.local/share/xrt/2.25.0/amdxdna/bins/xrt_smi_strx.a
-cd bench/npu && cargo build --release --offline
-target/release/g14d-bench-npu nop 10000
-target/release/g14d-bench-npu nop-paced 2000 8000
-target/release/g14d-bench-npu sanity 100
-```
+Dispatch latency and AMD's sanity net: `crates/g14d-npu` example `npu-dispatch` (see its docs).
 
-Whole DTLN (needs `bench/mic/fetch-models.sh` for the ONNX files and the two wheels above, unpacked):
+Whole DTLN (needs `bench/mic/fetch-models.sh` for the ONNX files and the shared toolchain of `g14d-npu`):
 
 ```sh
 cd bench/npu && cargo build --release --offline

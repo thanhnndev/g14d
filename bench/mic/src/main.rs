@@ -2,7 +2,7 @@
 //! See docs/mic-benchmark.md for the design and what each number means.
 #![allow(clippy::chunks_exact_to_as_chunks)]
 mod dnsmos;
-// Shared with bench/npu: the XRT shim, an ONNX weight reader, DTLN on the CPU (f32 reference) and on the NPU.
+// Shared with bench/npu: an ONNX weight reader, DTLN on the CPU (f32 reference) and on the NPU (via g14d-npu).
 mod dsp;
 #[path = "../../npu/src/dtln.rs"]
 #[allow(dead_code)]
@@ -16,9 +16,7 @@ mod onnx_engines;
 mod onnx_pb;
 mod signals;
 mod wav;
-#[path = "../../npu/src/xrt.rs"]
-#[allow(dead_code)]
-mod xrt;
+
 
 use engines::{FRAME, NAMES, RATE, make, run_all};
 use std::{path::PathBuf, time::Instant};

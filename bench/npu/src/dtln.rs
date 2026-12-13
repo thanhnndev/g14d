@@ -4,10 +4,10 @@
 //! - `Npu`: the whole hop (both stages, 4 LSTMs, the inverse DFT) on one AIE core of the XDNA2 NPU, one dispatch
 //!   per hop, built without Python by `build` (Peano clang for `aie/dtln.cc`, aiecc for `aie/dtln.mlir`).
 use crate::onnx_pb::{Tensor, float_tensors};
-use crate::xrt::{self, COMPLETED, Npu as Dev};
+use g14d_npu::toolchain::Toolchain;
+use g14d_npu::xrt::Design;
 use std::f64::consts::PI;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 pub const H: usize = 128;
 const NB: usize = 257;
@@ -456,91 +456,28 @@ pub fn pack(w: &Weights) -> Vec<f32> {
     out
 }
 
-/// Tool locations: `G14D_AIE` (default: the user-local mlir-aie + llvm-aie wheels, unpacked; only their native
-/// binaries and headers are used: `mlir_aie/bin/aiecc`, `mlir_aie/include`, `llvm-aie/bin/clang++`).
-fn aie_root() -> PathBuf {
-    std::env::var_os("G14D_AIE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join(".local/share/g14d/iron/venv/lib/python3.14/site-packages")
-        })
-}
-
-fn run(cmd: &mut Command) -> Result<(), String> {
-    let o = cmd.output().map_err(|e| format!("{cmd:?}: {e}"))?;
-    if !o.status.success() {
-        let txt = String::from_utf8_lossy(&o.stderr).replace('\r', "\n");
-        let tail: Vec<_> = txt
-            .lines()
-            .filter(|l| l.contains("error") || l.contains("aiecc:"))
-            .take(20)
-            .collect();
-        return Err(format!(
-            "{:?} failed:\n{}",
-            cmd.get_program(),
-            tail.join("\n")
-        ));
-    }
-    Ok(())
-}
-
-/// Build `out/dtln.xclbin`, `out/dtln_insts.bin` and `out/dtln_w.bf16` from the ONNX models. No Python.
+/// Build `out/dtln.xclbin`, `out/dtln_insts.bin` and `out/dtln_w.bf16` from the ONNX models, with the shared
+/// native toolchain (`g14d_npu::toolchain`: Peano `clang++` + `aiecc`, no Python).
 pub fn build(models: &Path, out: &Path) -> Result<(), String> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("aie");
-    let root = aie_root();
+    let tc = Toolchain::discover()?;
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let w = Weights::load(models)?;
-    let blob: Vec<u8> = pack(&w)
-        .iter()
-        .flat_map(|v| bf16(*v).to_le_bytes())
-        .collect();
+    let blob: Vec<u8> = pack(&w).iter().flat_map(|v| bf16(*v).to_le_bytes()).collect();
     std::fs::write(out.join("dtln_w.bf16"), &blob).map_err(|e| e.to_string())?;
     let work = out.join("dtln.prj");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    run(Command::new(root.join("llvm-aie/bin/clang++"))
-        .arg("-c")
-        .arg(src.join("dtln.cc"))
-        .arg("-o")
-        .arg(work.join("dtln.o"))
-        .arg(format!("-I{}", root.join("mlir_aie/include").display()))
-        .args([
-            "-std=c++20",
-            "-O2",
-            "-DNDEBUG",
-            "-D__AIE_API_AIE_ADF_HPP__",
-            "--target=aie2p-none-unknown-elf",
-        ])
-        .args([
-            "-ffunction-sections",
-            "-fdata-sections",
-            "-fstack-size-section",
-            "-Wno-attributes",
-        ]))?;
+    tc.compile_kernel(&src.join("dtln.cc"), &work.join("dtln.o"), &["-Wno-attributes".into()])?;
     let nch = n_weights() / CH;
     let mlir = std::fs::read_to_string(src.join("dtln.mlir"))
         .map_err(|e| e.to_string())?
         .replace("@NCH@", &nch.to_string())
         .replace("@NW@", &n_weights().to_string());
     std::fs::write(work.join("dtln.mlir"), mlir).map_err(|e| e.to_string())?;
-    run(Command::new(root.join("mlir_aie/bin/aiecc"))
-        .current_dir(&work)
-        .arg(format!("--peano={}", root.join("llvm-aie").display()))
-        .args([
-            "--get-xclbin",
-            "--get-npu-insts",
-            "--xclbin-kernel-name=MLIR_AIE",
-        ])
-        .arg(format!(
-            "--xclbin-name={}",
-            out.join("dtln.xclbin").display()
-        ))
-        .arg(format!(
-            "--npu-insts-name={}",
-            out.join("dtln_insts.bin").display()
-        ))
-        .arg("dtln.mlir"))?;
+    let (xclbin, insts) = tc.build_xclbin(&work, "dtln.mlir")?;
+    std::fs::copy(xclbin, out.join("dtln.xclbin")).map_err(|e| e.to_string())?;
+    std::fs::copy(insts, out.join("dtln_insts.bin")).map_err(|e| e.to_string())?;
     println!(
         "built {}: {} weights ({} KiB bf16) in {nch} chunks of {CH}",
         out.display(),
@@ -553,52 +490,40 @@ pub fn build(models: &Path, out: &Path) -> Result<(), String> {
 /// The whole DTLN hop on the NPU: one dispatch per 128-sample hop. FFT (for |X|, Re, Im) and the overlap-add
 /// stay on the CPU; the 8 state vectors travel with each call so `reset` is host-side.
 pub struct Npu {
-    // Drop order matters: the run and buffers go before the device.
-    run: xrt::Run,
-    _instr: xrt::Bo,
-    bin: xrt::Bo,
-    _bw: xrt::Bo,
-    bout: xrt::Bo,
-    _dev: Dev,
+    design: Design, // buffers: 0 io_in, 1 weights, 2 io_out
     st: Vec<f32>,
     ola: Ola,
     pub last_exec_us: f64,
 }
 
+const IN: usize = 0;
+const WTS: usize = 1;
+const OUT: usize = 2;
+
 impl Npu {
     pub fn open(dir: &Path) -> Result<Npu, String> {
-        let dev = Dev::open_xclbin(&dir.join("dtln.xclbin"), "MLIR_AIE")?;
-        let words = std::fs::read(dir.join("dtln_insts.bin")).map_err(|e| e.to_string())?;
-        let mut instr = dev.bo_group(words.len(), 1, true)?;
-        instr.as_mut_slice().copy_from_slice(&words);
-        instr.sync_to_device()?;
+        let e = |e: g14d_npu::xrt::Error| e.0;
+        let mut design =
+            Design::xclbin_insts(&dir.join("dtln.xclbin"), &dir.join("dtln_insts.bin"), "MLIR_AIE").map_err(e)?;
         let wts = std::fs::read(dir.join("dtln_w.bf16")).map_err(|e| e.to_string())?;
         if wts.len() != 2 * n_weights() {
             return Err("dtln_w.bf16 does not match this build; rerun build-dtln".into());
         }
-        let bin = dev.bo_group(4 * NIN, 3, false)?;
-        let mut bw = dev.bo_group(wts.len(), 4, false)?;
-        bw.as_mut_slice().copy_from_slice(&wts);
-        bw.sync_to_device()?;
-        let bout = dev.bo_group(4 * NOUT, 5, false)?;
-        let run = dev.run()?;
-        run.set_u32(0, 3)?;
-        run.set_bo(1, &instr)?;
-        run.set_u32(2, (words.len() / 4) as u32)?;
-        run.set_bo(3, &bin)?;
-        run.set_bo(4, &bw)?;
-        run.set_bo(5, &bout)?;
-        Ok(Npu {
-            run,
-            _instr: instr,
-            bin,
-            _bw: bw,
-            bout,
-            _dev: dev,
-            st: vec![0.0; 8 * H],
-            ola: Ola::new(),
-            last_exec_us: 0.0,
-        })
+        assert_eq!(design.add_buffer(4 * NIN).map_err(e)?, IN);
+        assert_eq!(design.add_buffer(wts.len()).map_err(e)?, WTS);
+        assert_eq!(design.add_buffer(4 * NOUT).map_err(e)?, OUT);
+        design.buffer_mut(WTS).copy_from_slice(&wts);
+        let mut n = Npu { design, st: vec![0.0; 8 * H], ola: Ola::new(), last_exec_us: 0.0 };
+        // The weights go to the device once; every hop syncs only io_in and io_out.
+        n.dispatch(1 << IN | 1 << WTS)?;
+        n.reset();
+        Ok(n)
+    }
+    fn dispatch(&mut self, to_device: u64) -> Result<(), String> {
+        let t = std::time::Instant::now();
+        let r = self.design.dispatch(to_device, 1 << OUT, 1000).map_err(|e| format!("NPU DTLN run: {}", e.0));
+        self.last_exec_us = t.elapsed().as_secs_f64() * 1e6;
+        r
     }
     pub fn reset(&mut self) {
         self.st.fill(0.0);
@@ -613,23 +538,12 @@ impl Npu {
             io[544 + k] = im[k] as f32;
         }
         io[816..].copy_from_slice(&self.st);
-        for (d, v) in self.bin.as_mut_slice().chunks_exact_mut(4).zip(io) {
+        for (d, v) in self.design.buffer_mut(IN).chunks_exact_mut(4).zip(io) {
             d.copy_from_slice(&v.to_le_bytes());
         }
-        self.bin.sync_to_device()?;
-        let t = std::time::Instant::now();
-        let s = self.run.exec(1000)?; // XRT's wait blocks (measured: ~60 µs CPU per hop in total)
-        self.last_exec_us = t.elapsed().as_secs_f64() * 1e6;
-        if s != COMPLETED {
-            return Err(format!("NPU DTLN run state {s}"));
-        }
-        self.bout.sync_from_device()?;
-        let o: Vec<f32> = self
-            .bout
-            .as_mut_slice()
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        self.dispatch(1 << IN)?;
+        let o: Vec<f32> =
+            self.design.buffer(OUT).chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         frame.copy_from_slice(&o[..512]);
         self.st.copy_from_slice(&o[512..]);
         Ok(())

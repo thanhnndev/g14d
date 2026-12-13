@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "g14d-bench-npu"
 version = "0.0.1"
+dependencies = [
+ "g14d-npu",
+]
+
+[[package]]
+name = "g14d-npu"
+version = "0.0.1"

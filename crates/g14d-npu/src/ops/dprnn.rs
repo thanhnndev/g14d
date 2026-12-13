@@ -16,7 +16,7 @@ pub struct PosLinear {
     pub k1: usize,
     pub go: usize,
     pub relu: bool,
-    /// [k0 + k1][go] (input-major), [go].
+    /// [k0 + k1][go] (input-major), [go] (empty: no bias, accumulate into y).
     pub w: Vec<f32>,
     pub b: Vec<f32>,
 }
@@ -28,8 +28,11 @@ impl PosLinear {
     }
     pub fn stream(&self, ch: usize) -> Vec<u16> {
         assert!(self.go.is_multiple_of(8) && self.k0.is_multiple_of(8) && self.k1.is_multiple_of(8));
+        // no bias: accumulate into y
         let mut s: Vec<u16> = f32_slots(&self.b).collect();
-        s.resize(ch, 0);
+        if !self.b.is_empty() {
+            s.resize(ch, 0);
+        }
         let (k, nb, kbpc) = ((self.k0 + self.k1) / 8, self.go / 8, self.kblocks_per_chunk(ch));
         for kb0 in (0..k).step_by(kbpc) {
             let at = s.len();
@@ -47,7 +50,8 @@ impl PosLinear {
         s
     }
     pub fn begin_args(&self, ctx: usize, x0: usize, x1: Option<usize>, y: usize, w: usize) -> Vec<i64> {
-        vec![ctx as i64, x0 as i64, self.k0 as i64, x1.map_or(-1, |v| v as i64), self.k1 as i64, y as i64, w as i64, self.go as i64, self.relu as i64]
+        let flags = self.relu as i64 | (self.b.is_empty() as i64) << 1;
+        vec![ctx as i64, x0 as i64, self.k0 as i64, x1.map_or(-1, |v| v as i64), self.k1 as i64, y as i64, w as i64, self.go as i64, flags]
     }
     /// x0 [w][k0], x1 [w][k1] → y [w][go].
     pub fn reference(&self, x0: &[f32], x1: &[f32], w: usize, y: &mut [f32]) {

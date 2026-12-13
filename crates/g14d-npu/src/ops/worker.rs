@@ -117,7 +117,7 @@ impl Kernel {
             Kernel::PosLinear => 9,
             Kernel::Gates => 7,
             Kernel::LnRes => 5,
-            Kernel::Dw3 => 11,
+            Kernel::Dw3 => 12,
             Kernel::Skip => 4,
             Kernel::Head3 => 8,
         }

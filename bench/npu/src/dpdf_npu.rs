@@ -316,11 +316,7 @@ fn pw_linear(l: &DwPw) -> PosLinear {
 fn dwpw(b: &mut Builder, l: &DwPw, x: usize, x_p0: isize, x_n: usize, w_in: usize, o0: usize, n: usize, d: usize, f: usize, y: usize) {
     let dw = Dw3 { k: 1, s: l.s, w: l.dw.clone() };
     let s = dw.stream(CH);
-    b.op(Kernel::Dw3, Dw3::CTX, |ctx| {
-        let mut a = dw.begin_args(ctx, x, 0, x_n, d, o0, n, w_in, false);
-        a[2] = x_p0 as i64;
-        a
-    }, s);
+    b.op(Kernel::Dw3, Dw3::CTX, |ctx| dw.begin_args(ctx, x, x_p0, x_n, d, o0 as isize, n, w_in, false), s);
     let pl = pw_linear(l);
     b.pos_linear(&pl, d, None, f, n);
     b.ew_to(Ew::Relu, f, None, None, Some(y), 64 * n);
@@ -493,6 +489,253 @@ impl Drop for NpuEnc {
         if t.len() > 10 {
             t.sort_by(|a, b| a.partial_cmp(b).unwrap());
             eprintln!("dpdf-npu encoders: {} hops, dispatch p50 {:.0} µs, p99 {:.0} µs", t.len(), t[t.len() / 2], t[t.len() * 99 / 100]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ERB decoder + DF convp on the NPU: five cores.
+//   U0: d += skip0(e3); x0 = bf16(d); x1 = bf16(relu(pw(dw_k2(x0))) + skip1(e2))       (40 -> 80 rows)
+//   U1a, U1b: x2 rows [80h, 80h + 80) = bf16(relu(pw(dw_k2(x1))) + skip2(e1))           (80 -> 160)
+//   memtile join -> U2: per strip of 32 mask rows: x3 rows 32m-1 .. 32m+34 =
+//       bf16(relu(pw(dw_k3(x2))) + skip3(e0)), mask = sig(head3(x3))                    (160 -> 480)
+//   P: convp over the last five frames of c0 (one linear per frame, accumulated), pointwise + ReLU.
+
+use crate::dpdf::{Dec, Skip as CpuSkip, Up};
+use g14d_npu::ops::conv::{Head3, Skip};
+
+const MSTRIP: usize = 32; // mask rows per strip
+const XROWS: usize = 36; // x3 rows per strip: 32m-1 .. 32m+34 (34 needed, 4-aligned)
+
+fn skip_op(b: &mut Builder, k: &CpuSkip, e: usize, y: usize, n: usize) {
+    let sk = Skip { s: k.s.clone(), b: k.b.clone() };
+    let s = sk.stream(CH);
+    b.op(Kernel::Skip, Skip::CTX, |ctx| sk.begin_args(ctx, e, y, n), s);
+}
+
+/// Output rows [o0, o0 + n) of an Up (k phases) over `x` (x_n rows of a w_in sequence starting at row 0), its skip
+/// added (`e`: that skip's input rows for these outputs), rounded to bf16 into `y`. `u` bf16 and `f` f32 scratch.
+#[allow(clippy::too_many_arguments)]
+fn up_rows(b: &mut Builder, up: &Up, sk: &CpuSkip, x: (usize, usize), w_in: usize, o0: isize, n: usize, e: usize, u: usize, f: usize, y: usize) {
+    let k = up.dws.len();
+    let dw = Dw3 { k, s: 1, w: up.dws.concat() };
+    let s = dw.stream(CH);
+    b.op(Kernel::Dw3, Dw3::CTX, |ctx| {
+        let mut a = dw.begin_args(ctx, x.0, 0, w_in, u, o0, n, w_in, false);
+        a[11] = x.1 as i64; // rows from x.1 on: after a FIFO header
+        a
+    }, s);
+    let mut pl = pw_linear(&DwPw { dw: vec![], pw: up.pw.clone(), b: up.b.clone(), s: 1 });
+    pl.relu = true;
+    b.pos_linear(&pl, u, None, f, n);
+    skip_op(b, sk, e, f, n);
+    b.ew_to(Ew::Copy, f, None, None, Some(y), 64 * n);
+}
+
+pub fn dec_design(m: &Model) -> Design {
+    let row = 2 * 64; // bf16 row bytes
+    let nst = 480 / MSTRIP;
+    let fifos = vec![
+        Fifo { bytes: 4 * 64 * 40 + row * 40 + row * 80, count: 1, from: End::Host, to: vec![End::Worker(0)] }, // 0 [d f32 | e3 | e2]
+        Fifo { bytes: row * 80, count: 1, from: End::Worker(0), to: vec![End::Mem(0)] }, // 1 x1
+        Fifo { bytes: row * 160, count: 1, from: End::Host, to: vec![End::Mem(0)] }, // 2 e1
+        Fifo { bytes: row * 240 + HDR, count: 1, from: End::Mem(0), to: vec![End::Worker(1), End::Worker(2)] }, // 3 [x1 | e1]
+        Fifo { bytes: row * 80, count: 1, from: End::Worker(1), to: vec![End::Mem(1)] }, // 4 x2a
+        Fifo { bytes: row * 80, count: 1, from: End::Worker(2), to: vec![End::Mem(1)] }, // 5 x2b
+        Fifo { bytes: row * 160 + HDR, count: 1, from: End::Mem(1), to: vec![End::Worker(3)] }, // 6 x2
+        Fifo { bytes: 4 * 64 * XROWS, count: nst, from: End::Worker(3), to: vec![End::Mem(2)] }, // 7 x3 before skip3
+        Fifo { bytes: row * XROWS, count: nst, from: End::Host, to: vec![End::Mem(2)] }, // 8 e0 strips
+        Fifo { bytes: 4 * 64 * XROWS + HDR + row * XROWS, count: nst, from: End::Mem(2), to: vec![End::Worker(4)] }, // 9
+        Fifo { bytes: 4 * 480, count: 1, from: End::Worker(4), to: vec![End::Host] }, // 10 mask
+        Fifo { bytes: row * 96, count: 5, from: End::Host, to: vec![End::Worker(5)] }, // 11 c0 frames
+        Fifo { bytes: 4 * 16 * 96, count: 1, from: End::Worker(5), to: vec![End::Host] }, // 12 qp [96][16]
+    ];
+    let links = vec![(vec![1, 2], 3), (vec![4, 5], 6), (vec![7, 8], 9)];
+    let mut workers = vec![];
+    // U0: d += skip0(e3); x0 = bf16(d); x1 = up0(x0) + skip1(e2)
+    let mut b = Builder::default();
+    let x0 = b.arena.alloc(row * 40);
+    let u = b.arena.alloc(row * 20);
+    let f = b.arena.alloc(4 * 64 * 20);
+    let (d, e3, e2) = (bound(0, 0), bound(0, 4 * 64 * 40), bound(0, 4 * 64 * 40 + row * 40));
+    b.w.items.push(Item::Bind { fifo: 0, slot: 0, produce: false });
+    b.w.items.push(Item::Bind { fifo: 1, slot: 1, produce: true });
+    skip_op(&mut b, &m.skips[0], e3, d, 40);
+    b.ew_to(Ew::Copy, d, None, None, Some(x0), 64 * 40);
+    for j in 0..4 {
+        up_rows(&mut b, &m.ups[0], &m.skips[1], (x0, 0), 40, 20 * j as isize, 20, e2 + row * 20 * j, u, f, bound(1, row * 20 * j));
+    }
+    b.w.items.push(Item::Release { fifo: 0, produce: false });
+    b.w.items.push(Item::Release { fifo: 1, produce: true });
+    workers.push(b.finish());
+    // U1a, U1b: x2 rows [80h, 80h + 80) = up1(x1) + skip2(e1)
+    for h in 0..2 {
+        let mut b = Builder::default();
+        let u = b.arena.alloc(row * 20);
+        let f = b.arena.alloc(4 * 64 * 20);
+        b.w.items.push(Item::Bind { fifo: 3, slot: 0, produce: false });
+        b.w.items.push(Item::Bind { fifo: 4 + h, slot: 1, produce: true });
+        let e1 = bound(0, row * 80 + HDR + row * 80 * h);
+        for j in 0..4 {
+            up_rows(&mut b, &m.ups[1], &m.skips[2], (bound(0, 0), 0), 80, (80 * h + 20 * j) as isize, 20, e1 + row * 20 * j, u, f, bound(1, row * 20 * j));
+        }
+        b.w.items.push(Item::Release { fifo: 3, produce: false });
+        b.w.items.push(Item::Release { fifo: 4 + h, produce: true });
+        let (mut wk, a) = b.finish();
+        wk.wdepth = 1;
+        workers.push((wk, a));
+    }
+    // U2: per strip, x3 rows 32m-1 .. 32m+34 before skip3: relu(pw(dw_k3(x2))) (f32); x2 rows 80.. sit one header on
+    let mut b = Builder::default();
+    let u = b.arena.alloc(row * XROWS);
+    b.w.items.push(Item::Bind { fifo: 6, slot: 0, produce: false });
+    let up = &m.ups[2];
+    let dw = Dw3 { k: up.dws.len(), s: 1, w: up.dws.concat() };
+    let mut pl = pw_linear(&DwPw { dw: vec![], pw: up.pw.clone(), b: up.b.clone(), s: 1 });
+    pl.relu = true;
+    for s in 0..nst {
+        let r0 = (MSTRIP * s) as isize - 1;
+        b.w.items.push(Item::Bind { fifo: 7, slot: 1, produce: true });
+        let st = dw.stream(CH);
+        b.op(Kernel::Dw3, Dw3::CTX, |ctx| {
+            let mut a = dw.begin_args(ctx, bound(0, 0), 0, 160, u, r0, XROWS, 160, false);
+            a[11] = 80;
+            a
+        }, st);
+        b.pos_linear(&pl, u, None, bound(1, 0), XROWS);
+        b.w.items.push(Item::Release { fifo: 7, produce: true });
+    }
+    b.w.items.push(Item::Release { fifo: 6, produce: false });
+    workers.push(b.finish());
+    // U3: per strip, x3 = bf16(pre + skip3(e0)); mask rows 32m .. 32m+31 = sig(head3(x3))
+    let mut b = Builder::default();
+    let x3 = b.arena.alloc(row * XROWS);
+    let (ow, ob) = &m.out_conv;
+    let head = Head3 { w: ow.clone(), b: *ob };
+    b.w.items.push(Item::Bind { fifo: 10, slot: 1, produce: true });
+    for s in 0..nst {
+        let r0 = (MSTRIP * s) as isize - 1;
+        b.w.items.push(Item::Bind { fifo: 9, slot: 0, produce: false });
+        skip_op(&mut b, &m.skips[3], bound(0, 4 * 64 * XROWS + HDR), bound(0, 0), XROWS);
+        b.ew_to(Ew::Copy, bound(0, 0), None, None, Some(x3), 64 * XROWS);
+        let hs = head.stream(CH);
+        b.op(Kernel::Head3, Head3::CTX, |ctx| head.begin_args(ctx, x3, r0, XROWS, bound(1, 4 * MSTRIP * s), MSTRIP * s, MSTRIP, 480), hs);
+        b.w.items.push(Item::Release { fifo: 9, produce: false });
+    }
+    b.w.items.push(Item::Release { fifo: 10, produce: true });
+    workers.push(b.finish());
+    // P: convp
+    let (k0, k1, pw, pb) = &m.convp;
+    let mut b = Builder::default();
+    let f = b.arena.alloc(4 * 16 * 96);
+    let xb = b.arena.alloc(2 * 16 * 96);
+    b.w.items.push(Item::Bind { fifo: 12, slot: 0, produce: true });
+    for t in 0..5 {
+        let mut w = vec![0f32; 64 * 16];
+        for (half, k) in [(0usize, k0), (1, k1)] {
+            for o in 0..5 {
+                for ci in 0..32 {
+                    w[(half * 32 + ci) * 16 + half * 5 + o] = k[(o * 32 + ci) * 5 + t];
+                }
+            }
+        }
+        let l = PosLinear { k0: 64, k1: 0, go: 16, relu: false, w, b: if t == 0 { vec![0.0; 16] } else { vec![] } };
+        b.w.items.push(Item::Bind { fifo: 11, slot: 1, produce: false });
+        b.pos_linear(&l, bound(1, 0), None, f, 96);
+        b.w.items.push(Item::Release { fifo: 11, produce: false });
+    }
+    b.ew_to(Ew::Copy, f, None, None, Some(xb), 16 * 96);
+    let mut w = vec![0f32; 16 * 16];
+    let mut bias = vec![0f32; 16];
+    for o in 0..10 {
+        for i in 0..10 {
+            w[i * 16 + o] = pw[o * 10 + i];
+        }
+        bias[o] = pb[o];
+    }
+    b.pos_linear(&PosLinear { k0: 16, k1: 0, go: 16, relu: true, w, b: bias }, xb, None, bound(0, 0), 96);
+    b.w.items.push(Item::Release { fifo: 12, produce: true });
+    workers.push(b.finish());
+    let arenas: Vec<usize> = workers.iter().map(|w| w.1).collect();
+    eprintln!("dpdf-npu decoder arenas: {arenas:?}");
+    let arena = arenas.iter().max().unwrap().div_ceil(1024) * 1024;
+    Design { fifos, links, workers: workers.into_iter().map(|w| w.0).collect(), arena, stack: 4608 }
+}
+
+pub struct NpuDec {
+    d: Design,
+    s: Session,
+    pub times: Vec<f64>,
+}
+
+impl NpuDec {
+    pub fn open(m: &Model, dir: &Path) -> Result<NpuDec, String> {
+        let d = dec_design(m);
+        let tc = Toolchain::discover()?;
+        let (x, i) = d.build(dir, &tc)?;
+        let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
+        Ok(NpuDec { d, s, times: vec![] })
+    }
+    fn put(&mut self, fifo: usize, k: usize, v: &[f32], f32: bool) {
+        let buf = self.s.input(fifo, k, &self.d);
+        buf[..HDR].fill(0);
+        for (i, x) in v.iter().enumerate() {
+            if f32 {
+                buf[HDR + 4 * i..HDR + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
+            } else {
+                buf[HDR + 2 * i..HDR + 2 * i + 2].copy_from_slice(&bf16(*x).to_le_bytes());
+            }
+        }
+    }
+}
+
+impl Dec for NpuDec {
+    fn run(&mut self, d: &[f32], e: &[Vec<f32>; 4], c0_hist: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        {
+            // [d f32 | e3 bf16 | e2 bf16]
+            let buf = self.s.input(0, 0, &self.d);
+            buf[..HDR].fill(0);
+            let mut o = HDR;
+            for x in d {
+                buf[o..o + 4].copy_from_slice(&x.to_le_bytes());
+                o += 4;
+            }
+            for x in e[3].iter().chain(&e[2]) {
+                buf[o..o + 2].copy_from_slice(&bf16(*x).to_le_bytes());
+                o += 2;
+            }
+        }
+        self.put(2, 0, &e[1], false);
+        for s in 0..480 / MSTRIP {
+            let rows: Vec<f32> = (0..XROWS)
+                .flat_map(|r| {
+                    let p = (MSTRIP * s + r) as isize - 1;
+                    (0..64).map(move |c| if (0..480).contains(&p) { e[0][p as usize * 64 + c] } else { 0.0 })
+                })
+                .collect();
+            self.put(8, s, &rows, false);
+        }
+        for t in 0..5 {
+            self.put(11, t, &c0_hist[t * 96 * 64..(t + 1) * 96 * 64], false);
+        }
+        let t = std::time::Instant::now();
+        self.s.run(1000).expect("NPU dispatch");
+        self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        let o = self.s.output(10, &self.d);
+        let mut mask: Vec<f32> = (0..480).map(|i| f32::from_le_bytes(o[4 * i..4 * i + 4].try_into().unwrap())).collect();
+        mask.push(mask[478]);
+        let o = self.s.output(12, &self.d);
+        let qp = (0..96).flat_map(|p| (0..10).map(move |j| (p, j))).map(|(p, j)| f32::from_le_bytes(o[4 * (p * 16 + j)..4 * (p * 16 + j) + 4].try_into().unwrap())).collect();
+        (mask, qp)
+    }
+}
+
+impl Drop for NpuDec {
+    fn drop(&mut self) {
+        let mut t = self.times.clone();
+        if t.len() > 10 {
+            t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            eprintln!("dpdf-npu decoder: {} hops, dispatch p50 {:.0} µs, p99 {:.0} µs", t.len(), t[t.len() / 2], t[t.len() * 99 / 100]);
         }
     }
 }

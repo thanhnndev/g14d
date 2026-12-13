@@ -161,3 +161,30 @@ check reports "segment 2 has no drainer".) Per-core arenas now have their own si
 
 Too slow as it stands: 9.7 ms of dispatches per 10 ms hop. Next: speed (fewer dispatches, the D core's serial
 work, gate math), then the encoders and the erb decoder.
+
+### Step: the whole network on the NPU (2026-12-13)
+
+Encoders (`enc_design`, 4 cores: ERB conv0 + stride-3 dw/pw in 10 strips of the 480-position stage, then e2, e3;
+DF conv0 + pointwise + stride-2 dw/pw), the ERB decoder and convp (`dec_design`, 6 cores) joined the mid stage and
+both RNN paths. Only the features (ERB dB / spectrum normalisation, patches for the two conv0) and the deep filter
+stay on the host. New library pieces: `ops::conv` (depthwise 3-tap with stride or sub-pixel phases and global
+position indices for strips, skip path, 3-tap head + sigmoid), PosLinear on the 4x8x8 mmul with an accumulate mode,
+`Builder::op`, multi-element host outputs, a dw3 `gap` for reading a memtile join of two halves in place.
+
+Rule learned (aiecc): a core has 2 input DMA channels and one is its weight stream, so every core gets ONE data
+input; several sources are joined at a memtile first (`tile requires 4 input/1 output DMA channels` otherwise).
+
+| check | result |
+|---|---|
+| encoders vs CPU (`G14D_DEBUG_ENC`) | e0..e3, c0, xd within bf16 rounding (max gap ≈ 1 ulp of the max) |
+| decoder vs CPU (`G14D_DEBUG_DEC`) | mask ≤ 1.8e-5, convp ≤ 1.2e-7 |
+| engine `dpdfnet2-npu` vs ORT, p257_008 | 52.4 dB |
+| café quick check, 10 files | SI-SDR 17.02, STOI 0.932, SIG 3.36, BAK 3.98, OVRL 3.07, P.808 3.52 (= f32) |
+| dispatch p50 per hop (5 designs) | encoders 1.04, erb RNN 1.81, df RNN 2.04, mid 1.46, decoder 1.56 ms (≈ 7.9 ms) |
+
+Kernel speedups on the way: position-wise linear and the GRU-over-sequence input projection on the native
+`mmul<4,8,8>` bf16 (gbatch 834 → 397 µs, gseq 673 → 327 µs). The core's tanh unit is too coarse for GRU gates
+(5e-2 vs 4e-3), so gate math stays f32-accurate.
+
+Next: fewer dispatches (merge designs; the limit is 16 shim MM2S channels for 25 weight streams), then CPU load and
+the g14d node / GUI wiring.

@@ -29,8 +29,8 @@ impl Dw3 {
     }
     /// Input rows x_p0.. (x_n of them) of a sequence of `w_in`; output rows y_p0.. (y_n).
     #[allow(clippy::too_many_arguments)]
-    pub fn begin_args(&self, ctx: usize, x: usize, x_p0: usize, x_n: usize, y: usize, y_p0: usize, y_n: usize, w_in: usize, f32_out: bool) -> Vec<i64> {
-        [ctx, x, x_p0, x_n, y, y_p0, y_n, w_in, self.s, self.k, f32_out as usize].iter().map(|&v| v as i64).collect()
+    pub fn begin_args(&self, ctx: usize, x: usize, x_p0: isize, x_n: usize, y: usize, y_p0: isize, y_n: usize, w_in: usize, f32_out: bool) -> Vec<i64> {
+        vec![ctx as i64, x as i64, x_p0 as i64, x_n as i64, y as i64, y_p0 as i64, y_n as i64, w_in as i64, self.s as i64, self.k as i64, f32_out as i64, 0]
     }
     /// Output length for an input of `w_in` positions.
     pub fn out_len(&self, w_in: usize) -> usize {
@@ -91,7 +91,7 @@ impl Head3 {
         s
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn begin_args(&self, ctx: usize, x: usize, x_p0: usize, x_n: usize, y: usize, y_p0: usize, y_n: usize, w_in: usize) -> Vec<i64> {
-        [ctx, x, x_p0, x_n, y, y_p0, y_n, w_in].iter().map(|&v| v as i64).collect()
+    pub fn begin_args(&self, ctx: usize, x: usize, x_p0: isize, x_n: usize, y: usize, y_p0: usize, y_n: usize, w_in: usize) -> Vec<i64> {
+        vec![ctx as i64, x as i64, x_p0 as i64, x_n as i64, y as i64, y_p0 as i64, y_n as i64, w_in as i64]
     }
 }

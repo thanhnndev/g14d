@@ -1,6 +1,7 @@
 // Position-wise linear (g14d_npu::ops::dprnn::PosLinear): for every position p < W,
 //   y[p][0..GO) = b + sum_k x[p][k] W[k][0..GO)   (k over x0's K0 channels, then x1's K1 channels)
 // x0 [W][K0], x1 [W][K1] bf16 (x1 optional, -1); y f32 [W][GO]. W a multiple of 4, GO of 8, K0 and K1 of 8.
+// Accumulate mode: no bias chunk, y += X W.
 // A matrix product on the native 4x8x8 bf16 mmul (f32 accumulation): Y[4 positions][8 outputs] += X[4][8] W[8][8].
 // Stream: one chunk with the bias (GO f32), then weight tiles [K/8][GO/8][8][8] (row-major tiles), KB whole k-blocks
 // (GO/8 tiles each) per chunk, each chunk zero-padded.
@@ -23,8 +24,9 @@ void g14d_posl_begin(uint8_t *a, int32_t ctx, int32_t x0, int32_t k0, int32_t x1
                      int32_t go, int32_t relu) {
   rnd();
   Ctx *c = at<Ctx>(a, ctx);
-  c->x0 = x0, c->k0 = k0, c->x1 = x1, c->k1 = k1, c->y = y, c->w = w, c->go = go, c->relu = relu;
-  c->bias = 0, c->k = 0;
+  // relu bit 0: ReLU at the end; bit 1: accumulate into y (no bias chunk)
+  c->x0 = x0, c->k0 = k0, c->x1 = x1, c->k1 = k1, c->y = y, c->w = w, c->go = go, c->relu = relu & 1;
+  c->bias = (relu >> 1) & 1, c->k = 0;
 }
 
 void g14d_posl_chunk(uint8_t *a, bfloat16 *wt, int32_t ctx) {

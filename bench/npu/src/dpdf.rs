@@ -247,9 +247,9 @@ impl Grouped {
 
 /// Decoder up-stage: k depthwise 1×3 convs (pad 1, no bias) interleaved to w·k positions, pointwise + bias, ReLU.
 pub struct Up {
-    dws: Vec<Vec<f32>>,
-    pw: Vec<f32>,
-    b: Vec<f32>,
+    pub dws: Vec<Vec<f32>>,
+    pub pw: Vec<f32>,
+    pub b: Vec<f32>,
 }
 impl Up {
     fn load(g: &Graph, base: &str, k: usize) -> Up {
@@ -282,8 +282,8 @@ impl Up {
 
 /// Skip path: per-channel scale + bias (depthwise 1×1), ReLU, added to `y`.
 pub struct Skip {
-    s: Vec<f32>,
-    b: Vec<f32>,
+    pub s: Vec<f32>,
+    pub b: Vec<f32>,
 }
 impl Skip {
     fn load(g: &Graph, base: &str) -> Skip {
@@ -310,10 +310,15 @@ pub trait Rnn {
 pub trait Enc {
     fn run(&mut self, erb_buf: &[f32], df_buf: &[f32]) -> ([Vec<f32>; 4], Vec<f32>, Vec<f32>);
 }
+/// Replaces the ERB decoder and convp: (d [40][64], [e0, e1, e2, e3], c0 history [5][96][64]) → (mask [NB], qp [96][10]).
+pub trait Dec {
+    fn run(&mut self, d: &[f32], e: &[Vec<f32>; 4], c0_hist: &[f32]) -> (Vec<f32>, Vec<f32>);
+}
 /// Stages run elsewhere (the NPU) instead of on the CPU.
 #[derive(Default)]
 pub struct Hooks<'a> {
     pub enc: Option<&'a mut dyn Enc>,
+    pub dec: Option<&'a mut dyn Dec>,
     pub mid: Option<&'a mut dyn Mid>,
     pub erb_rnn: Option<&'a mut dyn Rnn>,
     pub df_rnn: Option<&'a mut dyn Rnn>,
@@ -336,14 +341,14 @@ pub struct Model {
     pub ed_gru: [GruCell; 2],
     pub ed_out: Grouped,
     pub ed_fc: Grouped,
-    skips: [Skip; 4], // conv3p, conv2p, conv1p, conv0p
-    ups: [Up; 3],     // convt3 (k2), convt2 (k2), convt1 (k3)
-    out_conv: (Vec<f32>, f32), // [64][3] ([1][64][1][3]), bias
+    pub skips: [Skip; 4], // conv3p, conv2p, conv1p, conv0p
+    pub ups: [Up; 3],     // convt3 (k2), convt2 (k2), convt1 (k3)
+    pub out_conv: (Vec<f32>, f32), // [64][3] ([1][64][1][3]), bias
     pub dd_in: Grouped,
     pub dd_gru: [GruCell; 2],
     pub dd_skip: Grouped,
     pub dd_out: Grouped,
-    convp: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), // convs.0 [5][32][5][1], convs.1, pw [10][10], pw bias
+    pub convp: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), // convs.0 [5][32][5][1], convs.1, pw [10][10], pw bias
 }
 
 /// Everything that persists between hops.
@@ -515,6 +520,52 @@ impl Model {
         (c0, xd)
     }
 
+    /// ERB decoder: d [40][64] from the embedding head and the skips → mask [NB].
+    pub fn dec_cpu(&self, mut d: Vec<f32>, e: &[Vec<f32>; 4]) -> Vec<f32> {
+        self.skips[0].add(&e[3], &mut d);
+        let mut d = self.ups[0].run(&d, 40);
+        self.skips[1].add(&e[2], &mut d);
+        let mut d = self.ups[1].run(&d, 80);
+        self.skips[2].add(&e[1], &mut d);
+        let mut d = self.ups[2].run(&d, 160);
+        self.skips[3].add(&e[0], &mut d);
+        let mut mask = vec![0f32; NB];
+        for p in 0..480 {
+            let mut a = self.out_conv.1;
+            for c in 0..C {
+                for k in 0..3 {
+                    let i = (p + k) as isize - 1;
+                    if (0..480).contains(&i) {
+                        a += self.out_conv.0[c * 3 + k] * q(d[i as usize * C + c]);
+                    }
+                }
+            }
+            mask[p] = sig(a);
+        }
+        mask[480] = mask[478];
+        mask
+    }
+
+    /// DF path's convp over the last 5 frames of c0 ([5][96][64], oldest first) → [96][10].
+    pub fn convp_cpu(&self, buf: &[f32]) -> Vec<f32> {
+        let (k0, k1, pw, pb) = &self.convp;
+        let mut qp = vec![0.0; NDF * 10];
+        for f in 0..NDF {
+            for (half, k) in [(0usize, k0), (1, k1)] {
+                for o in 0..5 {
+                    let mut a = 0.0;
+                    for ci in 0..32 {
+                        for t in 0..5 {
+                            a += k[(o * 32 + ci) * 5 + t] * q(buf[(t * NDF + f) * C + half * 32 + ci]);
+                        }
+                    }
+                    qp[f * 10 + half * 5 + o] = a;
+                }
+            }
+        }
+        pointwise(&qp, NDF, pw, pb, 10)
+    }
+
     pub fn hop_mid(&self, st: &mut State, spec: &[f32], hooks: Hooks) -> Vec<f32> {
         // ---- features (host) ----
         let s: Vec<f32> = spec.iter().map(|v| v * self.wnorm).collect();
@@ -600,50 +651,25 @@ impl Model {
         }
 
         // ---- embedding + decoder heads (on the NPU when `mid` is given) ----
-        let (mut d, mut coefs) = match hooks.mid {
+        let (d, mut coefs) = match hooks.mid {
             Some(m) => m.run(&xe, &xd),
             None => self.mid_cpu(st, &xe, &xd),
         };
-        self.skips[0].add(&e3, &mut d);
-        let mut d = self.ups[0].run(&d, 40);
-        self.skips[1].add(&e2, &mut d);
-        let mut d = self.ups[1].run(&d, 80);
-        self.skips[2].add(&e1, &mut d);
-        let mut d = self.ups[2].run(&d, 160);
-        self.skips[3].add(&e0, &mut d);
-        let mut mask = [0f32; NB];
-        for p in 0..480 {
-            let mut a = self.out_conv.1;
-            for c in 0..C {
-                for k in 0..3 {
-                    let i = (p + k) as isize - 1;
-                    if i >= 0 && i < 480 {
-                        a += self.out_conv.0[c * 3 + k] * q(d[i as usize * C + c]);
-                    }
-                }
-            }
-            mask[p] = sig(a);
-        }
-        mask[480] = mask[478];
-
         st.convp_buf.copy_within(NDF * C.., 0);
         st.convp_buf[4 * NDF * C..].copy_from_slice(&c0);
-        let (k0, k1, pw, pb) = &self.convp;
-        let mut qp = vec![0.0; NDF * 10];
-        for f in 0..NDF {
-            for (half, k) in [(0usize, k0), (1, k1)] {
-                for o in 0..5 {
-                    let mut a = 0.0;
-                    for ci in 0..32 {
-                        for t in 0..5 {
-                            a += k[(o * 32 + ci) * 5 + t] * q(st.convp_buf[(t * NDF + f) * C + half * 32 + ci]);
-                        }
-                    }
-                    qp[f * 10 + half * 5 + o] = a;
+        let e = [e0, e1, e2, e3];
+        let (mask, qp) = match hooks.dec {
+            Some(dec) => {
+                let r = dec.run(&d, &e, &st.convp_buf);
+                if std::env::var_os("G14D_DEBUG_DEC").is_some() {
+                    let (cm, cq) = (self.dec_cpu(d.clone(), &e), self.convp_cpu(&st.convp_buf));
+                    let gap = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                    eprintln!("dec: max |npu - cpu| mask {:.2e}, convp {:.2e} (max {:.2})", gap(&r.0, &cm), gap(&r.1, &cq), cq.iter().fold(0f32, |m, v| m.max(v.abs())));
                 }
+                r
             }
-        }
-        let qp = pointwise(&qp, NDF, pw, pb, 10);
+            None => (self.dec_cpu(d, &e), self.convp_cpu(&st.convp_buf)),
+        };
         for (a, b) in coefs.iter_mut().zip(&qp) {
             *a += b;
         }

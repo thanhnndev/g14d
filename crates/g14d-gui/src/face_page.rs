@@ -495,6 +495,6 @@ mod tests {
     fn dates() {
         assert_eq!(super::date(0), "1970-01-01");
         assert_eq!(super::date(951_782_400), "2000-02-29");
-        assert_eq!(super::date(1_797_000_000), "2026-12-12");
+        assert_eq!(super::date(1_797_000_000), "2026-12-11");
     }
 }

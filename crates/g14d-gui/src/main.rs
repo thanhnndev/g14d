@@ -212,7 +212,9 @@ struct App {
 
 impl App {
     fn new() -> (Self, Task<Message>) {
-        let demo = std::env::var("G14D_GUI_DEMO").ok().filter(|v| !v.is_empty());
+        let demo = std::env::var("G14D_GUI_DEMO")
+            .ok()
+            .filter(|v| !v.is_empty());
         (
             Self {
                 page: std::env::var("G14D_GUI_PAGE")

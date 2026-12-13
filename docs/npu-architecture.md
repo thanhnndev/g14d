@@ -89,6 +89,17 @@ dispatches. `sudo xrt-smi configure --pmode performance` may remove that; untest
   placement interface must not be bf16-only: face's int8 conv generator (`g14d-face`) folds into it later, so the
   face session reviews the interface before it settles. Changes to the rest of the crate still go through the
   coordinating session.
+- **Two execution modes inside `ops`, one stack** (decided 2026-12-13): `ops::worker` (mic) keeps tensors in a core
+  arena and streams weights per dispatch: right for small streaming state (DPDFNet2). Large activations (SFace up to
+  112×112×64 int8 ≈ 800 KB) cannot live on a core, so the face session adds `ops::chain`: tensors in DDR, one device per
+  layer chained with `mlir::Chain`, row tiles streamed past core-resident weights. It is named by execution mode, not
+  dtype: int8 ops live there first, a large bf16 op may use it later. Shared by both modes, not copied: the host
+  (`xrt::Design`), the toolchain, `mlir` helpers, `kernels/`, the cache-key scheme (FNV-1a over MLIR + kernel sources)
+  and cache root (`$XDG_DATA_HOME/g14d/npu/designs`, built by the feature's `*-setup` binary at install time, load-only at
+  run time), and a CPU reference per op used as the runtime fallback. Chained builds use
+  `--expand-load-pdis --reconfig-teardown`. Each dispatch stays short (≤ 3 ms target) because the mic interleaves
+  ~6.1 ms of NPU per 10 ms hop during calls. Folding `chain` into `worker` as a tiled-DDR mode is possible later, with
+  both sessions reviewing; not now.
 - Coordinating session (`claude/npu-bringup-de23f3`): owns `crates/g14d-npu` (this crate, the shim, `mlir`,
   `toolchain`, the future worker). Changes to it go through that branch, or are proposed to it, so the two consumers
   never edit it at the same time.

@@ -3,6 +3,8 @@
 //! Lit frames: the first half calibrates, the second half is the test set. Per test frame: does int8 find the same
 //! face as fp32 (score ≥ 0.6), box IoU, worst landmark error in frame pixels, and the SFace cosine between the crop
 //! aligned with fp32 landmarks and the crop aligned with int8 landmarks (1.0 = alignment unchanged).
+// Whole frames are cut out of a capture: plain slices read better than W*H-sized arrays.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 use g14d_face::qyunet::{NGraph, QYuNet, im2col};
 use g14d_face::{onnx, sface, yunet};
 

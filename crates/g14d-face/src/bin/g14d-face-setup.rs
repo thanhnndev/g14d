@@ -3,7 +3,7 @@
 //! against the fp32 CPU path. The frames stay in memory and are dropped; only the designs are written.
 //! Usage: g14d-face-setup [<out_dir>]   (default ~/.local/share/g14d/face/npu; the service reads
 //! /var/lib/g14d/face/npu, so copy it there as root to install)
-use g14d_face::{camera, runtime, sface};
+use g14d_face::{camera, runtime};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -68,7 +68,7 @@ fn check(models: &std::path::Path, out: &std::path::Path, lit: &[Vec<u8>]) {
         match (a, cpu.analyse(f, runtime::MIN_SCORE).unwrap()) {
             (Some(x), Some(y)) => {
                 both += 1;
-                cos.push(sface::cosine(&x.embedding, &y.embedding));
+                cos.push(g14d_face::sface::cosine(&x.embedding, &y.embedding));
             }
             (None, None) => {}
             _ => only += 1,

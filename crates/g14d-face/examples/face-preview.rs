@@ -66,8 +66,8 @@ fn main() -> zbus::Result<()> {
             let h = m.header();
             match h.member().map(|m| m.as_str()) {
                 Some("Frame") => {
-                    let (w, hgt, grey, b, score): (u32, u32, Vec<u8>, (u32, u32, u32, u32), f64) =
-                        m.body().deserialize()?;
+                    type FrameSignal = (u32, u32, Vec<u8>, (u32, u32, u32, u32), f64);
+                    let (w, hgt, grey, b, score): FrameSignal = m.body().deserialize()?;
                     assert_eq!(grey.len(), (w * hgt) as usize);
                     frames += 1;
                     bytes += grey.len();

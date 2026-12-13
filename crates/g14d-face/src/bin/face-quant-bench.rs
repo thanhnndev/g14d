@@ -2,6 +2,8 @@
 //! Usage: face-quant-bench <sface.onnx> <frames.raw> (GREY 640×400 frames, as `v4l2-ctl --stream-to` writes them)
 //! Lit frames are center-cropped (a crude stand-in for a detector) and resized to 112×112; the first half
 //! calibrates, the second half is the test set. Prints cosine(fp32, int8) per quantisation option.
+// Whole frames are cut out of a capture: plain slices read better than W*H-sized arrays.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 use g14d_face::{onnx, quant, sface};
 use std::time::Instant;
@@ -49,7 +51,7 @@ fn par<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     })
 }
 
-fn stats(v: &mut Vec<f32>) -> String {
+fn stats(v: &mut [f32]) -> String {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let mean = v.iter().sum::<f32>() / v.len() as f32;
     format!(

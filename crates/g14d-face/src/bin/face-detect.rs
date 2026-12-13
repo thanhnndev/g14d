@@ -3,6 +3,8 @@
 //! Frames are GREY 640×400 (`v4l2-ctl --stream-to`); dark (emitter-off) frames are skipped. Writes into <outdir>
 //! (keep it private: it holds face images): det_<k>.png (frame, box, landmarks) for a few frames,
 //! aligned.png (all aligned 112×112 crops in a grid), aligned.raw (the crops, for SFace), detect.txt.
+// Whole frames are cut out of a capture: plain slices read better than W*H-sized arrays.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 use g14d_face::{onnx, png, yunet};
 use std::fmt::Write as _;
 use std::time::Instant;

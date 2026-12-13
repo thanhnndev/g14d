@@ -6,7 +6,7 @@ use g14d_npu::xrt::Design;
 use std::path::PathBuf;
 use std::time::Instant;
 
-fn open(d: &PathBuf) -> Design {
+fn open(d: &std::path::Path) -> Design {
     let v: Vec<usize> = std::fs::read_to_string(d.join("meta.txt"))
         .unwrap()
         .lines()
@@ -33,7 +33,7 @@ fn main() {
         .map(PathBuf::from)
         .collect();
     let (whole, parts) = (&dirs[0], &dirs[1..]);
-    let mut ds: Vec<Design> = parts.iter().map(open).collect();
+    let mut ds: Vec<Design> = parts.iter().map(|d| open(d)).collect();
     let mask = std::fs::read(whole.join("mask.bin")).unwrap();
     let tests: Vec<usize> = std::fs::read_to_string(whole.join("meta.txt"))
         .unwrap()

@@ -11,7 +11,7 @@ fn main() {
     let a: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     let raw = std::fs::read(&a[1]).expect("frames");
     let lit: Vec<Vec<u8>> = raw
-        .chunks_exact(W * H)
+        .as_chunks::<{ W * H }>().0.iter()
         .filter(|f| f.iter().map(|&v| v as u64).sum::<u64>() / (W * H) as u64 > 20)
         .map(|f| f.to_vec())
         .collect();

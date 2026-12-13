@@ -6,6 +6,8 @@
 //! group: layers per device (one column each), see npu::mlir_grouped; `flow` = one dataflow device (npu_flow).
 //! G14D_FLOW_SKIP="t:depth,..." sets the memtile hold depth of the up-add skip inputs; G14D_FLOW_TARGET the device.
 //! Test vectors contain face data: keep <outdir> private.
+// Whole frames are cut out of a capture: plain slices read better than W*H-sized arrays.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 use g14d_face::qyunet::{NGraph, QYuNet, im2col};
 use g14d_face::{npu, onnx, yunet};
 

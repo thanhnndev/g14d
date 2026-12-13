@@ -36,7 +36,7 @@ impl GruStream {
     }
     /// Kernel source and defines; `sym` prefixes the three entry points (`sym_begin`, `sym_chunk`, `sym_end`).
     pub fn kernel(&self, sym: &str, ch: usize) -> (&'static str, Vec<String>) {
-        assert!(self.n_in % 64 == 0 && self.h % 64 == 0, "GRU sizes must be multiples of 64");
+        assert!(self.n_in.is_multiple_of(64) && self.h.is_multiple_of(64), "GRU sizes must be multiples of 64");
         let o = match self.order {
             GateOrder::Torch => 0,
             GateOrder::Onnx => 1,

@@ -1,6 +1,6 @@
 //! Microphone page: noise suppression in the g14d daemon ("G14 Mic" virtual source).
 
-use iced::widget::{Column, column, pick_list, progress_bar, row, slider, text, toggler};
+use iced::widget::{Column, column, pick_list, row, slider, text, toggler};
 use iced::{Element, Fill};
 
 use super::{App, Message, Page};
@@ -142,7 +142,7 @@ impl App {
                     Some(Message::MicWrite(MicWrite::Enabled(false))),
                 ));
             let (before, after) = self.mic_levels.unwrap_or((FLOOR_DB as f64, FLOOR_DB as f64));
-            body = body.push(meter("Mic", before)).push(meter("You hear", after));
+            body = body.push(meter("Mic", before, true)).push(meter("You hear", after, false));
             body = body.push(ui::note(format!(
                 "You hear yourself about {:.0} ms late (processing plus the monitor); apps get the same sound.",
                 s.latency_ms.max(80.0) + 20.0
@@ -203,8 +203,8 @@ impl App {
             .mic_levels
             .unwrap_or((FLOOR_DB as f64, FLOOR_DB as f64));
         body = body
-            .push(meter("Before", before))
-            .push(meter("After", after));
+            .push(meter("Before", before, true))
+            .push(meter("After", after, false));
         if !s.error.is_empty() {
             body = body.push(text(s.error.as_str()).size(13).color(ui::BAD));
         }
@@ -234,22 +234,27 @@ fn engines(s: &MicState) -> Element<'_, Message> {
     )
 }
 
-fn meter<'a>(name: &'a str, db: f64) -> Element<'a, Message> {
+/// Level meter in the ROG look: caps label and a big dB number over the striped meter. `clip` puts the white tick at
+/// −6 dBFS, the level the internal mic should stay under.
+fn meter<'a>(name: &'a str, db: f64, clip: bool) -> Element<'a, Message> {
     let v = (db as f32).clamp(FLOOR_DB, 0.0);
-    row![
-        text(name).size(12).color(ui::MUTED).width(64),
-        progress_bar(FLOOR_DB..=0.0, v).girth(6),
-        text(if db <= FLOOR_DB as f64 {
-            "silent".to_string()
-        } else {
-            format!("{db:.0} dB")
-        })
-        .size(12)
-        .color(ui::MUTED)
-        .width(56),
+    let frac = |d: f32| (d - FLOOR_DB) / -FLOOR_DB;
+    let number = if db <= FLOOR_DB as f64 {
+        "SILENT".to_string()
+    } else {
+        format!("{db:.0} dB")
+    };
+    let hot = clip && db > -6.0;
+    column![
+        row![
+            ui::label(name),
+            iced::widget::space::horizontal(),
+            ui::big(number, 18).color(if hot { ui::WARN } else { ui::TEXT }),
+        ]
+        .align_y(iced::Center),
+        ui::stripes(frac(v), clip.then(|| frac(-6.0))),
     ]
-    .spacing(10)
-    .align_y(iced::Center)
+    .spacing(6)
     .into()
 }
 

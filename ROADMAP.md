@@ -11,12 +11,12 @@ Last reviewed 2026-12-12.
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
-| NPU bring-up | `xrt-smi validate` passes; **Rust drives the NPU via XRT** (no-op p50 58–67 µs back to back, ~0.2 ms / p99 ≤ 0.8 ms paced per audio hop; AMD's 53.6 MB sanity net bit-exact in 15–16 ms); **whole DTLN on the NPU, one dispatch per hop, built + run from Rust without Python**: = ORT output at 48 dB, same DNSMOS, 1.2–1.9 % vs 6.5–7.1 % of a core live-paced ([Rust route](docs/npu-rust.md)) | Battery power; node with NPU one hop behind + CPU fallback | — |
-| Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN; DNSMOS scorer ([plan](docs/mic-benchmark.md)) | Quality numbers on the user's own recordings (DNSMOS + listening) | User's recordings; DFN3 / VCTK-DEMAND / PESQ downloads (ask first); NPU column parked until ONNX runs on the NPU |
+| NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain): nop p50 56 µs, int8 conv bit-exact from Rust ([architecture](docs/npu-architecture.md)); **whole DTLN on the NPU, one dispatch per hop, built + run from Rust without Python**: = ORT output at 48 dB, same DNSMOS, 1.2–1.9 % vs 6.5–7.1 % of a core live-paced ([Rust route](docs/npu-rust.md)) | Runtime worker with deadline + CPU fallback; battery power | — |
+| Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN (CPU and NPU); DNSMOS scorer; VCTK-DEMAND café quick check (10 files: DTLN best SI-SDR/STOI) ([plan](docs/mic-benchmark.md)) | Quality on the user's own recordings (DNSMOS + listening); full VCTK-DEMAND if needed | DFN3 / PESQ downloads (ask first) |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14 speaker list` / `render` / `controls` / `measured` (offline); GUI toolkits reviewed from docs | Daemon after the speaker chain is stable; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
-| Face login (IR) | Research only: IR camera found (`/dev/video2`, 640×400 GREY); PAM stacks of greetd / sudo / lock screen read | IR emitter check, design note, model licences | Model + crate downloads (ask first) |
+| Face login (IR) | IR emitter works out of the box (lit/dark alternating frames, 15 fps); design + model survey in [docs/face-unlock.md](docs/face-unlock.md); shortlist YuNet + SFace | Benchmark YuNet + SFace on IR frames (false accept/reject, p50/p99); webcam LED + sunlight checks at the machine | Model downloads + `onnxruntime-cpu` install (ask first) |
 
 Nothing is installed on the system by g14d yet. Every speaker test so far ran in an isolated PipeWire filter-chain feeding a
 private null sink.
@@ -33,8 +33,10 @@ private null sink.
 
 Goal: choose the noise-suppression engine from data, not opinion. Raw (unprocessed) mic is not a candidate.
 
-2026-12-12: the NPU route is parked until an ONNX model runs on the NPU (1a). CPU candidates are benchmarked first; NPU
-variants become an extra column. Design, first numbers and download questions: [docs/mic-benchmark.md](docs/mic-benchmark.md).
+**The NPU is the target** (corrected 2026-12-13; the earlier "NPU parked, CPU first" note was wrong). CPU runs are only the
+comparison baseline and the fallback. The blocker is the NPU compile route (1a): Ryzen AI SDK (Vitis AI EP, ONNX) or
+mlir-aie / IRON (hand-written kernels). Design, CPU baseline numbers and download questions:
+[docs/mic-benchmark.md](docs/mic-benchmark.md).
 
 ### 1a. Bring up the NPU
 
@@ -52,22 +54,23 @@ variants become an extra column. Design, first numbers and download questions: [
     ~93 000 op/s, INT8 GEMM ~28–31 TOPS (cold 4.2). Details in [docs/baseline.md](docs/baseline.md#npu).
   - ◐ Report the plugin/XRT mismatch to Arch / CachyOS packaging: drafted in
     [docs/packaging-report-xrt-plugin-amdxdna.md](docs/packaging-report-xrt-plugin-amdxdna.md), not filed.
-- ⚠ (Alternative route) Run a trivial ONNX model on the NPU from Rust (`ort` crate, Vitis AI / AMD EP, `load-dynamic`).
-  AMD only supports Ubuntu 24.04 officially, so record exactly which libraries were needed and from where.
-  Blocked on downloads: no ONNX Runtime with the Vitis AI EP exists on this machine (Arch `onnxruntime-*` 1.29 has
-  CPU/CUDA/ROCm only); it ships only in AMD's Ryzen AI SDK (`ryzen_ai-1.9.0.tgz`, built for XRT 2.26 and Python 3.12,
-  while Arch has XRT 2.25 and Python 3.14). Plan and download questions: [docs/npu-onnx.md](docs/npu-onnx.md).
-- ☐ If the native route fails, try the same model in an Ubuntu 24.04 container (distrobox) to separate "NPU can't do it"
-  from "Arch packaging can't do it".
-- ☑ Drive the NPU from Rust without ONNX Runtime: C ABI shim over the XRT C++ API (`bench/npu`), loading xclbin + control
-  code like XRT's recipe runner. No-op and AMD's Strix sanity network (53.6 MB weights) run from Rust; output bit-exact
-  100/100 ([docs/npu-rust.md](docs/npu-rust.md)).
-- ☑ Measure per-dispatch latency (p50 / p99) from Rust: no-op back to back 58–67 / 95–121 µs; paced one per 8–16 ms (the
-  audio case) ~0.2 ms / 0.4–0.8 ms, max up to ~10 ms. So an NPU denoiser runs one hop behind on a worker with a CPU
-  fallback. NPU `--pmode performance` not tried yet (needs root).
+- ☑ Run code on the NPU from Rust. Route changed 2026-12-13: not ONNX through the Vitis AI EP (needs AMD's Ryzen AI SDK,
+  Ubuntu 24.04 / Python 3.12 / XRT 2.26, i.e. a container: against the user's native-only and Rust-only rules) but
+  **mlir-aie compiled natively** (Peano `clang++` + `aiecc`, no Python) and dispatched through XRT from Rust. Libraries:
+  repo `xrt` 2.25 + rebuilt `xrt-plugin-amdxdna` (system); `mlir_aie` 1.5.0 + `llvm_aie` 22 wheels unpacked into
+  `~/.local/share/g14d/npu/mlir-aie-venv` (build-time only, fetched with the user's approval). Shared crate
+  `crates/g14d-npu`; contract in [docs/npu-architecture.md](docs/npu-architecture.md).
+- ☑ Ubuntu container fallback: not needed (native route works).
+- ☑ Dispatch latency from Rust (`g14d-npu` example `npu-dispatch`, default power mode): empty (AMD `nop.elf`) back to
+  back p50 56 µs / p99 81 µs; once per 8 ms hop p50 119 µs / p99 540 µs (clocks drop between hops); tiny (int8 1×1
+  conv 32×32 64→64) p50 103 µs / p99 135–167 µs, bit-exact. Paced tail is what an NPU denoiser must budget for.
+- ☐ Shared runtime worker in `g14d-npu` (deadline + CPU fallback), and two processes holding NPU contexts at once
+  (face root service + mic user daemon): measure.
+- ☐ `sudo xrt-smi configure --pmode performance` (user runs it): does it remove the paced-dispatch tail?
 - ☑ Compile our own model and run it from Rust, no Python (Peano clang + aiecc native, Rust builder; 2026-12-13):
   whole DTLN in one dispatch per 8 ms hop, output vs ONNX Runtime 48.4 dB, DNSMOS identical, 32 ms latency,
-  CPU 1.2–1.9 % vs 6.5–7.1 % of one core live-paced, NPU hop p50 ~0.69 ms. ☐ battery power, ☐ multi-core layout.
+  CPU 1.2–1.9 % vs 6.5–7.1 % of one core live-paced, NPU hop p50 ~0.69 ms ([docs/npu-rust.md](docs/npu-rust.md)).
+  ☐ battery power, ☐ multi-core layout.
 
 ### 1b. Candidates
 
@@ -310,21 +313,27 @@ What this machine has (checked 2026-12-12, read-only):
 
 ### 7a. Hardware
 
-- ☐ Does the IR emitter light up when `/dev/video2` streams, or does it need a UVC extension-unit control to switch it on
-  (what `linux-enable-ir-emitter` does)? Check with a short capture: frames lit vs dark.
-- ☐ Record frame rate, exposure behaviour, and how the camera reacts to sunlight / darkness / glasses in
-  `docs/baseline.md`.
-- ☐ Privacy: the camera must never stream outside an auth attempt or enrollment; check whether the webcam LED lights for
-  the IR stream.
+- ☑ Does the IR emitter light up when `/dev/video2` streams, or does it need a UVC extension-unit control to switch it on
+  (what `linux-enable-ir-emitter` does)? **It works out of the box** (2026-12-12): plain streaming gives alternating
+  lit (mean grey ~73) / dark (mean 0) frames, Windows Hello style; no XU write needed. See
+  [baseline.md → Cameras](docs/baseline.md#cameras) and [docs/face-unlock.md](docs/face-unlock.md).
+- ◐ Record frame rate, exposure behaviour, and how the camera reacts to sunlight / darkness / glasses in
+  `docs/baseline.md`. Done: 15 fps fixed (7.5 lit/s), no exposure control, auto exposure settles in ~0.8 s, open → first
+  frames ~260 ms. Still to do with the user: sunlight, full dark, glasses.
+- ◐ Privacy: the camera must never stream outside an auth attempt or enrollment (design: socket-activated service that
+  opens the camera per attempt only); check whether the webcam LED lights for the IR stream (needs the user to look).
 
 ### 7b. Design (write it down before code)
 
-- ☐ Where the check runs. The PAM module is loaded into `sudo`, greetd, polkit and the lock helper, so it must be tiny
+- ◐ Where the check runs (written up in [docs/face-unlock.md](docs/face-unlock.md#4-design-phase-7b); found that
+  `noctalia-pam-helper` runs as the user and polkit's helper is a sandboxed root service, so two sockets). The PAM module is loaded into `sudo`, greetd, polkit and the lock helper, so it must be tiny
   and must not trust anything the user can write. Plan: a `pam_g14face.so` (Rust `cdylib`, `pam_sm_authenticate`) that
   asks a **root-owned system service** over a root-only socket; the service owns `/dev/video2`, the models and the
   enrolled templates (`/var/lib/g14d/face/`, root 0600). Not the per-user g14d daemon.
-- ☐ Pipeline: IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
-  liveness check (IR reflectance / several frames). Candidate models in ONNX (CPU first; NPU is optional and depends on
+- ◐ Pipeline (model survey with licences done, [face-unlock.md §2](docs/face-unlock.md#2-models); shortlist YuNet
+  (MIT) + SFace (Apache-2.0), both official ONNX + INT8; InsightFace / AdaFace / EdgeFace weights are non-commercial;
+  benchmark downloads await a yes): IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
+  liveness check (IR reflectance / several frames). Candidate models in ONNX (NPU is the target, CPU the baseline/fallback; depends on
   Phase 1a). Check each model's **licence** — many face-recognition weights are non-commercial only.
 - ☐ Timeouts and no-camera cases: give up after ~2–3 s, return `PAM_AUTHINFO_UNAVAIL` (never `PAM_AUTH_ERR`, so
   `pam_faillock` does not count it), skip over SSH, when the lid is closed, or when the camera is busy.
@@ -346,6 +355,10 @@ What this machine has (checked 2026-12-12, read-only):
     at rest.
   - PAM order: in `/etc/pam.d/greetd` a `sufficient` face module would end the auth stack before
     `pam_gnome_keyring.so` runs; it needs `[success=N default=ignore]` to jump over `pam_unix` to the keyring line.
+    Proposed: change `auth include system-local-login` to `auth substack system-local-login` (a substack counts as one
+    module for jumps) and put `[success=1 default=ignore] pam_g14face.so` above it; exact file in
+    [face-unlock.md](docs/face-unlock.md#pam-stacks-the-user-installs-these-g14d-prints-them-and-keeps-the-originals-for-uninstall).
+    To test on the machine.
   - How to set the keyring password to the sealed value once (Seahorse / Secret Service `ChangeLock` prompt), and
     create the `login` keyring that does not exist yet.
 - ☐ Which services get face auth, as a user setting: lock screen, sudo, polkit, greeter. Each is one
@@ -357,7 +370,9 @@ What this machine has (checked 2026-12-12, read-only):
 - ☐ Enrollment from the CLI (`g14 face enroll`, several angles, glasses on/off), later in the GUI.
 - ☐ Benchmark before choosing models: false-reject rate over ≥100 genuine attempts (light, dark, glasses, angles),
   false-accept against other faces and printed / on-screen photos, time from PAM call to result (p50/p99), CPU vs NPU.
-  Numbers committed under `bench/face/`.
+  Numbers committed under `bench/face/`. Needs the downloads in [face-unlock.md §5](docs/face-unlock.md#5-downloads-needed-for-the-benchmark-none-done-each-needs-a-yes)
+  (YuNet ~0.3 MB, SFace ~49 MB, `onnxruntime-cpu` 7 MiB; optional NC `buffalo_s` 159 MB for comparison): not fetched,
+  waiting for the user's yes.
 - ☐ Test each path on the machine: sudo in a terminal, polkit prompt, Noctalia lock screen, greetd login; and that a
   broken camera or service never locks the user out (password still works, no faillock hits).
 

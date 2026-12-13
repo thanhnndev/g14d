@@ -1,5 +1,6 @@
-//! Writes the NPU design of the int8 SFace: design.mlir, params.bin, kernels.txt (one "<source> <defines>" line per
-//! layer), and test vectors (input_<k>.bin im2col, expect_<k>.bin last-layer output in NPU layout, embed_<k>.f32).
+//! Builds the NPU design of the int8 SFace into <outdir>: design.mlir, the layer kernels and sface.elf (Peano +
+//! aiecc via g14d_npu::toolchain, no Python), params.bin, and test vectors (input_<k>.bin im2col, expect_<k>.bin
+//! last-layer output in NPU layout, embed_<k>.f32). Run it with `face-npu-run <outdir>`.
 //! Usage: face-npu-design <sface.onnx> <frames.raw> <outdir> [end] [first]   (layers first..end, default all)
 //! Calibration uses lit IR frames as face-quant-bench does. Test vectors contain face data: keep <outdir> private.
 
@@ -47,15 +48,14 @@ fn main() {
     let n_layers = a.get(4).map(|s| s.parse().unwrap()).unwrap_or(q.layers.len());
     let first: usize = a.get(5).map(|s| s.parse().unwrap()).unwrap_or(0);
     let p = npu::plan(&q, first, n_layers).unwrap();
-    std::fs::write(out.join("design.mlir"), npu::mlir(&p)).unwrap();
     std::fs::write(out.join("params.bin"), &p.params).unwrap();
-    let mut k = String::new();
     for (i, l) in p.layers.iter().enumerate() {
-        let (src, defs) = l.kernel(i);
-        k += &format!("{} {src} {defs}\n", l.symbol(i));
         eprintln!("L{:2} {:?} {}x{} -> {}x{}  blocks {} shift {} prm {} B", i + first, l.kind, l.h, l.w, l.ho(), l.wo(), l.blocks(), l.shift, l.prm_len);
     }
-    std::fs::write(out.join("kernels.txt"), k).unwrap();
+    let tc = g14d_npu::toolchain::Toolchain::discover().expect("NPU toolchain");
+    let t = std::time::Instant::now();
+    let elf = npu::build(&p, &out, &tc).unwrap_or_else(|e| panic!("build: {e} (see {}/aiecc.log)", out.display()));
+    eprintln!("built {} in {:.1} s", elf.display(), t.elapsed().as_secs_f64());
     let last = p.layers.last().unwrap();
     let mut meta = format!("{} {} {} {} {} {}\n", p.in_bytes, p.params.len(), p.out_bytes, p.scratch_bytes, last.cout(), last.ho());
     for (j, img) in test.iter().take(8).enumerate() {

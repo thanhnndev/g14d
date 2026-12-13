@@ -95,7 +95,7 @@ through XRT is ~50–60 µs. That is the floor under any NPU denoiser on this st
 ~0.5–1 % of the frame budget before the model itself runs. These are XRT averages; p50/p99 from our own code still need
 to be measured (ROADMAP Phase 1a).
 
-From Rust (2026-12-13, [`bench/npu-xrt`](../bench/npu-xrt/): Rust → C++ shim → XRT 2.25 `xrt::ext::kernel`, same
+From Rust (2026-12-13, `bench/npu-xrt`, now [`crates/g14d-npu`](../crates/g14d-npu/): Rust → C++ shim → XRT 2.25 `xrt::ext::kernel`, same
 `nop.elf`): context setup 57–64 ms (180 ms first), dispatch p50 70–74 µs, p99 136–182 µs over 10 000 runs, 4 runs.
 Details in [face-unlock.md](face-unlock.md#measured-rust-reaches-the-npu-on-this-machine-2026-12-13).
 An mlir-aie int8 1×1 conv (32×32, 64→64, one core), built with `aiecc` + Peano and no Python, runs bit-exact from Rust:

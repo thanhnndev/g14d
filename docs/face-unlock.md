@@ -127,7 +127,7 @@ SDK ([npu-onnx.md](npu-onnx.md)), so the work is split so that nothing has to be
 
 #### Measured: Rust reaches the NPU on this machine (2026-12-13)
 
-[`bench/npu-xrt/`](../bench/npu-xrt/) is a Rust binary (no crates) that calls a ~40-line C++ shim over `extern "C"`;
+`bench/npu-xrt/` (since replaced by the shared [`crates/g14d-npu`](../crates/g14d-npu/), see [npu-architecture.md](npu-architecture.md)) was a Rust binary (no crates) that calls a ~40-line C++ shim over `extern "C"`;
 the shim uses Arch's XRT 2.25 C++ API (`xrt::hw_context`, `xrt::module(xrt::elf)`, `xrt::ext::kernel`,
 `xrt::ext::bo`) to load AMD's `validate.xclbin` + `nop.elf` (from `xrt_smi_strx.a`, see [baseline](baseline.md#npu))
 and dispatch the no-op kernel. Normal user, power mode default, 10 000 runs after 3 warm-up runs, 4 runs of the test:
@@ -151,10 +151,10 @@ build-only venv at `~/.local/share/g14d/npu/mlir-aie-venv` (outside the repo). T
 `aiecc` (C++) compiles the design MLIR, Peano `clang++` compiles the core kernels. Python (IRON) is only one way to
 *write* the MLIR; it is not needed to build or run.
 
-[`bench/npu-xrt/designs/conv1x1`](../bench/npu-xrt/designs/conv1x1/): mlir-aie's `ml/conv2d` design (1×1 conv, int8,
-32×32, 64→64, one core, kernel `conv2dk1_i8`), built by [`build-design.sh`](../bench/npu-xrt/build-design.sh) with
+[`crates/g14d-npu/examples/designs/conv1x1`](../crates/g14d-npu/examples/designs/conv1x1/): mlir-aie's `ml/conv2d` design (1×1 conv, int8,
+32×32, 64→64, one core, kernel `conv2dk1_i8`), built by the former `bench/npu-xrt/build-design.sh` (now `g14d_npu::toolchain`) with
 Python blocked (fake `python3` on `PATH` logs any call: none), run from Rust
-([`conv1x1.rs`](../bench/npu-xrt/conv1x1.rs) + C++ XRT shim [`aiert.cpp`](../bench/npu-xrt/aiert.cpp)) on Arch XRT 2.25:
+(then a Rust host over a C++ XRT shim; now `g14d_npu::xrt`) on Arch XRT 2.25:
 
 | Measure (3 runs × 1000) | Result |
 |---|---|
@@ -185,9 +185,9 @@ the runtime uses Python.
 | Piece | Where |
 |---|---|
 | ONNX reader (no deps), BN folding, fp32 reference, int8 quantiser + exact integer simulation, MLIR generator | `crates/g14d-face` (`onnx.rs`, `sface.rs`, `quant.rs`, `npu.rs`) |
-| AIE2P kernels: pointwise and depthwise 3×3 (s1/s2), both with per-channel requant + PReLU | `bench/npu-xrt/kernels/{pw,dw}.cc` |
-| Build: Peano `clang++` per layer kernel, native `aiecc --get-full-elf` | `bench/npu-xrt/build-sface.sh` |
-| Host: full ELF → `xrt::hw_context(dev, xrt::elf)` + `xrt::ext::kernel(ctx, "main:run")`, 5 buffers | `bench/npu-xrt/aiert.cpp`, `sface_npu.rs` |
+| AIE2P kernels: pointwise and depthwise 3×3 (s1/s2), both with per-channel requant + PReLU | `crates/g14d-npu/kernels/{pw_i8_prelu,dw3x3_i8_prelu}.cc` |
+| Build: Peano `clang++` per layer kernel, native `aiecc --get-full-elf` (`g14d_npu::toolchain`) | `face-npu-design` (`npu::build`) |
+| Host: full ELF → `g14d_npu::xrt::Design::full_elf(elf, "main:run")`, 5 buffers | `face-npu-run` (feature `xrt`) |
 
 **Quantisation** (our own, in Rust; calibrated on 60 lit IR frames, tested on 60 others, crude centre crops):
 - int8 activations with one scale per tensor (clip the top 1e-4 of calibration values).
@@ -226,7 +226,7 @@ about false accepts or false rejects: that needs several people and aligned crop
 |---|---|
 | NPU output vs Rust int8 reference | equal on all 8 test frames (50 176 values each, padding columns excluded) |
 | Open ELF + context + buffers | 58–63 ms once per process (194 ms first after boot) |
-| One frame: input sync + dispatch of 27 layers + output sync | **p50 7.3 ms, p99 7.8–8.3 ms** (3 × 300 runs) |
+| One frame: input sync + dispatch of 27 layers + output sync | **p50 7.3 ms, p99 7.8–8.3 ms** (3 × 300 runs); through the shared `g14d-npu` host: p50 7.0 ms, p99 7.2–8.5 ms, still bit-exact |
 | CPU tail: dequantise + Gemm 50176→128 fp32, 1 thread | p50 1.2 ms (a naive `sum()` loop took 9.6 ms) |
 
 Per-layer timing (each layer built alone; times include ~70–140 µs of dispatch, configuration and DMA):
@@ -326,7 +326,7 @@ YOLO26n uses **AMD Quark XINT8** and runs 168 int8 ops on 32 tiles from one xclb
 `python/iron/algorithms/conv_pipeline.py` and `aie.utils.ml.DataShaper`. [amd/IRON](https://github.com/amd/iron) is
 bf16 transformer ops only (conv "in development"). No C++ host for any ML example, but
 `programming_examples/basic/matrix_multiplication/test.cpp` is exactly the xclbin + instruction-stream pattern our
-`bench/npu-xrt` shim already runs. No latency numbers for MobileNet / YOLO on Strix are published.
+`g14d-npu` host already runs. No latency numbers for MobileNet / YOLO on Strix are published.
 
 Runtime on the host: Arch XRT 2.25 + `xclbin` + instruction stream, **nothing else** (no ONNX Runtime, no Python).
 Build time: `mlir_aie` wheel (cp311–cp314, 266 MB) + Peano wheel + Quark or Brevitas for quantisation, in a venv.

@@ -8,7 +8,10 @@
 //! conv over an im2col input with 16 channels (9 taps + 7 zero).
 
 use crate::quant::{QConv, QSFace};
+use g14d_npu::mlir::{Chain, bd, contiguous, memref};
+use g14d_npu::toolchain::Toolchain;
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 
 /// Bytes of core data memory a layer's buffers may use (of 64 KiB; the rest is stack and kernel statics).
 const CORE_BUDGET: usize = 52 * 1024;
@@ -89,9 +92,9 @@ impl Layer {
     pub fn kernel(&self, i: usize) -> (&'static str, String) {
         let sym = self.symbol(i);
         match self.kind {
-            Kind::Pw { ic, ob, .. } => ("pw.cc", format!("-DPW_SYMBOL={sym} -DPW_WP={} -DPW_IC={ic} -DPW_OB={ob}", wp(self.w))),
+            Kind::Pw { ic, ob, .. } => ("pw_i8_prelu.cc", format!("-DPW_SYMBOL={sym} -DPW_WP={} -DPW_IC={ic} -DPW_OB={ob}", wp(self.w))),
             Kind::Dw { cb, stride, .. } => (
-                "dw.cc",
+                "dw3x3_i8_prelu.cc",
                 format!("-DDW_SYMBOL={sym} -DDW_W={} -DDW_WP={} -DDW_WPO={} -DDW_CB={cb} -DDW_S={stride}", self.w, wp(self.w), wp(self.wo())),
             ),
         }
@@ -263,32 +266,6 @@ pub fn from_layout(y: &[i8], c: usize, h: usize, w: usize) -> Vec<i8> {
     x
 }
 
-/// sizes/strides (outermost first) for `len` contiguous bytes, `rep` times over. The outermost dimension of a shim
-/// BD is its repeat count (stride: offset added per repeat); `len` covers the inner three.
-fn contiguous(len: usize, rep: usize) -> ([usize; 4], [usize; 4]) {
-    let mut c = 1024;
-    while len % c != 0 || len / c > 1023 * 1023 {
-        c /= 2;
-        assert!(c >= 4, "length {len} does not factor");
-    }
-    let rest = len / c;
-    let mut b = rest.min(1023);
-    while rest % b != 0 {
-        b -= 1;
-    }
-    let a = rest / b;
-    assert!(a <= 1023, "length {len} needs more dims");
-    ([rep, a, b, c], [0, b * c, c, 1])
-}
-
-fn bd(arg: &str, total: usize, off: usize, (s, st): ([usize; 4], [usize; 4])) -> String {
-    let len: usize = s[1] * s[2] * s[3];
-    format!(
-        "aie.dma_bd({arg} : memref<{total}xi8> offset = {off} len = {len} sizes = [{}, {}, {}, {}] strides = [{}, {}, {}, {}])",
-        s[0], s[1], s[2], s[3], st[0], st[1], st[2], st[3]
-    )
-}
-
 fn layer_device(i: usize, l: &Layer, src: usize, dst: usize, prm: usize) -> String {
     let sym = l.symbol(i);
     let (cin, cout) = (l.cin(), l.cout());
@@ -368,7 +345,9 @@ fn layer_device(i: usize, l: &Layer, src: usize, dst: usize, prm: usize) -> Stri
         }
     }
     let _ = writeln!(s, "          aie.objectfifo.release @prm{i}(Consume, 1)");
-    s += "        }\n        scf.yield\n      }\n      aie.end\n    } {stack_size = 4096 : i32}\n";
+    s += "        }\n        scf.yield\n      }\n      aie.end\n    } ";
+    s += &g14d_npu::mlir::core_attrs(&[("stack_size", 4096)]);
+    s += "\n";
 
     // runtime sequence
     let _ = writeln!(s, "    aie.runtime_sequence @s{i}(%src: memref<{src}xi8>, %prm: memref<{prm}xi8>, %dst: memref<{dst}xi8>) {{");
@@ -416,20 +395,43 @@ fn layer_device(i: usize, l: &Layer, src: usize, dst: usize, prm: usize) -> Stri
 pub fn mlir(p: &Plan) -> String {
     let n = p.layers.len();
     let (inb, outb, scr, prm) = (p.in_bytes, p.out_bytes, p.scratch_bytes, p.params.len());
-    let mut s = String::from("module {\n");
-    let mut runs = String::new();
+    let mut chain = Chain::new();
     for (i, l) in p.layers.iter().enumerate() {
         let (src, src_n) = if i == 0 { ("%in", inb) } else if i % 2 == 1 { ("%sa", scr) } else { ("%sb", scr) };
         let (dst, dst_n) = if i == n - 1 { ("%out", outb) } else if i % 2 == 0 { ("%sa", scr) } else { ("%sb", scr) };
-        s += &layer_device(i, l, src_n, dst_n, prm);
-        let _ = writeln!(
-            runs,
-            "      aiex.configure @l{i} {{\n        aiex.run @s{i}({src}, %prm, {dst}) : (memref<{src_n}xi8>, memref<{prm}xi8>, memref<{dst_n}xi8>)\n      }}"
-        );
+        let dev = layer_device(i, l, src_n, dst_n, prm);
+        chain.stage(&format!("l{i}"), &format!("s{i}"), &dev, &[src, "%prm", dst], &[memref(src_n, "i8"), memref(prm, "i8"), memref(dst_n, "i8")]);
     }
-    let _ = writeln!(
-        s,
-        "  aie.device(npu2_1col) @main {{\n    aie.runtime_sequence @run(%in: memref<{inb}xi8>, %prm: memref<{prm}xi8>, %out: memref<{outb}xi8>, %sa: memref<{scr}xi8>, %sb: memref<{scr}xi8>) {{\n{runs}    }}\n  }}\n}}"
-    );
-    s
+    chain.module(
+        "main",
+        "npu2_1col",
+        &[("%in", memref(inb, "i8")), ("%prm", memref(prm, "i8")), ("%out", memref(outb, "i8")), ("%sa", memref(scr, "i8")), ("%sb", memref(scr, "i8"))],
+    )
+}
+
+/// Shared kernel sources (`crates/g14d-npu/kernels`).
+pub fn kernel_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../g14d-npu/kernels")
+}
+
+/// Write the design into `dir`, compile each layer's kernel with Peano and the module with `aiecc` → `dir/sface.elf`.
+pub fn build(p: &Plan, dir: &Path, tc: &Toolchain) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("design.mlir"), mlir(p)).map_err(|e| e.to_string())?;
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = p
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                s.spawn(move || {
+                    let (src, defs) = l.kernel(i);
+                    let extra: Vec<String> = defs.split(' ').map(String::from).collect();
+                    tc.compile_kernel(&kernel_dir().join(src), &dir.join(format!("{}.o", l.symbol(i))), &extra)
+                })
+            })
+            .collect();
+        jobs.into_iter().try_for_each(|j| j.join().unwrap())
+    })?;
+    tc.build_full_elf(dir, "design.mlir", "sface.elf")
 }

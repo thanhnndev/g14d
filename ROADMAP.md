@@ -13,9 +13,9 @@ Last reviewed 2026-12-12.
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine, D-Bus name and config location | CI | — |
 | NPU bring-up | Plugin rebuilt for XRT 2.25 and loads | `xrt-smi examine` with unlimited memlock | Re-login (`realtime` group not active yet, `ulimit -l` = 8192) |
 | Mic | `Denoiser` trait only | NPU smoke test, then benchmark | NPU bring-up |
-| Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path | — |
+| Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`), volume after the chain, installed for the owner and running | Listening test on the real speakers (in progress; `tools/listen/sweep.py` for rattles), package | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
-| Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, `g14 speaker get` / `set`, offline `g14` commands; GUI toolkits reviewed from docs | Install and run as a user service; tray; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
+| Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, offline `g14` commands; GUI toolkits reviewed from docs | Package; tray; merge the iced GUI branch | — |
 
 Installed for the owner at user level only (2026-12-12, for listening): `~/.local/bin/g14d`, `~/.local/bin/g14`,
 `~/.local/lib/ladspa/libg14d_dsp.so`, `~/.config/g14d/config`, `~/.config/systemd/user/g14d.service` (enabled), with
@@ -150,7 +150,11 @@ and **Game + Performance**.
 ### To do
 
 - ☐ Check the kernel speaker fix (CS35L56 woofers on DAC1): both woofers play, `AMP speaker` control level.
-- ☐ **Listen on the real speakers** (Dynamic and Game + Performance first) at safe volume, with the user's go-ahead.
+- ◐ **Listen on the real speakers** (Dynamic and Game + Performance first) at safe volume: installed and running
+  since 2026-12-12, owner listening. Checklist: A/B Off vs Dynamic (level-matched), bass at 30/50/70 %, 2–5 kHz
+  harshness (`music`, `voice`), film dialogue vs explosions (pumping), quiet passages at 10–20 % (noise lifted by the
+  leveler), clicks while switching, rattles with `python3 -I tools/listen/sweep.py` (90 s log sweep and 1/3-octave
+  steps at −20 dBFS, written to `~/.local/share/g14d/listen/`, time→frequency table printed).
   Watch for limiter pumping, harshness from +24 dB leveler boost, and the amps' own protection kicking in.
 - ☐ Measure the Linux speaker path with the same loopback method as on Windows (PipeWire monitor), so curves compare directly.
 - ☐ Replay the full Windows test program (`program2.json`) through the Linux chain and compare every feature, not only

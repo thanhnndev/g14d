@@ -40,19 +40,29 @@ convs, whose weights (≈ 0.3 M) are reused 40–480 times per frame.
 
 ## NPU plan
 
-DTLN's single-core design (all weights streamed from DDR each hop, one row dot product at a time) ran 1.2 M MAC in 0.7 ms,
-bound by the weight stream. Scaled to 22.8 M MAC that would take ~13 ms per 10 ms hop, so DPDFNet2 needs a different design:
+DTLN's design (one core, all weights streamed from DDR every hop, one dispatch per hop) does not carry over as it is:
+- **program memory**: DTLN alone filled most of one core's 16 KB of program memory; DPDFNet2 has ~15 kinds of stages;
+- **data memory**: the full-resolution activations (480 × 64) alone are 61 KB in bf16, one core has 64 KB;
+- **compute**: 22.8 M MAC per hop, 20× DTLN, of which 8.6 M is 352 sequential GRU steps.
 
-1. **Host (CPU)**: STFT, features (needs their running states), mask application, deep filter, buffers. All O(481) per frame.
-2. **NPU, resident weights**: the reused weights (convs, dprnn blocks, ≈ 0.4 M bf16 = 0.8 MB) live in core / memory-tile
-   memory, loaded once at open. The big once-per-frame matrices (≈ 2.2 M bf16 = 4.4 MB) are streamed per hop
-   (DTLN streamed 2.3 MB in < 0.7 ms) or kept in memory tiles where they fit (4 MB total).
-3. **Several cores**: the intra BiGRU's 50 k weights do not fit one core's 64 KB with its state; split the two directions
-   (and the erb / df paths) over cores, connected by object FIFOs. GRU / matvec kernels with weights in local memory,
-   bf16 multiply, f32 accumulate and gates (the exact-multiply and Eigen-tanh lessons from DTLN apply).
-4. **Order of work**: (a) a structured Rust f32 implementation with the NPU's layouts, checked against `onnx_run` layer by
-   layer (also a CPU fallback without ORT); (b) bf16 emulation of it to see the accuracy budget; (c) NPU kernels stage by
-   stage, each checked against the reference intermediates; (d) whole frame on the NPU, then latency / CPU / café checks;
-   (e) wire it into the g14d node with the CPU fallback and check the whole chain end to end.
+Weight bandwidth is not the problem: 5.1 MB of bf16 weights per hop at DTLN's measured stream rate (2.3 MB in < 0.7 ms)
+is ~1.5 ms of a 10 ms hop. So the plan is **one dispatch per hop, several cores in a pipeline, each core one stage**:
+
+| core | stage | weights | persistent state on the core |
+|---|---|---|---|
+| E1 | erb encoder: conv0 computed on the fly (never stored), dw/pw convs → e1 160×64, e2 80×64, e3 40×64 | resident, 13 k (26 KB bf16) | — |
+| E2 | dprnn_erb, 2 blocks (intra BiGRU via precomputed input projections, so only R stays resident during the recursion) | streamed, 174 k per hop | inter-GRU h 2×40×64 |
+| D1 | df encoder (conv0 re/im, pw, dw/pw) → 48×64, and the df_convp temporal conv kept as 5 running partial sums | resident, 10 k | partial sums 5×96×10 |
+| D2 | dprnn_df, 2 blocks | streamed, 174 k | inter-GRU h 2×48×64 |
+| M | embedding: grouped linears, 5 GRU cells of 256, erb-decoder / df-decoder heads → d 40×64, coefs 96×10 | streamed, ~2.3 M (4.6 MB) | 5 × h 256 |
+| U | erb decoder: skips + 3 up-stages + conv0_out → mask 481 (the 480-wide stage recomputes conv0 per position window instead of storing it) | resident, ~14 k | — |
+
+Skips e1/e2/e3 go from E1 to U through a memory tile. The host keeps the STFT, the features (two running norms),
+the 3-frame input buffers, the mask on the delayed spectrum and the deep filter: all O(481) per hop.
+GRU states stay in core memory between dispatches (reset by a flag word from the host); to be verified first.
+
+Order of work: (1) check state persistence across dispatches and a GRU-cell kernel on one core against `dpdf.rs`;
+(2) one stage per core, each against the reference intermediates; (3) the pipeline; (4) whole-hop accuracy vs ORT,
+latency, CPU, café + real recording; (5) wire into the g14d node with a CPU fallback and check the whole chain.
 
 Latency: DPDFNet2's algorithmic delay is 50 ms (measured, 2400 samples at 48 kHz); the NPU adds the per-hop compute time.

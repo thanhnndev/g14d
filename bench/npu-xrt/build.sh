@@ -10,3 +10,4 @@ g++ -std=c++17 -O2 -fPIC -shared shim.cpp -o out/libnpushim.so -lxrt_coreutil
 rustc -O --edition 2021 main.rs -L out -o out/npu_nop
 g++ -std=c++17 -O2 -fPIC -shared aiert.cpp -o out/libaiert.so -lxrt_coreutil
 rustc -O --edition 2021 conv1x1.rs -L out -o out/conv1x1
+rustc -O --edition 2024 sface_npu.rs -L out -o out/sface_npu

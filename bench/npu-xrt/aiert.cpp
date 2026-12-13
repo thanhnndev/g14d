@@ -7,6 +7,8 @@
 #include <xrt/xrt_device.h>
 #include <xrt/xrt_hw_context.h>
 #include <xrt/xrt_kernel.h>
+#include <xrt/experimental/xrt_elf.h>
+#include <xrt/experimental/xrt_ext.h>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -19,6 +21,7 @@ struct Aie {
   xrt::bo instr;
   size_t instr_bytes = 0;
   std::vector<xrt::bo> bos;
+  bool full_elf = false;
 };
 
 extern "C" Aie* aie_open(const char* xclbin, const char* insts, const char* kname) {
@@ -60,10 +63,14 @@ extern "C" int aie_run(Aie* a, unsigned to_dev, unsigned from_dev) {
     for (size_t i = 0; i < a->bos.size(); i++)
       if (to_dev & (1u << i)) a->bos[i].sync(XCL_BO_SYNC_BO_TO_DEVICE);
     xrt::run r(a->k);
-    r.set_arg(0, 3u);
-    r.set_arg(1, a->instr);
-    r.set_arg(2, (unsigned)a->instr_bytes);
-    for (size_t i = 0; i < a->bos.size(); i++) r.set_arg(3 + i, a->bos[i]);
+    if (a->full_elf) {
+      for (size_t i = 0; i < a->bos.size(); i++) r.set_arg(i, a->bos[i]);
+    } else {
+      r.set_arg(0, 3u);
+      r.set_arg(1, a->instr);
+      r.set_arg(2, (unsigned)a->instr_bytes);
+      for (size_t i = 0; i < a->bos.size(); i++) r.set_arg(3 + i, a->bos[i]);
+    }
     r.start();
     r.wait2();  // throws on timeout / error
     if (r.state() != ERT_CMD_STATE_COMPLETED) { fprintf(stderr, "aie_run: state %d\n", (int)r.state()); return -2; }
@@ -71,6 +78,19 @@ extern "C" int aie_run(Aie* a, unsigned to_dev, unsigned from_dev) {
       if (from_dev & (1u << i)) a->bos[i].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     return 0;
   } catch (const std::exception& e) { fprintf(stderr, "aie_run: %s\n", e.what()); return -1; }
+}
+
+// Full ELF (aiecc --get-full-elf): configuration + control code in one file, context made from the ELF itself, data
+// buffers bound positionally from argument 0, no instruction buffer. kname is "<device>:<sequence>".
+extern "C" Aie* aie_open_elf(const char* elf, const char* kname) {
+  try {
+    auto a = new Aie();
+    a->dev = xrt::device(0);
+    a->ctx = xrt::hw_context(a->dev, xrt::elf(std::string(elf)));
+    a->k = xrt::ext::kernel(a->ctx, kname);
+    a->full_elf = true;
+    return a;
+  } catch (const std::exception& e) { fprintf(stderr, "aie_open_elf: %s\n", e.what()); return nullptr; }
 }
 
 extern "C" void aie_close(Aie* a) { delete a; }

@@ -1,0 +1,10 @@
+[package]
+name = "g14d-face"
+description = "Face unlock: model loading, reference inference, int8 quantisation for the NPU (research)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]

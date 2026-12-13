@@ -1,0 +1,83 @@
+//! Writes the NPU design of the int8 SFace: design.mlir, params.bin, kernels.txt (one "<source> <defines>" line per
+//! layer), and test vectors (input_<k>.bin im2col, expect_<k>.bin last-layer output in NPU layout, embed_<k>.f32).
+//! Usage: face-npu-design <sface.onnx> <frames.raw> <outdir> [layers]
+//! Calibration uses lit IR frames as face-quant-bench does. Test vectors contain face data: keep <outdir> private.
+
+use g14d_face::{npu, onnx, quant, sface};
+
+const W: usize = 640;
+const H: usize = 400;
+
+fn crop(f: &[u8], side: usize, dx: isize) -> Vec<u8> {
+    let n = sface::INPUT;
+    let (x0, y0) = ((W as isize / 2 - side as isize / 2 + dx) as usize, H / 2 - side / 2);
+    let step = side as f32 / n as f32;
+    let mut out = vec![0u8; n * n];
+    for y in 0..n {
+        for x in 0..n {
+            let (sx0, sy0) = ((x as f32 * step) as usize, (y as f32 * step) as usize);
+            let (sx1, sy1) = ((((x + 1) as f32 * step) as usize).max(sx0 + 1), (((y + 1) as f32 * step) as usize).max(sy0 + 1));
+            let mut s = 0u32;
+            for yy in sy0..sy1 {
+                for xx in sx0..sx1 {
+                    s += f[(y0 + yy) * W + x0 + xx] as u32;
+                }
+            }
+            out[y * n + x] = (s / ((sx1 - sx0) * (sy1 - sy0)) as u32) as u8;
+        }
+    }
+    out
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let out = std::path::PathBuf::from(&a[3]);
+    std::fs::create_dir_all(&out).unwrap();
+    let m = sface::SFace::from_onnx(&onnx::load(&std::fs::read(&a[1]).unwrap()).unwrap()).unwrap();
+    let raw = std::fs::read(&a[2]).unwrap();
+    let lit: Vec<&[u8]> = raw.chunks_exact(W * H).filter(|f| f.iter().map(|&v| v as u64).sum::<u64>() / (W * H) as u64 > 20).collect();
+    let imgs: Vec<Vec<u8>> = lit.iter().enumerate().map(|(i, f)| crop(f, [300, 320, 280][i % 3], [0, 12, -12][(i / 3) % 3])).collect();
+    let (cal, test) = imgs.split_at(imgs.len() / 2);
+    let taps: Vec<Vec<Vec<f32>>> = cal.iter().map(|img| {
+        let mut t = Vec::new();
+        m.forward(img, Some(&mut t));
+        t
+    }).collect();
+    let q = quant::QSFace::calibrate(&m, &taps, quant::Options { per_channel_weights: true, clip_fraction: 1e-4 });
+    let n_layers = a.get(4).map(|s| s.parse().unwrap()).unwrap_or(q.layers.len());
+    let p = npu::plan(&q, n_layers).unwrap();
+    std::fs::write(out.join("design.mlir"), npu::mlir(&p)).unwrap();
+    std::fs::write(out.join("params.bin"), &p.params).unwrap();
+    let mut k = String::new();
+    for (i, l) in p.layers.iter().enumerate() {
+        let (src, defs) = l.kernel(i);
+        k += &format!("{} {src} {defs}\n", l.symbol(i));
+        eprintln!("L{i:2} {:?} {}x{} -> {}x{}  blocks {} shift {} prm {} B", l.kind, l.h, l.w, l.ho(), l.wo(), l.blocks(), l.shift, l.prm_len);
+    }
+    std::fs::write(out.join("kernels.txt"), k).unwrap();
+    let last = p.layers.last().unwrap();
+    let mut meta = format!("{} {} {} {} {} {}\n", p.in_bytes, p.params.len(), p.out_bytes, p.scratch_bytes, last.cout(), last.ho());
+    for (j, img) in test.iter().take(8).enumerate() {
+        let x: Vec<u8> = npu::im2col(img).iter().map(|&v| v as u8).collect();
+        std::fs::write(out.join(format!("input_{j}.bin")), &x).unwrap();
+        let (e, outs) = q.forward(img);
+        // expected last-layer output, in NPU layout
+        let o = &outs[n_layers - 1];
+        let (c, h, w) = (last.cout(), last.ho(), last.wo());
+        let pw = npu::wp(w);
+        let mut y = vec![0u8; h * c * pw];
+        for ch in 0..c {
+            for r in 0..h {
+                for col in 0..w {
+                    y[((r * (c / 8) + ch / 8) * pw + col) * 8 + ch % 8] = o[(ch * h + r) * w + col] as u8;
+                }
+            }
+        }
+        std::fs::write(out.join(format!("expect_{j}.bin")), &y).unwrap();
+        let eb: Vec<u8> = e.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(out.join(format!("embed_{j}.f32")), eb).unwrap();
+        meta += &format!("{j}\n");
+    }
+    std::fs::write(out.join("meta.txt"), meta).unwrap();
+    println!("wrote {} layers to {}", n_layers, out.display());
+}

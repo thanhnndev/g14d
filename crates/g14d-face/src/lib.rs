@@ -1,0 +1,7 @@
+//! Face unlock pieces (Phase 7 research): ONNX weight loading, an fp32 reference of SFace, and the int8
+//! power-of-two quantisation that the NPU (mlir-aie kernels) computes, bit for bit.
+
+pub mod npu;
+pub mod onnx;
+pub mod quant;
+pub mod sface;

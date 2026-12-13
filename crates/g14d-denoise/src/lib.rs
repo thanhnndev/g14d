@@ -8,6 +8,10 @@ pub mod dpdf;
 pub mod onnx;
 pub mod rt;
 
+/// The native NPU build tools (mlir-aie `aiecc` + Peano), for building designs at install time.
+#[cfg(feature = "npu")]
+pub use g14d_npu::toolchain::Toolchain as NpuToolchain;
+
 /// A streaming denoiser. `process` is called from a real-time thread and must
 /// never block or allocate.
 pub trait Denoiser: Send {

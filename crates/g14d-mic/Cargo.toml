@@ -1,0 +1,20 @@
+[package]
+name = "g14d-mic"
+description = "LADSPA plugin: DPDFNet2 microphone noise suppression (NPU, CPU fallback), loaded by PipeWire filter-chain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "g14d_mic"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["npu"]
+# Run on the XDNA2 NPU (links the system XRT). Without it the plugin runs on the CPU only.
+npu = ["g14d-denoise/npu"]
+
+[dependencies]
+g14d-denoise = { path = "../g14d-denoise" }

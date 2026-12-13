@@ -907,6 +907,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "g14d-mic"
+version = "0.0.1"
+dependencies = [
+ "g14d-denoise",
+]
+
+[[package]]
 name = "g14d-npu"
 version = "0.0.1"
 

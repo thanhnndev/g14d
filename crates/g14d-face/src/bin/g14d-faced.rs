@@ -194,11 +194,14 @@ trait Authority {
     ) -> zbus::Result<(bool, bool, HashMap<String, String>)>;
 }
 
+/// Running enroll/preview jobs: id → (owner uid, cancel flag).
+type Jobs = Arc<Mutex<HashMap<String, (u32, Arc<AtomicBool>)>>>;
+
 struct Face {
     core: Arc<Core>,
     /// Session-bus test mode: no polkit, the caller is the user running the service.
     user_mode: bool,
-    jobs: Arc<Mutex<HashMap<String, (u32, Arc<AtomicBool>)>>>,
+    jobs: Jobs,
     next_job: AtomicU32,
 }
 

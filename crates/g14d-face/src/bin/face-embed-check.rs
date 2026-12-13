@@ -1,6 +1,8 @@
 //! Research check: SFace fp32 embeddings of aligned 112×112 crops (aligned.raw from face-detect): cosine between
 //! every pair of frames of the same person, and against noise images.
 //! Usage: face-embed-check <sface.onnx> <aligned.raw>
+// Whole frames are cut out of a capture: plain slices read better than W*H-sized arrays.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 use g14d_face::{onnx, sface};
 
 fn main() {

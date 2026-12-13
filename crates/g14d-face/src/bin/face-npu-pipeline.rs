@@ -4,6 +4,8 @@
 //! <yunet_dir> and <sface_dir> are designs built by face-yunet-npu-design (scale 2) and face-npu-design (on
 //! <aligned.raw>); the quantisation is recomputed here from the same frames and checked against their params.bin.
 //! Writes into <outdir> (private: face images): npu_det_<k>.png and npu_aligned.png.
+// Whole frames are cut out of a capture: plain slices read better than W*H-sized arrays.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 use g14d_face::qyunet::{NGraph, QYuNet, im2col};
 use g14d_face::{npu, onnx, png, quant, sface, yunet};
 use g14d_npu::xrt::Design;

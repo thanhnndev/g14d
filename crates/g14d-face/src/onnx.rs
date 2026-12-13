@@ -152,8 +152,7 @@ fn tensor(b: &[u8]) -> Result<(String, Tensor), String> {
             (8, Val::Bytes(s)) => name = string(s),
             (9, Val::Bytes(s)) => raw = Some(s),
             (4, Val::Bytes(s)) => fl.extend(
-                s.chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                s.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)),
             ),
             (4, Val::Fixed32(x)) => fl.push(f32::from_le_bytes(x)),
             _ => {}
@@ -162,8 +161,10 @@ fn tensor(b: &[u8]) -> Result<(String, Tensor), String> {
     if dt == 1 {
         t.data = match raw {
             Some(r) => r
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect(),
             None => fl,
         };

@@ -26,3 +26,11 @@ required-features = ["xrt"]
 [[bin]]
 name = "face-npu-pipeline"
 required-features = ["xrt"]
+
+[[example]]
+name = "setup-from-frames"
+required-features = ["xrt"]
+
+[[example]]
+name = "sface-parts-check"
+required-features = ["xrt"]

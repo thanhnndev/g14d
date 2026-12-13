@@ -276,14 +276,9 @@ pub fn fc_f32(w: &[f32], b: &[f32], x: &[f32]) -> Vec<f32> {
 /// Dot product with 16 independent partial sums, so it compiles to SIMD (a plain `sum()` is a serial chain).
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 16];
-    let (ac, bc) = (a.chunks_exact(16), b.chunks_exact(16));
-    let tail: f32 = ac
-        .remainder()
-        .iter()
-        .zip(bc.remainder())
-        .map(|(x, y)| x * y)
-        .sum();
-    for (x, y) in ac.zip(bc) {
+    let ((ac, ar), (bc, br)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    let tail: f32 = ar.iter().zip(br).map(|(x, y)| x * y).sum();
+    for (x, y) in ac.iter().zip(bc) {
         for k in 0..16 {
             acc[k] += x[k] * y[k];
         }

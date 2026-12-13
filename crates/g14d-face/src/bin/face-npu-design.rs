@@ -3,6 +3,8 @@
 //! last-layer output in NPU layout, embed_<k>.f32). Run it with `face-npu-run <outdir>`.
 //! Usage: face-npu-design <sface.onnx> <frames.raw> <outdir> [end] [first]   (layers first..end, default all)
 //! <frames> is raw GREY 640×400 (centre crops, as face-quant-bench) or `aligned.raw` from face-detect (aligned crops). Test vectors contain face data: keep <outdir> private.
+// Whole frames are cut out of a capture: plain slices read better than W*H-sized arrays.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 use g14d_face::{npu, onnx, quant, sface};
 

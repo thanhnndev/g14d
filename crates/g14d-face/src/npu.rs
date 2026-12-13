@@ -167,7 +167,7 @@ fn largest_block(total: usize, fits: impl Fn(usize) -> bool) -> Result<usize, St
     (1..=total / 8)
         .rev()
         .map(|k| k * 8)
-        .find(|b| total % b == 0 && fits(*b))
+        .find(|b| total.is_multiple_of(*b) && fits(*b))
         .ok_or_else(|| format!("no block of {total} fits"))
 }
 
@@ -491,7 +491,7 @@ fn layer_parts(i: usize, l: &Layer, sz: &Sizes, col: Option<usize>) -> (String, 
         s,
         "    func.func private @{sym}({sig}) attributes {{link_with = \"{sym}.o\"}}"
     );
-    let _ = write!(s, "    %cp{i} = aie.core(%core{i}) {{\n");
+    let _ = writeln!(s, "    %cp{i} = aie.core(%core{i}) {{");
     s += "      %c0 = arith.constant 0 : index\n      %c1 = arith.constant 1 : index\n";
     let _ = writeln!(
         s,
@@ -816,7 +816,7 @@ fn layer_parts_split(i: usize, l: &Layer, sz: &Sizes, k: usize) -> (String, Stri
         let n = b - a;
         let act = format!("act{i}_{j}");
         let out = format!("out{i}_{j}");
-        let _ = write!(s, "    %cp{i}_{j} = aie.core(%core{i}_{j}) {{\n");
+        let _ = writeln!(s, "    %cp{i}_{j} = aie.core(%core{i}_{j}) {{");
         s += "      %c0 = arith.constant 0 : index\n      %c1 = arith.constant 1 : index\n";
         let _ = writeln!(
             s,
@@ -1220,14 +1220,14 @@ pub fn plan_yunet(q: &QYuNet, h_in: usize, w_in: usize) -> Result<YuPlan, String
         buf: Buf::In,
         off: 0,
     }];
-    for t in 1..shapes.len() {
+    for (t, &shape) in shapes.iter().enumerate().skip(1) {
         let (buf, at) = if q.heads.contains(&t) {
             (Buf::Out, &mut out)
         } else {
             (Buf::Scr, &mut scr)
         };
         locs.push(Loc { buf, off: *at });
-        *at += bytes(shapes[t]);
+        *at += bytes(shape);
     }
     let mut layers = Vec::new();
     let mut params = Vec::new();

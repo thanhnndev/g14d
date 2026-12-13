@@ -1,8 +1,8 @@
-//! Builds the NPU design of the int8 SFace into <outdir>: design.mlir, the layer kernels and sface.elf (Peano +
+//! Builds the NPU design of the int8 SFace into <outdir>: design.mlir, the layer kernels and design.elf (Peano +
 //! aiecc via g14d_npu::toolchain, no Python), params.bin, and test vectors (input_<k>.bin im2col, expect_<k>.bin
 //! last-layer output in NPU layout, embed_<k>.f32). Run it with `face-npu-run <outdir>`.
 //! Usage: face-npu-design <sface.onnx> <frames.raw> <outdir> [end] [first]   (layers first..end, default all)
-//! Calibration uses lit IR frames as face-quant-bench does. Test vectors contain face data: keep <outdir> private.
+//! <frames> is raw GREY 640×400 (centre crops, as face-quant-bench) or `aligned.raw` from face-detect (aligned crops). Test vectors contain face data: keep <outdir> private.
 
 use g14d_face::{npu, onnx, quant, sface};
 
@@ -37,7 +37,12 @@ fn main() {
     let m = sface::SFace::from_onnx(&onnx::load(&std::fs::read(&a[1]).unwrap()).unwrap()).unwrap();
     let raw = std::fs::read(&a[2]).unwrap();
     let lit: Vec<&[u8]> = raw.chunks_exact(W * H).filter(|f| f.iter().map(|&v| v as u64).sum::<u64>() / (W * H) as u64 > 20).collect();
-    let imgs: Vec<Vec<u8>> = lit.iter().enumerate().map(|(i, f)| crop(f, [300, 320, 280][i % 3], [0, 12, -12][(i / 3) % 3])).collect();
+    // `*aligned.raw`: 112×112 crops aligned with YuNet landmarks (face-detect); otherwise raw frames, centre-cropped
+    let imgs: Vec<Vec<u8>> = if a[2].ends_with("aligned.raw") {
+        raw.chunks_exact(sface::INPUT * sface::INPUT).map(|c| c.to_vec()).collect()
+    } else {
+        lit.iter().enumerate().map(|(i, f)| crop(f, [300, 320, 280][i % 3], [0, 12, -12][(i / 3) % 3])).collect()
+    };
     let (cal, test) = imgs.split_at(imgs.len() / 2);
     let taps: Vec<Vec<Vec<f32>>> = cal.iter().map(|img| {
         let mut t = Vec::new();
@@ -57,7 +62,11 @@ fn main() {
     let elf = npu::build(&p, &out, &tc).unwrap_or_else(|e| panic!("build: {e} (see {}/aiecc.log)", out.display()));
     eprintln!("built {} in {:.1} s", elf.display(), t.elapsed().as_secs_f64());
     let last = p.layers.last().unwrap();
-    let mut meta = format!("{} {} {} {} {} {}\n", p.in_bytes, p.params.len(), p.out_bytes, p.scratch_bytes, last.cout(), last.ho());
+    let sz = p.sizes();
+    let mut meta = format!("{} {} {} {}\n", sz.input, sz.params, sz.out, sz.scratch);
+    // compare real columns only
+    let mask: Vec<u8> = (0..p.out_bytes).map(|i| ((i / 8) % npu::wp(last.wo()) < last.wo()) as u8).collect();
+    std::fs::write(out.join("mask.bin"), mask).unwrap();
     for (j, img) in test.iter().take(8).enumerate() {
         let (e, outs) = q.forward(img);
         let x: Vec<u8> = if first == 0 {

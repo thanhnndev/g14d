@@ -1,6 +1,7 @@
-//! Runs the SFace NPU design built by `face-npu-design`: one dispatch of the full ELF per image through
-//! `g14d_npu::xrt::Design`, compares the last layer's int8 output with the Rust integer reference (expect_<k>.bin,
-//! padding columns excluded), and times input sync + dispatch + output sync.
+//! Runs a face NPU design built by `face-npu-design` (SFace) or `face-yunet-npu-design` (YuNet): one dispatch of
+//! <dir>/design.elf per image through `g14d_npu::xrt::Design` (buffers in, params, out, scratch), compares the output
+//! buffer with the Rust integer reference (expect_<k>.bin, only bytes where mask.bin is 1), and times input sync +
+//! dispatch + output sync.
 //! Usage: face-npu-run <dir> [runs]
 use g14d_npu::xrt::Design;
 use std::time::Instant;
@@ -12,17 +13,16 @@ fn main() {
     let meta = std::fs::read_to_string(d.join("meta.txt")).unwrap();
     let mut lines = meta.lines();
     let v: Vec<usize> = lines.next().unwrap().split(' ').map(|s| s.parse().unwrap()).collect();
-    let (inb, prmb, outb, scr, h) = (v[0], v[1], v[2], v[3], v[5]);
-    let wp = h.div_ceil(8) * 8;
-    let real = |i: usize| (i / 8) % wp < h;
     let tests: Vec<usize> = lines.map(|l| l.parse().unwrap()).collect();
+    let mask = std::fs::read(d.join("mask.bin")).unwrap();
 
     let t = Instant::now();
-    let mut npu = Design::full_elf(&d.join("sface.elf"), "main:run").expect("open");
-    for n in [inb, prmb, outb, scr, scr] {
+    let mut npu = Design::full_elf(&d.join("design.elf"), "main:run").expect("open");
+    for &n in &v[..4] {
         npu.add_buffer(n).expect("buffer");
     }
-    npu.buffer_mut(1).copy_from_slice(&std::fs::read(d.join("params.bin")).unwrap());
+    let prm = std::fs::read(d.join("params.bin")).unwrap();
+    npu.buffer_mut(1)[..prm.len()].copy_from_slice(&prm);
     println!("open + buffers: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     const IN: u64 = 1 << 0;
     const PRM: u64 = 1 << 1;
@@ -30,17 +30,21 @@ fn main() {
     let mut first = true;
     let mut bad_total = 0;
     for &k in &tests {
-        npu.buffer_mut(0).copy_from_slice(&std::fs::read(d.join(format!("input_{k}.bin"))).unwrap());
+        let x = std::fs::read(d.join(format!("input_{k}.bin"))).unwrap();
+        npu.buffer_mut(0)[..x.len()].copy_from_slice(&x);
         let t = Instant::now();
         npu.dispatch(if first { IN | PRM } else { IN }, OUT, 5000).expect("dispatch");
         let us = t.elapsed().as_secs_f64() * 1e6;
         first = false;
         let exp = std::fs::read(d.join(format!("expect_{k}.bin"))).unwrap();
         let out = npu.buffer(2);
-        let cmp: Vec<(i8, i8)> = (0..exp.len()).filter(|&i| real(i)).map(|i| (out[i] as i8, exp[i] as i8)).collect();
-        let bad = cmp.iter().filter(|(a, b)| a != b).count();
-        bad_total += bad;
-        println!("image {k}: {bad} / {} values differ, run {us:.0} us", cmp.len());
+        let idx: Vec<usize> = (0..exp.len()).filter(|&i| mask[i] != 0).collect();
+        let bad: Vec<usize> = idx.iter().cloned().filter(|&i| out[i] != exp[i]).collect();
+        bad_total += bad.len();
+        println!("image {k}: {} / {} values differ, run {us:.0} us", bad.len(), idx.len());
+        if let Some(&i) = bad.first() {
+            println!("  first at byte {i}: npu {} expected {}", out[i] as i8, exp[i] as i8);
+        }
     }
     let mut ts = Vec::with_capacity(runs);
     for _ in 0..runs {

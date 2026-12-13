@@ -3,5 +3,8 @@
 
 pub mod npu;
 pub mod onnx;
+pub mod png;
 pub mod quant;
+pub mod qyunet;
 pub mod sface;
+pub mod yunet;

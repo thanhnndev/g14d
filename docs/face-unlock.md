@@ -251,8 +251,72 @@ Two kernel lessons from reading Peano's assembly:
 - Every layer uses 1 of the 32 cores. Splitting each layer over the 8 columns (rows for H ≥ 56, channels otherwise)
   is the next lever.
 - The Gemm on the NPU (or as int8 on the CPU).
-- YuNet.
+- ~~YuNet.~~ Done, next section.
 - Accuracy as FAR/FRR, which needs more than one person.
+
+#### Measured: YuNet int8 on the NPU, and the whole pipeline on the NPU (2026-12-13)
+
+YuNet `2023mar` is now a Rust graph:
+- `yunet.rs` holds the fp32 reference, OpenCV's decode, NMS and the 5-point similarity alignment to SFace's 112×112.
+- `qyunet.rs` holds the NPU form and the int8 integer reference.
+- The NPU form is a rewrite that is exact in fp32 (0 of 60 frames differ from the ONNX graph):
+  - The 12 heads become 3: per level, one pw 64→16 (cls, obj, bbox×4, kps×10) and one dw 3×3 over 16 channels.
+  - Each `Resize`+`Add` becomes one `UpAdd` op.
+- On the NPU it is 41 layers in one dispatch, with two new AIE2P kernels:
+  - `maxpool2_i8.cc`: `aie::max` + `filter_even/odd`.
+  - `upadd_i8.cc`: `interleave_zip` for the 2× repeat, one int16 multiplier per input, rounding shift.
+- Tensors live at offsets in one scratch buffer, so the FPN can reuse P3/P4. All face designs now share the buffer
+  set `(in, params, out, scratch)`.
+
+**Input size.** On 120 lit IR frames with the whole face in view, YuNet fp32 found the face on 110 at 320×224
+(input ÷ 2, 55 MMAC) and 107 at 640×416 (205 MMAC); the misses were strong head tilts. 320×224 is the operating
+point.
+
+**Quantisation.**
+- Activations are int8 with one scale per tensor. The head tensors get one scale per channel, and per-channel input
+  scales are folded into the next conv's weights.
+- Input is `g − 128`, and padding is −128 (real 0, as OpenCV pads).
+- Measured on 60 test frames (`face-yunet-quant`) against fp32:
+
+| Clip fraction | Same face | Box IoU min / median | Landmark error median / p90 / max | SFace cosine of the two crops, min / median |
+|---|---|---|---|---|
+| 1e-6 | 50/50 | 0.913 / 0.980 | 1.12 / 4.17 / 6.84 px | 0.867 / 0.991 |
+| **1e-4 (chosen)** | 50/50 (+1 extra) | 0.925 / 0.978 | 1.51 / 2.29 / 6.03 px | 0.863 / 0.986 |
+| 1e-3 | 50/50 | 0.853 / 0.928 | 3.40 / 5.82 / 8.75 px | 0.854 / 0.971 |
+
+Landmark errors are in 640×400 frame pixels.
+
+**YuNet on the NPU:**
+- Bit-exact against the integer reference on 8/8 test frames, all 23 520 real output values.
+- Time per frame (input sync, dispatch, output sync): p50 5.8 ms, p99 6.2–6.7 ms over 3 × 300 runs.
+- The CPU fp32 reference takes 20.9 ms p50 with all threads.
+- Opening the design takes 22 ms.
+
+**Whole pipeline, `face-npu-pipeline`.** IR frame → YuNet NPU → decode + align (CPU) → SFace NPU (calibrated on
+YuNet-aligned crops, also bit-exact) → Gemm (CPU), compared with the same pipeline in fp32 on the CPU over 60 test
+frames:
+
+| | p50 | p99 |
+|---|---|---|
+| YuNet, NPU | 5.96 ms | 7.20 ms |
+| Decode + align, CPU | 0.71 ms | 0.98 ms |
+| SFace, NPU | 7.22 ms | 8.31 ms |
+| Gemm, CPU | 1.54 ms | 3.56 ms |
+| **Whole frame** | **16.4 ms** | **19.0 ms** |
+
+- Detection: the face was found on the same 50 frames, 0 missed, 1 extra (score near the 0.6 cut).
+- Embedding cosine, NPU pipeline vs fp32 pipeline: median 0.981, min 0.862 (one frame where the int8 landmarks moved
+  6 px).
+- For scale, the fp32 cosine between two frames of the same person spans 0.16–0.99 over 110 aligned crops (median
+  0.82; strong tilts are the low end). The best match of a random-noise image is 0.32. So the int8/NPU loss is
+  small next to pose.
+- At 7.5 lit frames/s, a frame takes 16 ms against a 133 ms frame interval.
+- Both designs stay open in one process: two hardware contexts, 161 ms to open together.
+
+**Still open:**
+- The ~100–150 µs fixed cost per layer stage (41 stages) dominates YuNet's small layers. Fusing pw+dw pairs, or
+  splitting layers over columns, would cut it.
+- The SFace threshold, and FAR/FRR with several people.
 
 #### How a Rust program can run a CNN on the XDNA2 NPU (survey 2026-12-13)
 

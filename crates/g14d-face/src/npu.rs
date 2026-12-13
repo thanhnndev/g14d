@@ -1,12 +1,14 @@
-//! NPU (AIE2P, mlir-aie) side of the int8 SFace: activation layout, parameter blobs, and the MLIR of the whole network
-//! as one full ELF — one `aie.device` per layer, chained by an entry sequence (`aiex.configure` + `aiex.run`), so a
-//! single dispatch runs all 27 layers. The MLIR is compiled by the native `aiecc` and the kernels by Peano clang++:
+//! NPU (AIE2P, mlir-aie) side of the int8 face networks (SFace, YuNet): activation layout, parameter blobs, and the
+//! MLIR of a whole network as one full ELF — one `aie.device` per layer, chained by an entry sequence
+//! (`aiex.configure` + `aiex.run`), so a single dispatch runs every layer. Every stage sees the same four buffers
+//! `(in, params, out, scratch)`; a layer reads and writes tensors at offsets in them. The MLIR is compiled by the native `aiecc` and the kernels by Peano clang++:
 //! no Python anywhere.
 //!
 //! Activation layout in DDR and on the cores: [H][C/8][WP][8] int8, WP = W rounded up to 8. Columns ≥ W hold
 //! unspecified values; the depthwise kernel never reads them. Layer 0 (3×3, one input channel) runs as a pointwise
 //! conv over an im2col input with 16 channels (9 taps + 7 zero).
 
+use crate::qyunet::{NOp, QYuNet};
 use crate::quant::{QConv, QSFace};
 use g14d_npu::mlir::{Chain, bd, contiguous, memref};
 use g14d_npu::toolchain::Toolchain;
@@ -27,6 +29,24 @@ pub enum Kind {
     Pw { ic: usize, oc: usize, ob: usize },
     /// 3×3 depthwise, pad 1; channels in blocks of `cb`.
     Dw { c: usize, cb: usize, stride: usize },
+    /// 2×2 max-pool, stride 2.
+    MaxPool { c: usize, cb: usize },
+    /// y = sat8((up2(low)·ma + high·mb + 2^(S−1)) >> S); `h`, `w` are the high-resolution sizes. src[0] = low.
+    UpAdd { c: usize, cb: usize, ma: i16, mb: i16 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Buf {
+    In,
+    Out,
+    Scr,
+}
+
+/// Where a tensor lives: buffer and byte offset.
+#[derive(Debug, Clone, Copy)]
+pub struct Loc {
+    pub buf: Buf,
+    pub off: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +57,9 @@ pub struct Layer {
     pub shift: i32,
     pub prm_off: usize,
     pub prm_len: usize,
+    /// Inputs (UpAdd: [low, high]) and output.
+    pub src: Vec<Loc>,
+    pub dst: Loc,
 }
 
 impl Layer {
@@ -44,24 +67,28 @@ impl Layer {
         match self.kind {
             Kind::Pw { .. } => self.h,
             Kind::Dw { stride, .. } => (self.h - 1) / stride + 1,
+            Kind::MaxPool { .. } => self.h / 2,
+            Kind::UpAdd { .. } => self.h,
         }
     }
     pub fn wo(&self) -> usize {
         match self.kind {
             Kind::Pw { .. } => self.w,
             Kind::Dw { stride, .. } => (self.w - 1) / stride + 1,
+            Kind::MaxPool { .. } => self.w / 2,
+            Kind::UpAdd { .. } => self.w,
         }
     }
     pub fn cin(&self) -> usize {
         match self.kind {
             Kind::Pw { ic, .. } => ic,
-            Kind::Dw { c, .. } => c,
+            Kind::Dw { c, .. } | Kind::MaxPool { c, .. } | Kind::UpAdd { c, .. } => c,
         }
     }
     pub fn cout(&self) -> usize {
         match self.kind {
             Kind::Pw { oc, .. } => oc,
-            Kind::Dw { c, .. } => c,
+            Kind::Dw { c, .. } | Kind::MaxPool { c, .. } | Kind::UpAdd { c, .. } => c,
         }
     }
     pub fn in_bytes(&self) -> usize {
@@ -73,19 +100,22 @@ impl Layer {
     pub fn blocks(&self) -> usize {
         match self.kind {
             Kind::Pw { oc, ob, .. } => oc / ob,
-            Kind::Dw { c, cb, .. } => c / cb,
+            Kind::Dw { c, cb, .. } | Kind::MaxPool { c, cb } | Kind::UpAdd { c, cb, .. } => c / cb,
         }
     }
     fn block_prm(&self) -> usize {
         match self.kind {
             Kind::Pw { ic, ob, .. } => ic * ob + ob / 8 * 512,
             Kind::Dw { cb, .. } => cb * 36 + cb / 8 * 256,
+            Kind::MaxPool { .. } | Kind::UpAdd { .. } => 0,
         }
     }
     pub fn symbol(&self, i: usize) -> String {
         match self.kind {
             Kind::Pw { .. } => format!("g14d_pw_l{i}"),
             Kind::Dw { .. } => format!("g14d_dw_l{i}"),
+            Kind::MaxPool { .. } => format!("g14d_mp_l{i}"),
+            Kind::UpAdd { .. } => format!("g14d_ua_l{i}"),
         }
     }
     /// (source file, -D defines) to compile this layer's kernel.
@@ -97,6 +127,12 @@ impl Layer {
                 "dw3x3_i8_prelu.cc",
                 format!("-DDW_SYMBOL={sym} -DDW_W={} -DDW_WP={} -DDW_WPO={} -DDW_CB={cb} -DDW_S={stride}", self.w, wp(self.w), wp(self.wo())),
             ),
+            Kind::MaxPool { cb, .. } => {
+                ("maxpool2_i8.cc", format!("-DMP_SYMBOL={sym} -DMP_WPI={} -DMP_WPO={} -DMP_CB={cb}", wp(self.w), wp(self.wo())))
+            }
+            Kind::UpAdd { cb, .. } => {
+                ("upadd_i8.cc", format!("-DUA_SYMBOL={sym} -DUA_WPL={} -DUA_WP={} -DUA_CB={cb}", wp(self.w / 2), wp(self.w)))
+            }
         }
     }
 }
@@ -148,8 +184,8 @@ pub fn plan(q: &QSFace, first: usize, n_layers: usize) -> Result<Plan, String> {
         } else {
             return Err(format!("layer {i}: unsupported conv k{} g{}", c.k, c.groups));
         };
-        let mut l = Layer { kind, h, w, shift: ql.shift, prm_off: params.len(), prm_len: 0 };
-        layer_params(&l, &ql, &mut params);
+        let mut l = Layer { kind, h, w, shift: ql.shift, prm_off: params.len(), prm_len: 0, src: vec![], dst: Loc { buf: Buf::Out, off: 0 } };
+        layer_params(&l, &ql.w, &ql.b, &ql.mp, &ql.mn, &mut params);
         l.prm_len = params.len() - l.prm_off;
         while params.len() % 64 != 0 {
             params.push(0);
@@ -158,11 +194,26 @@ pub fn plan(q: &QSFace, first: usize, n_layers: usize) -> Result<Plan, String> {
     }
     let in_bytes = layers[0].in_bytes();
     let out_bytes = layers.last().unwrap().out_bytes();
-    let scratch_bytes = layers[..layers.len() - 1].iter().map(|l| l.out_bytes()).max().unwrap_or(64);
-    Ok(Plan { layers, params, in_bytes, out_bytes, scratch_bytes })
+    // ping-pong between two halves of the scratch buffer
+    let half = layers[..layers.len() - 1].iter().map(|l| l.out_bytes()).max().unwrap_or(64).div_ceil(64) * 64;
+    let n = layers.len();
+    for (i, l) in layers.iter_mut().enumerate() {
+        let at = |k: usize| Loc { buf: Buf::Scr, off: (k % 2) * half };
+        l.src = vec![if i == 0 { Loc { buf: Buf::In, off: 0 } } else { at(i - 1) }];
+        l.dst = if i == n - 1 { Loc { buf: Buf::Out, off: 0 } } else { at(i) };
+    }
+    Ok(Plan { layers, params, in_bytes, out_bytes, scratch_bytes: 2 * half })
 }
 
-fn layer_params(l: &Layer, q: &QConv, out: &mut Vec<u8>) {
+struct Q<'a> {
+    w: &'a [i8],
+    b: &'a [i32],
+    mp: &'a [i16],
+    mn: &'a [i16],
+}
+
+fn layer_params(l: &Layer, w: &[i8], b: &[i32], mp: &[i16], mn: &[i16], out: &mut Vec<u8>) {
+    let q = Q { w, b, mp, mn };
     match l.kind {
         Kind::Pw { ic, oc, ob } => {
             for b in 0..oc / ob {
@@ -216,6 +267,7 @@ fn layer_params(l: &Layer, q: &QConv, out: &mut Vec<u8>) {
                 }
             }
         }
+        Kind::MaxPool { .. } | Kind::UpAdd { .. } => {}
     }
 }
 
@@ -266,46 +318,105 @@ pub fn from_layout(y: &[i8], c: usize, h: usize, w: usize) -> Vec<i8> {
     x
 }
 
-fn layer_device(i: usize, l: &Layer, src: usize, dst: usize, prm: usize) -> String {
+/// Byte sizes of the four buffers every stage sees.
+#[derive(Debug, Clone, Copy)]
+pub struct Sizes {
+    pub input: usize,
+    pub params: usize,
+    pub out: usize,
+    pub scratch: usize,
+}
+
+impl Sizes {
+    fn arg(&self, b: Buf) -> (&'static str, usize) {
+        match b {
+            Buf::In => ("%in", self.input),
+            Buf::Out => ("%out", self.out),
+            Buf::Scr => ("%scr", self.scratch),
+        }
+    }
+}
+
+type Dims = ([usize; 4], [usize; 4]);
+
+/// `rows` rows of `c` channels (layout [rows][C/8][wp][8]), moved in `nb` blocks of `cb` channels.
+fn blocked(nb: usize, rows: usize, c: usize, cb: usize, wp: usize) -> Dims {
+    if nb == 1 { contiguous(rows * c * wp, 1) } else { ([nb, rows, cb / 8, wp * 8], [cb * wp, c * wp, wp * 8, 1]) }
+}
+
+fn layer_device(i: usize, l: &Layer, sz: &Sizes) -> String {
     let sym = l.symbol(i);
-    let (cin, cout) = (l.cin(), l.cout());
     let (wpi, wpo) = (wp(l.w), wp(l.wo()));
     let nb = l.blocks();
     let blk = l.block_prm();
     let mut s = String::new();
     let _ = writeln!(s, "  aie.device(npu2_1col) @l{i} {{");
     s += "    %core = aie.logical_tile<CoreTile>(?, ?)\n    %shim_i = aie.logical_tile<ShimNOCTile>(?, ?)\n    %shim_p = aie.logical_tile<ShimNOCTile>(?, ?)\n    %shim_o = aie.logical_tile<ShimNOCTile>(?, ?)\n";
+    // act: main input rows; side: params (conv) or the low-resolution input (UpAdd)
     let (a_el, o_el, a_depth) = match l.kind {
         Kind::Pw { ic, ob, .. } => (ic * wpi, ob * wpo, 2),
         Kind::Dw { cb, .. } => (cb * wpi, cb * wpo, 3),
+        Kind::MaxPool { cb, .. } => (cb * wpi, cb * wpo, 4),
+        Kind::UpAdd { cb, .. } => (cb * wpi, cb * wpo, 2),
+    };
+    let side = match l.kind {
+        Kind::Pw { .. } | Kind::Dw { .. } => Some((format!("prm{i}"), blk, 1)),
+        Kind::UpAdd { cb, .. } => Some((format!("low{i}"), cb * wp(l.w / 2), 2)),
+        Kind::MaxPool { .. } => None,
     };
     let _ = writeln!(s, "    aie.objectfifo @act{i}(%shim_i, {{%core}}, {a_depth} : i32) : !aie.objectfifo<memref<{a_el}xi8>>");
-    let _ = writeln!(s, "    aie.objectfifo @prm{i}(%shim_p, {{%core}}, 1 : i32) : !aie.objectfifo<memref<{blk}xi8>>");
+    if let Some((name, n, depth)) = &side {
+        let _ = writeln!(s, "    aie.objectfifo @{name}(%shim_p, {{%core}}, {depth} : i32) : !aie.objectfifo<memref<{n}xi8>>");
+    }
     let _ = writeln!(s, "    aie.objectfifo @out{i}(%core, {{%shim_o}}, 2 : i32) : !aie.objectfifo<memref<{o_el}xi8>>");
     let a_t = format!("memref<{a_el}xi8>");
     let o_t = format!("memref<{o_el}xi8>");
-    let p_t = format!("memref<{blk}xi8>");
-    match l.kind {
-        Kind::Pw { .. } => {
-            let _ = writeln!(s, "    func.func private @{sym}({a_t}, {p_t}, {o_t}, i32) attributes {{link_with = \"{sym}.o\"}}");
-        }
-        Kind::Dw { .. } => {
-            let _ = writeln!(s, "    func.func private @{sym}({a_t}, {a_t}, {a_t}, {p_t}, {o_t}, i32, i32) attributes {{link_with = \"{sym}.o\"}}");
-        }
-    }
+    let p_t = side.as_ref().map(|(_, n, _)| format!("memref<{n}xi8>")).unwrap_or_default();
+    let sig = match l.kind {
+        Kind::Pw { .. } => format!("{a_t}, {p_t}, {o_t}, i32"),
+        Kind::Dw { .. } => format!("{a_t}, {a_t}, {a_t}, {p_t}, {o_t}, i32, i32"),
+        Kind::MaxPool { .. } => format!("{a_t}, {a_t}, {o_t}"),
+        Kind::UpAdd { .. } => format!("{p_t}, {a_t}, {o_t}, i32, i32, i32"),
+    };
+    let _ = writeln!(s, "    func.func private @{sym}({sig}) attributes {{link_with = \"{sym}.o\"}}");
     s += "    %0 = aie.core(%core) {\n      %c0 = arith.constant 0 : index\n      %c1 = arith.constant 1 : index\n";
     let _ = writeln!(s, "      %nb = arith.constant {nb} : index\n      %sh = arith.constant {} : i32", l.shift);
     s += "      scf.while : () -> () {\n        %true = arith.constant true\n        scf.condition(%true)\n      } do {\n";
     s += "        scf.for %b = %c0 to %nb step %c1 {\n";
-    let _ = writeln!(s, "          %p = aie.objectfifo.acquire @prm{i}(Consume, 1) : {p_t}");
+    if matches!(l.kind, Kind::Pw { .. } | Kind::Dw { .. }) {
+        let _ = writeln!(s, "          %p = aie.objectfifo.acquire @prm{i}(Consume, 1) : {p_t}");
+    }
     match l.kind {
         Kind::Pw { .. } => {
             let _ = writeln!(s, "          %h = arith.constant {} : index", l.h);
             s += "          scf.for %r = %c0 to %h step %c1 {\n";
             let _ = writeln!(s, "            %a = aie.objectfifo.acquire @act{i}(Consume, 1) : {a_t}");
             let _ = writeln!(s, "            %o = aie.objectfifo.acquire @out{i}(Produce, 1) : {o_t}");
-            let _ = writeln!(s, "            func.call @{sym}(%a, %p, %o, %sh) : ({a_t}, {p_t}, {o_t}, i32) -> ()");
+            let _ = writeln!(s, "            func.call @{sym}(%a, %p, %o, %sh) : ({sig}) -> ()");
             let _ = writeln!(s, "            aie.objectfifo.release @act{i}(Consume, 1)\n            aie.objectfifo.release @out{i}(Produce, 1)");
+            s += "          }\n";
+        }
+        Kind::MaxPool { .. } => {
+            let _ = writeln!(s, "          %h = arith.constant {} : index", l.ho());
+            s += "          scf.for %r = %c0 to %h step %c1 {\n";
+            let _ = writeln!(s, "            %x0, %x1 = aie.objectfifo.acquire @act{i}(Consume, 2) : {a_t}, {a_t}");
+            let _ = writeln!(s, "            %o = aie.objectfifo.acquire @out{i}(Produce, 1) : {o_t}");
+            let _ = writeln!(s, "            func.call @{sym}(%x0, %x1, %o) : ({sig}) -> ()");
+            let _ = writeln!(s, "            aie.objectfifo.release @act{i}(Consume, 2)\n            aie.objectfifo.release @out{i}(Produce, 1)");
+            s += "          }\n";
+        }
+        Kind::UpAdd { ma, mb, .. } => {
+            let _ = writeln!(s, "          %h = arith.constant {} : index", l.h / 2);
+            let _ = writeln!(s, "          %ma = arith.constant {ma} : i32\n          %mb = arith.constant {mb} : i32");
+            s += "          scf.for %r = %c0 to %h step %c1 {\n";
+            let _ = writeln!(s, "            %lo = aie.objectfifo.acquire @low{i}(Consume, 1) : {p_t}");
+            for k in 0..2 {
+                let _ = writeln!(s, "            %a{k} = aie.objectfifo.acquire @act{i}(Consume, 1) : {a_t}");
+                let _ = writeln!(s, "            %o{k} = aie.objectfifo.acquire @out{i}(Produce, 1) : {o_t}");
+                let _ = writeln!(s, "            func.call @{sym}(%lo, %a{k}, %o{k}, %ma, %mb, %sh) : ({sig}) -> ()");
+                let _ = writeln!(s, "            aie.objectfifo.release @act{i}(Consume, 1)\n            aie.objectfifo.release @out{i}(Produce, 1)");
+            }
+            let _ = writeln!(s, "            aie.objectfifo.release @low{i}(Consume, 1)");
             s += "          }\n";
         }
         Kind::Dw { stride, .. } => {
@@ -314,7 +425,7 @@ fn layer_device(i: usize, l: &Layer, src: usize, dst: usize, prm: usize) -> Stri
                 let _ = writeln!(s, "{rows} = aie.objectfifo.acquire @act{i}(Consume, {n}) : {}", vec![a_t.as_str(); n].join(", "));
                 let _ = writeln!(s, "            %o = aie.objectfifo.acquire @out{i}(Produce, 1) : {o_t}");
                 let _ = writeln!(s, "            %f = arith.constant {flags} : i32");
-                let _ = writeln!(s, "            func.call @{sym}({top}, {mid}, {bot}, %p, %o, %sh, %f) : ({a_t}, {a_t}, {a_t}, {p_t}, {o_t}, i32, i32) -> ()");
+                let _ = writeln!(s, "            func.call @{sym}({top}, {mid}, {bot}, %p, %o, %sh, %f) : ({sig}) -> ()");
                 let _ = writeln!(s, "            aie.objectfifo.release @out{i}(Produce, 1)");
             };
             // first output row: rows 0, 1 (top is padding)
@@ -344,33 +455,33 @@ fn layer_device(i: usize, l: &Layer, src: usize, dst: usize, prm: usize) -> Stri
             }
         }
     }
-    let _ = writeln!(s, "          aie.objectfifo.release @prm{i}(Consume, 1)");
+    if matches!(l.kind, Kind::Pw { .. } | Kind::Dw { .. }) {
+        let _ = writeln!(s, "          aie.objectfifo.release @prm{i}(Consume, 1)");
+    }
     s += "        }\n        scf.yield\n      }\n      aie.end\n    } ";
     s += &g14d_npu::mlir::core_attrs(&[("stack_size", 4096)]);
     s += "\n";
 
     // runtime sequence
-    let _ = writeln!(s, "    aie.runtime_sequence @s{i}(%src: memref<{src}xi8>, %prm: memref<{prm}xi8>, %dst: memref<{dst}xi8>) {{");
-    let (in_bd, out_bd) = match l.kind {
+    let _ = writeln!(
+        s,
+        "    aie.runtime_sequence @s{i}(%in: {}, %prm: {}, %out: {}, %scr: {}) {{",
+        memref(sz.input, "i8"),
+        memref(sz.params, "i8"),
+        memref(sz.out, "i8"),
+        memref(sz.scratch, "i8")
+    );
+    let (c, cout) = (l.cin(), l.cout());
+    let (in_bd, out_bd): (Dims, Dims) = match l.kind {
         Kind::Pw { oc, ob, .. } => {
-            let inp = contiguous(l.in_bytes(), nb);
-            let out = if nb == 1 {
-                contiguous(l.out_bytes(), 1)
-            } else {
-                ([nb, l.ho(), ob / 8, wpo * 8], [ob * wpo, oc * wpo, wpo * 8, 1])
-            };
-            (inp, out)
+            let out = if nb == 1 { contiguous(l.out_bytes(), 1) } else { ([nb, l.ho(), ob / 8, wpo * 8], [ob * wpo, oc * wpo, wpo * 8, 1]) };
+            (contiguous(l.in_bytes(), nb), out)
         }
-        Kind::Dw { c, cb, .. } => {
-            if nb == 1 {
-                (contiguous(l.in_bytes(), 1), contiguous(l.out_bytes(), 1))
-            } else {
-                (([nb, l.h, cb / 8, wpi * 8], [cb * wpi, c * wpi, wpi * 8, 1]), ([nb, l.ho(), cb / 8, wpo * 8], [cb * wpo, c * wpo, wpo * 8, 1]))
-            }
+        Kind::Dw { cb, .. } | Kind::MaxPool { cb, .. } | Kind::UpAdd { cb, .. } => {
+            (blocked(nb, l.h, c, cb, wpi), blocked(nb, l.ho(), cout, cb, wpo))
         }
     };
-    let _ = (cin, cout);
-    let attrs = |sz: &([usize; 4], [usize; 4]), token: bool| {
+    let attrs = |sz: &Dims, token: bool| {
         let mut a = Vec::new();
         if token {
             a.push("issue_token = true".to_string());
@@ -380,33 +491,52 @@ fn layer_device(i: usize, l: &Layer, src: usize, dst: usize, prm: usize) -> Stri
         }
         if a.is_empty() { String::new() } else { format!(" {{{}}}", a.join(", ")) }
     };
-    let _ = writeln!(s, "      %1 = aiex.dma_configure_task_for @act{i} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%1)", bd("%src", src, 0, in_bd), attrs(&in_bd, false));
-    let _ = writeln!(
-        s,
-        "      %2 = aiex.dma_configure_task_for @prm{i} {{\n        {}\n        aie.end\n      }}\n      aiex.dma_start_task(%2)",
-        bd("%prm", prm, l.prm_off, contiguous(l.prm_len, 1))
-    );
-    let _ = writeln!(s, "      %3 = aiex.dma_configure_task_for @out{i} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%3)", bd("%dst", dst, 0, out_bd), attrs(&out_bd, true));
-    s += "      aiex.dma_await_task(%3)\n      aiex.dma_free_task(%1)\n      aiex.dma_free_task(%2)\n      aiex.dma_free_task(%3)\n    }\n  }\n";
+    let main_src = *l.src.last().unwrap();
+    let (arg, total) = sz.arg(main_src.buf);
+    let _ = writeln!(s, "      %1 = aiex.dma_configure_task_for @act{i} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%1)", bd(arg, total, main_src.off, in_bd), attrs(&in_bd, false));
+    match l.kind {
+        Kind::Pw { .. } | Kind::Dw { .. } => {
+            let _ = writeln!(
+                s,
+                "      %2 = aiex.dma_configure_task_for @prm{i} {{\n        {}\n        aie.end\n      }}\n      aiex.dma_start_task(%2)",
+                bd("%prm", sz.params, l.prm_off, contiguous(l.prm_len, 1))
+            );
+        }
+        Kind::UpAdd { cb, .. } => {
+            let low = l.src[0];
+            let (arg, total) = sz.arg(low.buf);
+            let d = blocked(nb, l.h / 2, c, cb, wp(l.w / 2));
+            let _ = writeln!(s, "      %2 = aiex.dma_configure_task_for @low{i} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%2)", bd(arg, total, low.off, d), attrs(&d, false));
+        }
+        Kind::MaxPool { .. } => {}
+    }
+    let (arg, total) = sz.arg(l.dst.buf);
+    let _ = writeln!(s, "      %3 = aiex.dma_configure_task_for @out{i} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%3)", bd(arg, total, l.dst.off, out_bd), attrs(&out_bd, true));
+    s += "      aiex.dma_await_task(%3)\n      aiex.dma_free_task(%1)\n";
+    if side.is_some() {
+        s += "      aiex.dma_free_task(%2)\n";
+    }
+    s += "      aiex.dma_free_task(%3)\n    }\n  }\n";
     s
 }
 
-/// The whole network as one module: entry `main:run(input, params, output, scratch_a, scratch_b)`.
+impl Plan {
+    pub fn sizes(&self) -> Sizes {
+        Sizes { input: self.in_bytes, params: self.params.len(), out: self.out_bytes, scratch: self.scratch_bytes.max(64) }
+    }
+}
+
+/// The whole network as one module: entry `main:run(input, params, output, scratch)`.
 pub fn mlir(p: &Plan) -> String {
-    let n = p.layers.len();
-    let (inb, outb, scr, prm) = (p.in_bytes, p.out_bytes, p.scratch_bytes, p.params.len());
+    let sz = p.sizes();
+    let types = [memref(sz.input, "i8"), memref(sz.params, "i8"), memref(sz.out, "i8"), memref(sz.scratch, "i8")];
     let mut chain = Chain::new();
     for (i, l) in p.layers.iter().enumerate() {
-        let (src, src_n) = if i == 0 { ("%in", inb) } else if i % 2 == 1 { ("%sa", scr) } else { ("%sb", scr) };
-        let (dst, dst_n) = if i == n - 1 { ("%out", outb) } else if i % 2 == 0 { ("%sa", scr) } else { ("%sb", scr) };
-        let dev = layer_device(i, l, src_n, dst_n, prm);
-        chain.stage(&format!("l{i}"), &format!("s{i}"), &dev, &[src, "%prm", dst], &[memref(src_n, "i8"), memref(prm, "i8"), memref(dst_n, "i8")]);
+        chain.stage(&format!("l{i}"), &format!("s{i}"), &layer_device(i, l, &sz), &["%in", "%prm", "%out", "%scr"], &types);
     }
-    chain.module(
-        "main",
-        "npu2_1col",
-        &[("%in", memref(inb, "i8")), ("%prm", memref(prm, "i8")), ("%out", memref(outb, "i8")), ("%sa", memref(scr, "i8")), ("%sb", memref(scr, "i8"))],
-    )
+    let names = ["%in", "%prm", "%out", "%scr"];
+    let params: Vec<(&str, String)> = names.iter().zip(types).map(|(n, t)| (*n, t)).collect();
+    chain.module("main", "npu2_1col", &params)
 }
 
 /// Shared kernel sources (`crates/g14d-npu/kernels`).
@@ -414,7 +544,7 @@ pub fn kernel_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../g14d-npu/kernels")
 }
 
-/// Write the design into `dir`, compile each layer's kernel with Peano and the module with `aiecc` → `dir/sface.elf`.
+/// Write the design into `dir`, compile each layer's kernel with Peano and the module with `aiecc` → `dir/design.elf`.
 pub fn build(p: &Plan, dir: &Path, tc: &Toolchain) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("design.mlir"), mlir(p)).map_err(|e| e.to_string())?;
@@ -433,5 +563,73 @@ pub fn build(p: &Plan, dir: &Path, tc: &Toolchain) -> Result<PathBuf, String> {
             .collect();
         jobs.into_iter().try_for_each(|j| j.join().unwrap())
     })?;
-    tc.build_full_elf(dir, "design.mlir", "sface.elf")
+    tc.build_full_elf(dir, "design.mlir", "design.elf")
+}
+
+/// YuNet plan. Tensor 0 (the im2col input) is `in`; the three head tensors are packed into `out` (at
+/// `head_offsets`); everything else gets its own region of `scratch`.
+pub struct YuPlan {
+    pub plan: Plan,
+    /// (c, h, w) of every tensor.
+    pub shapes: Vec<(usize, usize, usize)>,
+    pub locs: Vec<Loc>,
+}
+
+pub fn plan_yunet(q: &QYuNet, h_in: usize, w_in: usize) -> Result<YuPlan, String> {
+    let mut shapes = vec![(crate::qyunet::IM2COL_C, h_in / 2, w_in / 2)];
+    for s in &q.steps {
+        let (c, h, w) = shapes[s.inputs[0]];
+        shapes.push(match &s.op {
+            NOp::Conv(k) => (k.cout, h, w),
+            NOp::MaxPool2 => (c, h / 2, w / 2),
+            NOp::UpAdd => shapes[s.inputs[1]],
+        });
+    }
+    let bytes = |(c, h, w): (usize, usize, usize)| (h * c * wp(w)).div_ceil(64) * 64;
+    let (mut scr, mut out) = (0, 0);
+    let mut locs = vec![Loc { buf: Buf::In, off: 0 }];
+    for t in 1..shapes.len() {
+        let (buf, at) = if q.heads.contains(&t) { (Buf::Out, &mut out) } else { (Buf::Scr, &mut scr) };
+        locs.push(Loc { buf, off: *at });
+        *at += bytes(shapes[t]);
+    }
+    let mut layers = Vec::new();
+    let mut params = Vec::new();
+    for (i, s) in q.steps.iter().enumerate() {
+        let (c, h, w) = shapes[*s.inputs.last().unwrap()];
+        let kind = match &s.op {
+            NOp::Conv(k) if k.k == 1 || s.inputs[0] == 0 => {
+                let (ic, oc) = (c, k.cout);
+                let ob = largest_block(oc, |ob| 2 * ic * wp(w) + ic * ob + ob * 64 + 2 * ob * wp(w) <= CORE_BUDGET && oc / ob <= 64)?;
+                Kind::Pw { ic, oc, ob }
+            }
+            NOp::Conv(k) => {
+                assert!(k.k == 3 && k.groups == k.cin && k.stride == 1 && k.pad == 1);
+                let cb = largest_block(c, |cb| 3 * cb * wp(w) + cb * 68 + 2 * cb * wp(w) + 1024 <= CORE_BUDGET && c / cb <= 64)?;
+                Kind::Dw { c, cb, stride: 1 }
+            }
+            NOp::MaxPool2 => {
+                let cb = largest_block(c, |cb| 4 * cb * wp(w) + 2 * cb * wp(w / 2) <= CORE_BUDGET && c / cb <= 64)?;
+                Kind::MaxPool { c, cb }
+            }
+            NOp::UpAdd => {
+                assert!(s.mp.iter().all(|v| *v == s.mp[0]) && s.mn.iter().all(|v| *v == s.mn[0]), "UpAdd scales per tensor");
+                let cb = largest_block(c, |cb| 2 * cb * wp(w / 2) + 4 * cb * wp(w) <= CORE_BUDGET && c / cb <= 64)?;
+                Kind::UpAdd { c, cb, ma: s.mp[0], mb: s.mn[0] }
+            }
+        };
+        let src = s.inputs.iter().map(|&t| locs[t]).collect();
+        let mut l = Layer { kind, h, w, shift: s.shift, prm_off: params.len(), prm_len: 0, src, dst: locs[i + 1] };
+        layer_params(&l, &s.w, &s.b, &s.mp, &s.mn, &mut params);
+        l.prm_len = params.len() - l.prm_off;
+        while params.len() % 64 != 0 {
+            params.push(0);
+        }
+        layers.push(l);
+    }
+    if params.is_empty() {
+        params.resize(64, 0);
+    }
+    let in_bytes = bytes(shapes[0]);
+    Ok(YuPlan { plan: Plan { layers, params, in_bytes, out_bytes: out, scratch_bytes: scr }, shapes, locs })
 }

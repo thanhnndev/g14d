@@ -739,7 +739,8 @@ impl App {
     }
 }
 
-/// Speaker profile chips and, for profiles with options (IEQ, Custom toggles), a segmented control.
+/// Speaker profile chips and, for profiles with options (IEQ, Custom toggles), a segmented control. Without
+/// `labels` (popover) the options row is always shown.
 fn speaker_controls(s: &SpeakerState, labels: bool) -> Column<'_, Message> {
     let current = s.presets.iter().find(|p| p.0 == s.current);
     let current_profile = current.map_or("", |p| p.1.as_str());
@@ -791,6 +792,14 @@ fn speaker_controls(s: &SpeakerState, labels: bool) -> Column<'_, Message> {
         body = body.push(ui::segmented(options, selected, move |i| {
             Message::Write(Write::SpeakerPreset(ids[i].clone()), Reload::Speaker)
         }));
+    } else if !labels {
+        // The popover keeps the row for every profile so its height never changes.
+        let id = s.current.clone();
+        body = body.push(ui::segmented(
+            [(0, "Default".to_string())],
+            Some(0),
+            move |_| Message::Write(Write::SpeakerPreset(id.clone()), Reload::Speaker),
+        ));
     }
     body
 }

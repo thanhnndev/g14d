@@ -12,7 +12,9 @@ use crate::ui;
 
 pub const APP_ID: &str = "dev.thanhnn.g14d.Popover";
 pub const WIDTH: f32 = 380.0;
-pub const HEIGHT: f32 = 600.0;
+/// Fits the content, which has a fixed height (the speaker options row is always there). Umbriel ignores client
+/// resizes of floating windows, so the window could not follow a changing height anyway.
+pub const HEIGHT: f32 = 538.0;
 
 impl App {
     pub(super) fn popover_view(&self) -> Element<'_, Message> {

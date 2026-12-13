@@ -12,7 +12,7 @@ Last reviewed 2026-12-12.
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
 | NPU bring-up | `xrt-smi examine` sees `NPU Strix` (aie2p 6x8, FW 1.1.2.64); `xrt-smi validate` passes (no-op round trip ~52 µs warm) | ONNX on the NPU from Rust, dispatch latency p50/p99 | Ryzen AI SDK (Vitis AI EP) not downloaded yet ([plan](docs/npu-onnx.md)) |
-| Mic | `Denoiser` trait; `bench/mic` harness; RNNoise + WebRTC NS delay and CPU measured ([plan](docs/mic-benchmark.md)) | Quality numbers: user's recordings, then GTCRN / DTLN / DFN3 / DNSMOS | Model + dataset downloads (ask first); NPU column parked until ONNX runs on the NPU |
+| Mic | `Denoiser` trait; `bench/mic` harness; RNNoise + WebRTC NS delay and CPU measured ([plan](docs/mic-benchmark.md)) | Quality numbers: user's recordings, then GTCRN / DTLN / DFN3 / DNSMOS | NPU compile route not chosen yet (Ryzen AI SDK vs mlir-aie/IRON, both need downloads) |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14 speaker list` / `render` / `controls` / `measured` (offline); GUI toolkits reviewed from docs | Daemon after the speaker chain is stable; GUI benchmark | GUI benchmark needs crate downloads (ask first) |
@@ -33,8 +33,10 @@ private null sink.
 
 Goal: choose the noise-suppression engine from data, not opinion. Raw (unprocessed) mic is not a candidate.
 
-2026-12-12: the NPU route is parked until an ONNX model runs on the NPU (1a). CPU candidates are benchmarked first; NPU
-variants become an extra column. Design, first numbers and download questions: [docs/mic-benchmark.md](docs/mic-benchmark.md).
+**The NPU is the target** (corrected 2026-12-13; the earlier "NPU parked, CPU first" note was wrong). CPU runs are only the
+comparison baseline and the fallback. The blocker is the NPU compile route (1a): Ryzen AI SDK (Vitis AI EP, ONNX) or
+mlir-aie / IRON (hand-written kernels). Design, CPU baseline numbers and download questions:
+[docs/mic-benchmark.md](docs/mic-benchmark.md).
 
 ### 1a. Bring up the NPU
 
@@ -322,7 +324,7 @@ What this machine has (checked 2026-12-12, read-only):
 - ◐ Pipeline (model survey with licences done, [face-unlock.md §2](docs/face-unlock.md#2-models); shortlist YuNet
   (MIT) + SFace (Apache-2.0), both official ONNX + INT8; InsightFace / AdaFace / EdgeFace weights are non-commercial;
   benchmark downloads await a yes): IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
-  liveness check (IR reflectance / several frames). Candidate models in ONNX (CPU first; NPU is optional and depends on
+  liveness check (IR reflectance / several frames). Candidate models in ONNX (NPU is the target, CPU the baseline/fallback; depends on
   Phase 1a). Check each model's **licence** — many face-recognition weights are non-commercial only.
 - ☐ Timeouts and no-camera cases: give up after ~2–3 s, return `PAM_AUTHINFO_UNAVAIL` (never `PAM_AUTH_ERR`, so
   `pam_faillock` does not count it), skip over SSH, when the lid is closed, or when the camera is busy.

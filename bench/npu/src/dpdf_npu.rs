@@ -7,7 +7,7 @@
 use crate::dpdf::{GruCell, Grouped, Mid, Model};
 use g14d_npu::ops::gru::{GateOrder, GruStream};
 use g14d_npu::ops::linear::Linear;
-use g14d_npu::ops::worker::{Builder, Design, End, Ew, Fifo, Session, HDR};
+use g14d_npu::ops::worker::{Builder, CH, Design, End, Ew, Fifo, HDR, Session};
 use g14d_npu::ops::bf16;
 use g14d_npu::toolchain::Toolchain;
 use std::path::Path;
@@ -286,6 +286,166 @@ impl Drop for NpuRnn {
         if t.len() > 10 {
             t.sort_by(|a, b| a.partial_cmp(b).unwrap());
             eprintln!("dpdf-npu rnn (w {}): {} hops, dispatch p50 {:.0} µs, p99 {:.0} µs", self.w, t.len(), t[t.len() / 2], t[t.len() * 99 / 100]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ERB encoder on the NPU: three cores.
+//   E0: per strip m (10 per hop) of 48 conv0 positions: conv0 as a position-wise linear on host-made 3x3 patches
+//       (rows 48m-1 .. 48m+50, 16 values each), ReLU -> e0 strip (bf16, to the host for the decoder's skip), then the
+//       stride-3 depthwise conv + pointwise + ReLU -> e1 rows 16m .. 16m+15 (into the e1 element).
+//   E1: e1 -> e2 (stride 2), in two halves of 40 rows; E2: e2 -> e3 (stride 2).
+// e1, e2, e3 go to the host and to the next core.
+
+use crate::dpdf::{DwPw, ErbEnc};
+use g14d_npu::ops::conv::Dw3;
+use g14d_npu::ops::worker::Kernel;
+
+const STRIP_ROWS: usize = 52; // e0 rows 48m-1 .. 48m+50 (49 needed, 4-aligned)
+
+fn pw_linear(l: &DwPw) -> PosLinear {
+    // CPU pointwise is [out][in]; PosLinear wants input-major
+    let w = (0..64).flat_map(|i| (0..64).map(move |o| l.pw[o * 64 + i])).collect();
+    PosLinear { k0: 64, k1: 0, go: 64, relu: false, w, b: l.b.clone() }
+}
+
+/// dw (stride) + pointwise + ReLU over output rows [o0, o0 + n) of a sequence of `w_in` input rows held at `x`
+/// (rows x_p0 .. x_p0 + x_n). `d` bf16 [n][64] and `f` f32 [n][64] are scratch; the result goes to bf16 `y`.
+#[allow(clippy::too_many_arguments)]
+fn dwpw(b: &mut Builder, l: &DwPw, x: usize, x_p0: isize, x_n: usize, w_in: usize, o0: usize, n: usize, d: usize, f: usize, y: usize) {
+    let dw = Dw3 { k: 1, s: l.s, w: l.dw.clone() };
+    let s = dw.stream(CH);
+    b.op(Kernel::Dw3, Dw3::CTX, |ctx| {
+        let mut a = dw.begin_args(ctx, x, 0, x_n, d, o0, n, w_in, false);
+        a[2] = x_p0 as i64;
+        a
+    }, s);
+    let pl = pw_linear(l);
+    b.pos_linear(&pl, d, None, f, n);
+    b.ew_to(Ew::Relu, f, None, None, Some(y), 64 * n);
+}
+
+pub fn erb_enc_design(m: &Model) -> Design {
+    let (w0, b0) = &m.erb_conv0;
+    // conv0 as a linear over 16 patch values (t*3+k; 9..15 zero) to 64 channels
+    let mut cw = vec![0f32; 16 * 64];
+    for c in 0..64 {
+        for j in 0..9 {
+            cw[j * 64 + c] = w0[c * 9 + j];
+        }
+    }
+    let conv0 = PosLinear { k0: 16, k1: 0, go: 64, relu: false, w: cw, b: b0.clone() };
+    let fifos = vec![
+        Fifo { bytes: 2 * 16 * STRIP_ROWS, count: 10, from: End::Host, to: vec![End::Worker(0)] }, // 0 patches
+        Fifo { bytes: 2 * 64 * STRIP_ROWS, count: 10, from: End::Worker(0), to: vec![End::Host] }, // 1 e0 strips
+        Fifo { bytes: 2 * 64 * 160, count: 1, from: End::Worker(0), to: vec![End::Worker(1), End::Host] }, // 2 e1
+        Fifo { bytes: 2 * 64 * 80, count: 1, from: End::Worker(1), to: vec![End::Worker(2), End::Host] }, // 3 e2
+        Fifo { bytes: 2 * 64 * 40, count: 1, from: End::Worker(2), to: vec![End::Host] }, // 4 e3
+    ];
+    let mut workers = vec![];
+    // E0
+    let mut b = Builder::default();
+    let f = b.arena.alloc(4 * 64 * STRIP_ROWS);
+    let d = b.arena.alloc(2 * 64 * 16);
+    b.w.items.push(Item::Bind { fifo: 2, slot: 2, produce: true });
+    for s in 0..10 {
+        b.w.items.push(Item::Bind { fifo: 0, slot: 0, produce: false });
+        b.w.items.push(Item::Bind { fifo: 1, slot: 1, produce: true });
+        b.pos_linear(&conv0, bound(0, 0), None, f, STRIP_ROWS);
+        b.ew_to(Ew::Relu, f, None, None, Some(bound(1, 0)), 64 * STRIP_ROWS);
+        dwpw(&mut b, &m.erb_conv[0], bound(1, 0), 48 * s as isize - 1, STRIP_ROWS, 480, 16 * s, 16, d, f, bound(2, 2 * 64 * 16 * s));
+        b.w.items.push(Item::Release { fifo: 0, produce: false });
+        b.w.items.push(Item::Release { fifo: 1, produce: true });
+    }
+    b.w.items.push(Item::Release { fifo: 2, produce: true });
+    workers.push(b.finish());
+    // E1: two halves of 40 output rows
+    let mut b = Builder::default();
+    let f = b.arena.alloc(4 * 64 * 40);
+    let d = b.arena.alloc(2 * 64 * 40);
+    b.w.items.push(Item::Bind { fifo: 2, slot: 0, produce: false });
+    b.w.items.push(Item::Bind { fifo: 3, slot: 1, produce: true });
+    for h in 0..2 {
+        dwpw(&mut b, &m.erb_conv[1], bound(0, 0), 0, 160, 160, 40 * h, 40, d, f, bound(1, 2 * 64 * 40 * h));
+    }
+    b.w.items.push(Item::Release { fifo: 2, produce: false });
+    b.w.items.push(Item::Release { fifo: 3, produce: true });
+    workers.push(b.finish());
+    // E2
+    let mut b = Builder::default();
+    let f = b.arena.alloc(4 * 64 * 40);
+    let d = b.arena.alloc(2 * 64 * 40);
+    b.w.items.push(Item::Bind { fifo: 3, slot: 0, produce: false });
+    b.w.items.push(Item::Bind { fifo: 4, slot: 1, produce: true });
+    dwpw(&mut b, &m.erb_conv[2], bound(0, 0), 0, 80, 80, 0, 40, d, f, bound(1, 0));
+    b.w.items.push(Item::Release { fifo: 3, produce: false });
+    b.w.items.push(Item::Release { fifo: 4, produce: true });
+    workers.push(b.finish());
+    let arenas: Vec<usize> = workers.iter().map(|w| w.1).collect();
+    eprintln!("dpdf-npu erb encoder arenas: {arenas:?}");
+    let arena = arenas.iter().max().unwrap().div_ceil(1024) * 1024;
+    Design { fifos, links: vec![], workers: workers.into_iter().map(|w| w.0).collect(), arena, stack: 4608 }
+}
+
+pub struct NpuErbEnc {
+    d: Design,
+    s: Session,
+    pub times: Vec<f64>,
+}
+
+impl NpuErbEnc {
+    pub fn open(m: &Model, dir: &Path) -> Result<NpuErbEnc, String> {
+        let d = erb_enc_design(m);
+        let tc = Toolchain::discover()?;
+        let (x, i) = d.build(dir, &tc)?;
+        let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
+        Ok(NpuErbEnc { d, s, times: vec![] })
+    }
+}
+
+fn get_bf16(b: &[u8], n: usize) -> Vec<f32> {
+    (0..n).map(|i| g14d_npu::ops::from_bf16(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))).collect()
+}
+
+impl ErbEnc for NpuErbEnc {
+    fn run(&mut self, erb_buf: &[f32]) -> [Vec<f32>; 4] {
+        const NB: usize = crate::dpdf::NB;
+        for s in 0..10 {
+            let buf = self.s.input(0, s, &self.d);
+            buf[..HDR].fill(0);
+            for r in 0..STRIP_ROWS {
+                let p = 48 * s as isize - 1 + r as isize;
+                for j in 0..16 {
+                    let (t, k) = (j / 3, j % 3);
+                    let i = p + k as isize - 1;
+                    let v = if j < 9 && p >= 0 && p < 480 && i >= 0 && i < 480 { erb_buf[t * NB + i as usize] } else { 0.0 };
+                    let o = HDR + 2 * (r * 16 + j);
+                    buf[o..o + 2].copy_from_slice(&bf16(v).to_le_bytes());
+                }
+            }
+        }
+        let t = std::time::Instant::now();
+        self.s.run(1000).expect("NPU dispatch");
+        self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        let mut e0 = Vec::with_capacity(480 * 64);
+        for s in 0..10 {
+            let o = self.s.output_k(1, s, &self.d);
+            e0.extend(get_bf16(&o[2 * 64..], 48 * 64)); // rows 48s .. 48s+47 are strip rows 1 .. 48
+        }
+        let e1 = get_bf16(self.s.output(2, &self.d), 160 * 64);
+        let e2 = get_bf16(self.s.output(3, &self.d), 80 * 64);
+        let e3 = get_bf16(self.s.output(4, &self.d), 40 * 64);
+        [e0, e1, e2, e3]
+    }
+}
+
+impl Drop for NpuErbEnc {
+    fn drop(&mut self) {
+        let mut t = self.times.clone();
+        if t.len() > 10 {
+            t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            eprintln!("dpdf-npu erb encoder: {} hops, dispatch p50 {:.0} µs, p99 {:.0} µs", t.len(), t[t.len() / 2], t[t.len() * 99 / 100]);
         }
     }
 }

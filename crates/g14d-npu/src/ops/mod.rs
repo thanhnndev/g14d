@@ -2,6 +2,7 @@
 //! models what the kernel computes, plus the Rust side that places ops on cores and emits the MLIR through
 //! [`crate::mlir`]. Mic (DPDFNet2, bf16) and face (int8 convs) both build on it. Interface: see
 //! `docs/npu-architecture.md` and the review notes; this module grows op by op, each tested on the NPU.
+pub mod conv;
 pub mod dprnn;
 pub mod gru;
 pub mod gru_seq;

@@ -61,6 +61,9 @@ pub enum Kernel {
     PosLinear,
     Gates,
     LnRes,
+    Dw3,
+    Skip,
+    Head3,
 }
 impl Kernel {
     fn file(self) -> &'static str {
@@ -72,6 +75,9 @@ impl Kernel {
             Kernel::PosLinear => "pos_linear_bf16.cc",
             Kernel::Gates => "gru_gates_bf16.cc",
             Kernel::LnRes => "ln_res_bf16.cc",
+            Kernel::Dw3 => "dw3_bf16.cc",
+            Kernel::Skip => "skip_bf16.cc",
+            Kernel::Head3 => "head3_bf16.cc",
         }
     }
     fn obj(self) -> &'static str {
@@ -83,6 +89,9 @@ impl Kernel {
             Kernel::PosLinear => "pos_linear_bf16.o",
             Kernel::Gates => "gru_gates_bf16.o",
             Kernel::LnRes => "ln_res_bf16.o",
+            Kernel::Dw3 => "dw3_bf16.o",
+            Kernel::Skip => "skip_bf16.o",
+            Kernel::Head3 => "head3_bf16.o",
         }
     }
     fn sym(self) -> &'static str {
@@ -94,6 +103,9 @@ impl Kernel {
             Kernel::PosLinear => "g14d_posl",
             Kernel::Gates => "g14d_gates",
             Kernel::LnRes => "g14d_lnres",
+            Kernel::Dw3 => "g14d_dw3",
+            Kernel::Skip => "g14d_skip",
+            Kernel::Head3 => "g14d_head3",
         }
     }
     fn n_args(self) -> usize {
@@ -105,6 +117,9 @@ impl Kernel {
             Kernel::PosLinear => 9,
             Kernel::Gates => 7,
             Kernel::LnRes => 5,
+            Kernel::Dw3 => 11,
+            Kernel::Skip => 4,
+            Kernel::Head3 => 8,
         }
     }
 }
@@ -229,6 +244,13 @@ impl Builder {
         self.w.items.push(Item::Op { kernel: Kernel::GruSeq, args: g.begin_args(ctx, x, y, r, gx, bias), chunks: s.len() / CH, ctx });
         self.w.stream.extend(s);
     }
+    /// Any op: `begin(ctx, args…)` then its weight stream, chunk by chunk (`args` gets the context offset).
+    pub fn op(&mut self, kernel: Kernel, ctx_bytes: usize, args: impl FnOnce(usize) -> Vec<i64>, stream: Vec<u16>) {
+        let ctx = self.ctx(ctx_bytes);
+        assert!(stream.len().is_multiple_of(CH));
+        self.w.items.push(Item::Op { kernel, args: args(ctx), chunks: stream.len() / CH, ctx });
+        self.w.stream.extend(stream);
+    }
     /// Position-wise linear into `y` (f32 [w][go]).
     pub fn pos_linear(&mut self, l: &super::dprnn::PosLinear, x0: usize, x1: Option<usize>, y: usize, w: usize) {
         let ctx = self.ctx(super::dprnn::PosLinear::CTX);
@@ -255,6 +277,11 @@ impl Builder {
             let args = vec![gi as i64, gh as i64, hs as i64, hn as i64, 16 * k as i64, w as i64, (k == 3) as i64];
             self.w.items.push(Item::Op { kernel: Kernel::Gates, args, chunks: 0, ctx: 0 });
         }
+    }
+    /// Element-wise op with explicit outputs (f32 `y`, bf16 `yb`; either may be absent).
+    pub fn ew_to(&mut self, op: Ew, x0: usize, x1: Option<usize>, y: Option<usize>, yb: Option<usize>, n: usize) {
+        let o = |v: Option<usize>| v.map_or(-1, |v| v as i64);
+        self.w.items.push(Item::Op { kernel: Kernel::Ew, args: vec![op as i64, x0 as i64, o(x1), o(y), o(yb), n as i64], chunks: 0, ctx: 0 });
     }
     /// Raw element-wise call (ops 3 copy / 4 zero-on-reset take byte counts).
     pub fn ew_raw(&mut self, op: i64, x0: usize, x1: Option<usize>, y: usize, n: usize) {
@@ -305,9 +332,8 @@ impl Design {
                 ib += f.count * (HDR + f.bytes);
             }
             if f.to.contains(&End::Host) {
-                assert_eq!(f.count, 1, "host outputs carry one element");
                 outs.push((i, ob));
-                ob += HDR + f.bytes;
+                ob += f.count * (HDR + f.bytes);
             }
         }
         for (k, w) in self.workers.iter().enumerate() {
@@ -540,7 +566,7 @@ impl Design {
             }
         }
         for &(f, off) in &lay.outs {
-            let n = HDR + self.fifos[f].bytes;
+            let n = self.fifos[f].count * (HDR + self.fifos[f].bytes);
             tasks.push((task(&mut m, format!("f{f}"), bd("%out", to, off, contiguous(n, 1)), true), true));
         }
         for &(k, off, n) in &lay.states {
@@ -598,7 +624,11 @@ impl Session {
         &mut self.design.buffer_mut(Self::IN)[off + k * e..off + (k + 1) * e]
     }
     pub fn output(&self, fifo: usize, d: &Design) -> &[u8] {
-        let off = self.layout.outs.iter().find(|x| x.0 == fifo).expect("not a host output").1;
+        self.output_k(fifo, 0, d)
+    }
+    /// Payload of element `k` of host output FIFO `fifo`.
+    pub fn output_k(&self, fifo: usize, k: usize, d: &Design) -> &[u8] {
+        let off = self.layout.outs.iter().find(|x| x.0 == fifo).expect("not a host output").1 + k * (HDR + d.fifos[fifo].bytes);
         &self.design.buffer(Self::OUT)[off + HDR..off + HDR + d.fifos[fifo].bytes]
     }
     /// Zero every worker's state (the host copy of the weight buffer never holds anything else there): the next run

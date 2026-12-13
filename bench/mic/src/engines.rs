@@ -147,6 +147,7 @@ pub const NAMES: &[&str] = &[
     "dtln-npu",
     "dpdfnet2",
     "dpdfnet8",
+    "dpdfnet2-rs",
     "opennc",
     "dfn3",
 ];
@@ -166,6 +167,7 @@ pub fn make(name: &str) -> Option<Box<dyn Denoiser>> {
         "dtln-npu" => Box::new(Wrap16::new(DtlnNpu::new())),
         "dpdfnet2" => Box::new(crate::dfn::Dpdfnet::new("dpdfnet/dpdfnet2_48khz_hr.onnx")),
         "dpdfnet8" => Box::new(crate::dfn::Dpdfnet::new("dpdfnet/dpdfnet8_48khz_hr.onnx")),
+        "dpdfnet2-rs" => Box::new(crate::dfn::Dpdfnet::with("dpdfnet/dpdfnet2_48khz_hr.onnx", true)),
         "opennc" => Box::new(crate::dfn::OpenNc::new()),
         "dfn3" => Box::new(crate::dfn::Dfn3Offline),
         _ => return None,

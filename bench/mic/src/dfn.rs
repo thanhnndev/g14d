@@ -123,8 +123,14 @@ pub fn vorbis(n: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Who runs the DPDFNet graph: ONNX Runtime, or the plain-Rust interpreter (`onnx_run`, the NPU port's reference).
+pub enum Backend {
+    Ort(Session),
+    Rs(crate::onnx_run::Graph),
+}
+
 pub struct Dpdfnet {
-    s: Session,
+    s: Backend,
     init: Vec<f32>,
     state: Vec<f32>,
     win: Vec<f32>,
@@ -137,6 +143,10 @@ pub struct Dpdfnet {
 
 impl Dpdfnet {
     pub fn new(model: &str) -> Dpdfnet {
+        Self::with(model, false)
+    }
+    /// `rs`: run the graph with the plain-Rust interpreter instead of ONNX Runtime.
+    pub fn with(model: &str, rs: bool) -> Dpdfnet {
         let s = session(model);
         let md = s.metadata().unwrap();
         let get = |k: &str| md.custom(k).unwrap().unwrap_or_else(|| panic!("{model}: no metadata {k}"));
@@ -147,6 +157,12 @@ impl Dpdfnet {
         init[..ne].copy_from_slice(&floats("erb_norm_init")[..ne]);
         init[ne..ne + ns].copy_from_slice(&floats("spec_norm_init")[..ns]);
         drop(md);
+        let s = if rs {
+            let b = std::fs::read(crate::onnx::models_dir().join(model)).unwrap();
+            Backend::Rs(crate::onnx_run::Graph::load(&b))
+        } else {
+            Backend::Ort(s)
+        };
         Dpdfnet {
             s,
             state: init.clone(),
@@ -158,6 +174,14 @@ impl Dpdfnet {
             frame: vec![0.0; N],
             spec: vec![0.0; 2 * NB],
         }
+    }
+}
+
+impl Dpdfnet {
+    /// Graph inputs for one frame of silence with the initial state (for profiling the graph).
+    pub fn initial_feeds(&self) -> Vec<(String, crate::onnx_run::V)> {
+        use crate::onnx_run::V;
+        vec![("spec".into(), V::F(vec![1, 1, NB, 2], vec![0.0; 2 * NB])), ("state_in".into(), V::F(vec![self.init.len()], self.init.clone()))]
     }
 }
 
@@ -178,15 +202,27 @@ impl Denoiser for Dpdfnet {
             self.frame[i] = self.buf[i] * self.win[i];
         }
         self.stft.rfft(&self.frame, &mut self.spec);
-        let ins = inputs![
-            Tensor::from_array((vec![1i64, 1, NB as i64, 2], self.spec.clone())).unwrap(),
-            Tensor::from_array((vec![self.state.len() as i64], self.state.clone())).unwrap()
-        ]
-        .unwrap();
-        let o = self.s.run(ins).unwrap();
-        self.spec.copy_from_slice(o[0].try_extract_raw_tensor::<f32>().unwrap().1);
-        self.state.copy_from_slice(o[1].try_extract_raw_tensor::<f32>().unwrap().1);
-        drop(o);
+        match &mut self.s {
+            Backend::Ort(s) => {
+                let ins = inputs![
+                    Tensor::from_array((vec![1i64, 1, NB as i64, 2], self.spec.clone())).unwrap(),
+                    Tensor::from_array((vec![self.state.len() as i64], self.state.clone())).unwrap()
+                ]
+                .unwrap();
+                let o = s.run(ins).unwrap();
+                self.spec.copy_from_slice(o[0].try_extract_raw_tensor::<f32>().unwrap().1);
+                self.state.copy_from_slice(o[1].try_extract_raw_tensor::<f32>().unwrap().1);
+            }
+            Backend::Rs(g) => {
+                use crate::onnx_run::V;
+                let o = g.run(&[
+                    ("spec", V::F(vec![1, 1, NB, 2], self.spec.clone())),
+                    ("state_in", V::F(vec![self.state.len()], self.state.clone())),
+                ]);
+                self.spec.copy_from_slice(o["spec_e"].f());
+                self.state.copy_from_slice(o["state_out"].f());
+            }
+        }
         self.stft.irfft(&self.spec, &mut self.frame);
         for i in 0..N {
             self.ola[i] += self.frame[i] * self.win[i];

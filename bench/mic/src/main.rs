@@ -15,6 +15,9 @@ mod onnx_engines;
 #[path = "../../npu/src/onnx_pb.rs"]
 #[allow(dead_code)]
 mod onnx_pb;
+#[path = "../../npu/src/onnx_run.rs"]
+#[allow(dead_code)]
+mod onnx_run;
 mod signals;
 mod wav;
 
@@ -570,9 +573,17 @@ fn cmd_real(a: &[String]) {
     println!("DNSMOS P.835 (SIG, BAK, OVRL; 1–5, higher is better) and P.808, {path}\n");
     println!("| engine | SIG | BAK | OVRL | P.808 | 9 s segments |");
     println!("|---|---|---|---|---|---|");
-    for name in NAMES {
+    let names: Vec<&str> = match arg(a, "--engines") {
+        Some(l) => std::iter::once("passthrough").chain(l.split(',')).collect(),
+        None => NAMES.iter().copied().filter(|n| *n != "dfn3").collect(),
+    };
+    for name in &names {
         let mut e = make(name).unwrap();
-        let y = run_all(e.as_mut(), &x);
+        // Output aligned to the input (latency removed) so the files line up when compared.
+        let lat = e.latency_samples();
+        let mut padded = x.clone();
+        padded.extend(std::iter::repeat_n(0.0, lat));
+        let y = engines::run_named(name, e.as_mut(), &padded)[lat..].to_vec();
         let s = d.score(&y, RATE);
         let label = if *name == "passthrough" {
             "unprocessed"
@@ -613,6 +624,29 @@ fn main() {
                     s.sig, s.bak, s.ovrl, s.p808, s.segments
                 );
             }
+        }
+        Some("onnx-macs") => {
+            let rel = a.get(1).expect("model (relative to data/models)");
+            let b = std::fs::read(onnx::models_dir().join(rel)).unwrap();
+            let g = onnx_run::Graph::load(&b);
+            let mut d = dfn::Dpdfnet::new(rel);
+            let feeds = d.initial_feeds();
+            let env = g.run(&feeds.iter().map(|(k, v)| (k.as_str(), v.clone())).collect::<Vec<_>>());
+            let (mut tm, mut tp) = (0, 0);
+            for (op, name, m, p) in g.macs(&env) {
+                println!("{op:<5} {:>9} MAC {:>8} w  {name}", m, p);
+                tm += m;
+                tp += p;
+            }
+            println!("total {tm} MAC per 10 ms frame, {tp} weights in compute nodes");
+            if let Some(pat) = a.get(2) {
+                let mut k: Vec<_> = env.iter().filter(|(n, _)| n.contains(pat.as_str())).collect();
+                k.sort_by_key(|(n, _)| n.as_str());
+                for (n, v) in k {
+                    println!("{n} {:?}", v.dims());
+                }
+            }
+            let _ = &mut d;
         }
         Some("probe") => {
             for m in &a[1..] {

@@ -200,6 +200,24 @@ The DFN family wins everywhere, most at low SNR (2.5 dB input: DTLN 12.6, DPDFNe
 they cost 30–70 % of a core, so they need the NPU. Engines in `bench/mic/src/dfn.rs` (`dpdfnet2`, `dpdfnet8`, `opennc`,
 `dfn3`; the last runs whole files only). OpenNC's VCTK numbers are optimistic (VCTK test speakers in its training data).
 
+### Real café recording, internal mic (2026-12-13)
+
+30 s recorded by the user in a café on the internal mic (ALC285), scored by DNSMOS (no clean reference). The recording
+itself is not committed.
+
+| engine | SIG | BAK | OVRL | P.808 |
+|---|---|---|---|---|
+| unprocessed | 1.17 | 1.13 | 1.09 | 2.31 |
+| dtln-npu | 2.13 | 3.55 | 1.88 | 2.40 |
+| **dpdfnet2** | **3.05** | **4.03** | **2.71** | **3.28** |
+| dfn3 | 2.58 | 3.84 | 2.23 | 2.87 |
+
+DPDFNet2 is the clear winner on real audio; the user chose it for the NPU.
+
+**Capture gain (finding):** at the default source volume (100 %: Internal Mic Boost +30 dB, Capture at max) the café
+recording clipped 70 % of samples. At 45 % (boost 0 dB, Capture still at max) about 0.8 % still hit the ADC ceiling.
+**Record raw audio at ~35 %.** g14d must set the capture gain in front of the denoiser; a denoiser cannot undo clipping.
+
 ## Will they run on the NPU? (from the ops and AMD's docs; not tested)
 
 Not answered by a run yet: that needs the Ryzen AI SDK's Vitis AI EP ([npu-onnx.md](npu-onnx.md)). What can be said now,

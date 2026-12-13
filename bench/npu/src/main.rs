@@ -227,6 +227,25 @@ fn main() {
         Some("build-dtln") => dtln::build(&models_dir(), &dtln_dir()),
         Some("dtln-pace") => dtln_pace(n(1250)),
         Some("dtln") => dtln_cmp(n(1000), a.get(2).map_or(0, |v| v.parse().unwrap())),
+        Some("onnx-graph") => {
+            let b = std::fs::read(&a[1]).unwrap();
+            let t = onnx_pb::float_tensors(&b);
+            let (nodes, ints) = onnx_pb::nodes(&b);
+            for n in nodes {
+                let ins: Vec<String> = n
+                    .inputs
+                    .iter()
+                    .map(|i| match (t.get(i), ints.get(i)) {
+                        (Some(w), _) if n.op != "Constant" => format!("{i}{:?}", w.dims),
+                        (_, Some(v)) if v.len() <= 8 => format!("{i}={v:?}"),
+                        _ => i.clone(),
+                    })
+                    .collect();
+                let at: Vec<String> = n.attrs.iter().filter(|(k, _)| k != "value").map(|(k, v)| format!("{k}={v}")).collect();
+                println!("{} {:?} <- {} {}", n.op, n.outputs, ins.join(" "), at.join(" "));
+            }
+            Ok(())
+        }
         Some("onnx-dump") => {
             let t = onnx_pb::float_tensors(&std::fs::read(&a[1]).unwrap());
             let mut k: Vec<_> = t.iter().collect();

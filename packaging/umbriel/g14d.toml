@@ -1,8 +1,14 @@
 # Umbriel window rules for g14d. Append to ~/.config/umbriel/config.toml.
 
 # Quick settings popover (opened from the tray): floating at the top right, under the bar.
+# ROG look: the popover paints its own near-black plate, so square corners, a 1 px red edge, no backdrop blur.
 [[window_rule]]
 match.app_id = "^dev[.]thanhnn[.]g14d[.]Popover$"
 default_floating = true
 default_maximize = false
 default_position = { x = 10, y = 10, anchor = "top_right" }
+corner_radius = 0
+border_width = 1
+border_color_focused = "#E0383EFF"
+border_color_unfocused = "#303239FF"
+blur = false

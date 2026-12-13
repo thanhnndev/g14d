@@ -9,6 +9,9 @@ using namespace g14d;
 extern "C" {
 void g14d_gates_begin(uint8_t *a, int32_t gi, int32_t gh, int32_t hs, int32_t hn, int32_t u0, int32_t w, int32_t commit) {
   rnd();
+#ifdef SKIP_GATES
+  return;
+#endif
   const float *GI = at<float>(a, gi), *GH = at<float>(a, gh);
   bfloat16 *HS = at<bfloat16>(a, hs), *HN = at<bfloat16>(a, hn);
   for (int p = 0; p < w; p++) {

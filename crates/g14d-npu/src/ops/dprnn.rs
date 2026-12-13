@@ -21,12 +21,29 @@ pub struct PosLinear {
     pub b: Vec<f32>,
 }
 impl PosLinear {
-    pub const CTX: usize = 64 + 256;
+    pub const CTX: usize = 64;
+    /// Whole k-blocks (8 input channels) per chunk.
+    pub fn kblocks_per_chunk(&self, ch: usize) -> usize {
+        ch / 64 / (self.go / 8)
+    }
     pub fn stream(&self, ch: usize) -> Vec<u16> {
-        assert!(self.go.is_multiple_of(16) && self.go <= 64);
+        assert!(self.go.is_multiple_of(8) && self.k0.is_multiple_of(8) && self.k1.is_multiple_of(8));
         let mut s: Vec<u16> = f32_slots(&self.b).collect();
-        s.extend(self.w.iter().map(|&v| bf16(v)));
-        s.resize(s.len().div_ceil(ch) * ch, 0);
+        s.resize(ch, 0);
+        let (k, nb, kbpc) = ((self.k0 + self.k1) / 8, self.go / 8, self.kblocks_per_chunk(ch));
+        for kb0 in (0..k).step_by(kbpc) {
+            let at = s.len();
+            for kb in kb0..(kb0 + kbpc).min(k) {
+                for n in 0..nb {
+                    for r in 0..8 {
+                        for c in 0..8 {
+                            s.push(bf16(self.w[(8 * kb + r) * self.go + 8 * n + c]));
+                        }
+                    }
+                }
+            }
+            s.resize(at + ch, 0);
+        }
         s
     }
     pub fn begin_args(&self, ctx: usize, x0: usize, x1: Option<usize>, y: usize, w: usize) -> Vec<i64> {

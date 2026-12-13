@@ -75,6 +75,14 @@ dispatches. `sudo xrt-smi configure --pmode performance` may remove that; untest
 
 ## Migration (who does what)
 
+- **Shared op library `g14d_npu::ops`** (decided by the user 2026-12-13, "Thư viện op dùng chung", when mic moved to
+  DPDFNet2): reusable NPU ops (bf16 matmul / matvec, GRU cell + BiGRU, depthwise / pointwise conv, LayerNorm, exact
+  sigmoid / tanh) plus the Rust layer that places ops on cores and emits the MLIR, instead of hand-porting each model.
+  Built by the mic session on its branch as **new files only** under `crates/g14d-npu/src/ops/` and
+  `crates/g14d-npu/kernels/`; the existing `xrt` / `mlir` / `toolchain` API is not changed from there. The op and
+  placement interface must not be bf16-only: face's int8 conv generator (`g14d-face`) folds into it later, so the
+  face session reviews the interface before it settles. Changes to the rest of the crate still go through the
+  coordinating session.
 - Coordinating session (`claude/npu-bringup-de23f3`): owns `crates/g14d-npu` (this crate, the shim, `mlir`,
   `toolchain`, the future worker). Changes to it go through that branch, or are proposed to it, so the two consumers
   never edit it at the same time.

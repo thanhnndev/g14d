@@ -489,7 +489,7 @@ fn work(sh: Arc<Shared>, cfg: Config) {
             && m.on_npu()
         {
             m.close_npu();
-            if dpdf::verbose() {
+            if crate::dpdf::verbose() {
                 eprintln!("g14d-denoise: idle, NPU released");
             }
         }

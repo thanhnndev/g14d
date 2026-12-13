@@ -63,10 +63,12 @@ impl GruCell {
     }
     pub fn step(&self, x: &[f32], h: &mut [f32]) {
         let n = self.h;
-        let mut gi = self.bi.clone();
-        matvec(&self.wi, &qv(x), &mut gi);
-        let mut gh = self.bh.clone();
-        matvec(&self.wh, &qv(h), &mut gh);
+        let (mut gi, mut gh) = ([0f32; 3 * H], [0f32; 3 * H]);
+        let (gi, gh) = (&mut gi[..3 * n], &mut gh[..3 * n]);
+        gi.copy_from_slice(&self.bi);
+        matvec(&self.wi, &qv(x), gi);
+        gh.copy_from_slice(&self.bh);
+        matvec(&self.wh, &qv(h), gh);
         for j in 0..n {
             let r = sig(gi[j] + gh[j]);
             let z = sig(gi[n + j] + gh[n + j]);
@@ -87,10 +89,10 @@ impl BiGru {
     pub fn run(&self, x: &[f32], seq: usize, y: &mut [f32]) {
         let hs = C;
         let x = qv(&x[..seq * C]);
-        let (mut gx, mut gh) = (vec![0f32; 3 * hs], vec![0f32; 3 * hs]);
+        let (mut gx, mut gh) = ([0f32; 3 * C], [0f32; 3 * C]);
         for dir in 0..2 {
             let (w, r, b) = (&self.w[dir * 3 * hs * C..(dir + 1) * 3 * hs * C], &self.r[dir * 3 * hs * hs..(dir + 1) * 3 * hs * hs], &self.b[dir * 6 * hs..]);
-            let mut h = vec![0.0f32; hs];
+            let mut h = [0.0f32; C];
             for step in 0..seq {
                 let t = if dir == 0 { step } else { seq - 1 - step };
                 gx.copy_from_slice(&b[..3 * hs]);
@@ -145,12 +147,14 @@ impl Dprnn {
             ln_inter: (p("ln_inter/LayerNormalization", 1)?, p("ln_inter/LayerNormalization", 2)?),
         })
     }
-    pub fn run(&self, x: &mut [f32], w: usize, h: &mut [f32]) {
-        let mut y = vec![0.0; w * 128];
-        self.intra.run(x, w, &mut y);
-        let y = qv(&y);
+    /// `y`: scratch of at least `w` × 128.
+    pub fn run(&self, x: &mut [f32], w: usize, h: &mut [f32], y: &mut [f32]) {
+        let y = &mut y[..w * 128];
+        self.intra.run(x, w, y);
+        let y = qv(y);
         for p in 0..w {
-            let mut o: Vec<f32> = self.fc_intra_b.clone();
+            let mut o = [0f32; C];
+            o.copy_from_slice(&self.fc_intra_b);
             for i in 0..128 {
                 axpy(&mut o, y[p * 128 + i], &self.fc_intra_w[i * 64..(i + 1) * 64]);
             }
@@ -163,7 +167,8 @@ impl Dprnn {
             let hp = &mut h[p * 64..(p + 1) * 64];
             self.inter.step(&x[p * 64..(p + 1) * 64], hp);
             hp.iter_mut().for_each(|v| *v = qs(*v));
-            let mut o: Vec<f32> = self.fc_inter_b.clone();
+            let mut o = [0f32; C];
+            o.copy_from_slice(&self.fc_inter_b);
             matvec(&self.fc_inter_w, &qv(hp), &mut o);
             layer_norm(&mut o, &self.ln_inter.0, &self.ln_inter.1);
             for j in 0..64 {
@@ -189,10 +194,11 @@ impl DwPw {
             s,
         })
     }
-    pub fn run(&self, x: &[f32], w: usize) -> Vec<f32> {
+    /// `[w][64]` → `y[..wo * 64]` (returns wo); `d`: scratch of at least wo × 64.
+    pub fn run(&self, x: &[f32], w: usize, d: &mut [f32], y: &mut [f32]) -> usize {
         let wo = (w + 2 - 3) / self.s + 1;
         let x = qv(&x[..w * 64]);
-        let mut d = vec![0.0; wo * 64];
+        let d = &mut d[..wo * 64];
         for o in 0..wo {
             for c in 0..64 {
                 let mut a = 0.0;
@@ -205,21 +211,21 @@ impl DwPw {
                 d[o * 64 + c] = a;
             }
         }
-        pointwise(&d, wo, &self.pw, &self.b, 64)
+        pointwise(d, wo, &self.pw, &self.b, 64, y);
+        wo
     }
 }
 
-fn pointwise(x: &[f32], w: usize, pw: &[f32], b: &[f32], n: usize) -> Vec<f32> {
+/// `x` is `[w][ci]` (`ci` = len / w) → `y[..w * n]`, + bias, ReLU.
+fn pointwise(x: &[f32], w: usize, pw: &[f32], b: &[f32], n: usize, y: &mut [f32]) {
     let ci = x.len() / w;
     let x = qv(x);
-    let mut y = vec![0.0; w * n];
     for p in 0..w {
         let yp = &mut y[p * n..(p + 1) * n];
         yp.copy_from_slice(&b[..n]);
         matvec(&pw[..n * ci], &x[p * ci..(p + 1) * ci], yp);
         yp.iter_mut().for_each(|v| *v = v.max(0.0));
     }
-    y
 }
 
 /// Grouped linear (`[G][in][out]` weights), + bias, optional ReLU.
@@ -239,8 +245,9 @@ impl Grouped {
         }
         Ok(Grouped { w: w.f().to_vec(), b: gr.param(&format!("{base}/Add"), 1)?.f().to_vec(), g: d[0], gi: d[1], go: d[2] })
     }
-    pub fn run(&self, x: &[f32], relu: bool) -> Vec<f32> {
-        let mut y = self.b.clone();
+    /// `y`: `g` × `go` values.
+    pub fn run(&self, x: &[f32], relu: bool, y: &mut [f32]) {
+        y.copy_from_slice(&self.b);
         let x = qv(x);
         for g in 0..self.g {
             for i in 0..self.gi {
@@ -251,7 +258,6 @@ impl Grouped {
         if relu {
             y.iter_mut().for_each(|v| *v = v.max(0.0));
         }
-        y
     }
 }
 
@@ -270,10 +276,11 @@ impl Up {
             b: g.param(&format!("{base}/{last}.1/Conv"), 2)?.f().to_vec(),
         })
     }
-    pub fn run(&self, x: &[f32], w: usize) -> Vec<f32> {
+    /// `[w][64]` → `y[..w·k × 64]`; `u`: scratch of at least w·k × 64.
+    pub fn run(&self, x: &[f32], w: usize, u: &mut [f32], y: &mut [f32]) {
         let k = self.dws.len();
         let x = qv(&x[..w * 64]);
-        let mut u = vec![0.0; w * k * 64];
+        let u = &mut u[..w * k * 64];
         for (j, dw) in self.dws.iter().enumerate() {
             for p in 0..w {
                 for c in 0..64 {
@@ -288,7 +295,7 @@ impl Up {
                 }
             }
         }
-        pointwise(&u, w * k, &self.pw, &self.b, 64)
+        pointwise(u, w * k, &self.pw, &self.b, 64, y);
     }
 }
 
@@ -390,6 +397,39 @@ pub struct State {
     mask_spec: Vec<f32>, // [3][481][2]
     coefs_buf: Vec<f32>, // [3][96][5][2]
     df_spec: Vec<f32>,   // [5][481][2]
+    sc: Scratch,
+}
+
+/// Per-hop working buffers, sized once in [`Model::state`], so a hop on the CPU does not allocate.
+#[derive(Clone)]
+struct Scratch {
+    s: Vec<f32>,        // [481][2] scaled spectrum
+    e: [Vec<f32>; 4],   // e0 [480][64], e1 [160][64], e2 [80][64], e3 [40][64]
+    c0: Vec<f32>,       // [96][64]
+    xe: Vec<f32>,       // [40][64]
+    xd: Vec<f32>,       // [48][64]
+    y: Vec<f32>,        // [48][128] intra BiGRU output
+    a: Vec<f32>,        // [480][64] general (dw output, decoder ping-pong)
+    b: Vec<f32>,        // [480][64]
+    t: Vec<f32>,        // [480][64]
+    mid: MidScratch,
+    mask: Vec<f32>,     // [481]
+    qp: Vec<f32>,       // [96][10]
+    masked: Vec<f32>,   // [481][2]
+}
+
+/// Buffers of the embedding GRU and the decoder heads.
+#[derive(Clone)]
+pub struct MidScratch {
+    cat: Vec<f32>,
+    x: Vec<f32>,
+    emb: Vec<f32>,
+    eo: Vec<f32>,
+    skip: Vec<f32>,
+    /// ERB decoder input [40][64].
+    pub d: Vec<f32>,
+    /// DF coefficients before the temporal conv [96][10].
+    pub coefs: Vec<f32>,
 }
 
 impl Model {
@@ -542,48 +582,81 @@ impl Model {
             mask_spec: vec![0.0; 3 * NB * 2],
             coefs_buf: vec![0.0; 3 * NDF * 10],
             df_spec: vec![0.0; 5 * NB * 2],
+            sc: Scratch {
+                s: vec![0.0; 2 * NB],
+                e: [vec![0.0; 480 * C], vec![0.0; 160 * C], vec![0.0; 80 * C], vec![0.0; 40 * C]],
+                c0: vec![0.0; NDF * C],
+                xe: vec![0.0; W_ERB * C],
+                xd: vec![0.0; W_DF * C],
+                y: vec![0.0; W_DF * 2 * C],
+                a: vec![0.0; 480 * C],
+                b: vec![0.0; 480 * C],
+                t: vec![0.0; 480 * C],
+                mid: self.mid_scratch(),
+                mask: vec![0.0; NB],
+                qp: vec![0.0; NDF * 10],
+                masked: vec![0.0; 2 * NB],
+            },
+        }
+    }
+
+    pub fn mid_scratch(&self) -> MidScratch {
+        let n = |g: &Grouped| g.g * g.go;
+        MidScratch {
+            cat: vec![0.0; n(&self.erb_fc_emb) + n(&self.df_fc_emb)],
+            x: vec![0.0; H],
+            emb: vec![0.0; n(&self.emb_out)],
+            eo: vec![0.0; n(&self.ed_out)],
+            skip: vec![0.0; H],
+            d: vec![0.0; W_ERB * C],
+            coefs: vec![0.0; NDF * 10],
         }
     }
 
     /// One hop. `spec`: [481][2] unscaled; returns the enhanced spectrum [481][2] (unscaled).
     pub fn hop(&self, st: &mut State, spec: &[f32]) -> Vec<f32> {
-        self.hop_mid(st, spec, Hooks::default())
+        let mut out = vec![0.0; 2 * NB];
+        self.hop_mid(st, spec, Hooks::default(), &mut out);
+        out
     }
 
-    /// Embedding GRU and the two decoder heads on the CPU: returns d ([40][64], erb decoder input after erb_fc_emb)
-    /// and the df coefficients before the temporal conv ([96][10], after tanh).
-    pub fn mid_cpu(&self, st: &mut State, xe: &[f32], xd: &[f32]) -> (Vec<f32>, Vec<f32>) {
-        let mut cat = self.erb_fc_emb.run(xe, true);
-        cat.extend(self.df_fc_emb.run(xd, true));
-        let x = self.emb_in.run(&cat, true);
-        self.emb_gru.step(&x, &mut st.h_emb);
-        let emb = self.emb_out.run(&st.h_emb, true);
-        let mut x = self.ed_in.run(&emb, true);
+    /// Embedding GRU and the two decoder heads on the CPU: fills `m.d` ([40][64], erb decoder input after erb_fc_emb)
+    /// and `m.coefs` (the df coefficients before the temporal conv, [96][10], after tanh).
+    pub fn mid_cpu(&self, h_emb: &mut [f32], h_ed: &mut [f32], h_dd: &mut [f32], m: &mut MidScratch, xe: &[f32], xd: &[f32]) {
+        let a = self.erb_fc_emb.g * self.erb_fc_emb.go;
+        let (ca, cb) = m.cat.split_at_mut(a);
+        self.erb_fc_emb.run(xe, true, ca);
+        self.df_fc_emb.run(xd, true, cb);
+        self.emb_in.run(&m.cat, true, &mut m.x);
+        self.emb_gru.step(&m.x, h_emb);
+        self.emb_out.run(h_emb, true, &mut m.emb);
+        self.ed_in.run(&m.emb, true, &mut m.x);
         for (l, cell) in self.ed_gru.iter().enumerate() {
-            let h = &mut st.h_ed[l * H..(l + 1) * H];
-            cell.step(&x, h);
-            x = h.to_vec();
+            let h = &mut h_ed[l * H..(l + 1) * H];
+            cell.step(&m.x, h);
+            m.x.copy_from_slice(h);
         }
-        let x = self.ed_out.run(&x, true);
-        let d = self.ed_fc.run(&x, true);
-        let mut x = self.dd_in.run(&emb, true);
+        self.ed_out.run(&m.x, true, &mut m.eo);
+        self.ed_fc.run(&m.eo, true, &mut m.d);
+        self.dd_in.run(&m.emb, true, &mut m.x);
         for (l, cell) in self.dd_gru.iter().enumerate() {
-            let h = &mut st.h_dd[l * H..(l + 1) * H];
-            cell.step(&x, h);
-            x = h.to_vec();
+            let h = &mut h_dd[l * H..(l + 1) * H];
+            cell.step(&m.x, h);
+            m.x.copy_from_slice(h);
         }
-        let skip = self.dd_skip.run(&emb, false);
-        for (a, b) in x.iter_mut().zip(&skip) {
+        self.dd_skip.run(&m.emb, false, &mut m.skip);
+        for (a, b) in m.x.iter_mut().zip(&m.skip) {
             *a += b;
         }
-        let coefs = self.dd_out.run(&x, false).iter().map(|v| v.tanh()).collect();
-        (d, coefs)
+        self.dd_out.run(&m.x, false, &mut m.coefs);
+        m.coefs.iter_mut().for_each(|v| *v = v.tanh());
     }
 
-    pub fn erb_enc_cpu(&self, st: &State) -> [Vec<f32>; 4] {
+    /// ERB encoder: `erb_buf` (3 × NB) → e0..e3; `t`: scratch of [160][64].
+    pub fn erb_enc_cpu(&self, erb_buf: &[f32], e: &mut [Vec<f32>; 4], t: &mut [f32]) {
         let (w0, b0) = &self.erb_conv0;
-        let buf = qv(&st.erb_buf);
-        let mut e0 = vec![0.0; 480 * C];
+        let buf = qv(erb_buf);
+        let e0 = &mut e[0];
         for p in 0..480 {
             for c in 0..C {
                 let mut a = b0[c];
@@ -598,16 +671,17 @@ impl Model {
                 e0[p * C + c] = a.max(0.0);
             }
         }
-        let e1 = self.erb_conv[0].run(&e0, 480);
-        let e2 = self.erb_conv[1].run(&e1, 160);
-        let e3 = self.erb_conv[2].run(&e2, 80);
-        [e0, e1, e2, e3]
+        for (l, w) in [480, 160, 80].into_iter().enumerate() {
+            let (lo, hi) = e.split_at_mut(l + 1);
+            self.erb_conv[l].run(&lo[l], w, t, &mut hi[0]);
+        }
     }
 
-    pub fn df_enc_cpu(&self, st: &State) -> (Vec<f32>, Vec<f32>) {
+    /// DF encoder: `df_buf` (3 × re|im × NDF) → c0 [96][64], xd [48][64]; `t`: scratch of [96][64].
+    pub fn df_enc_cpu(&self, df_buf: &[f32], c0: &mut [f32], xd: &mut [f32], t: &mut [f32]) {
         let (wr, wi, pw, pb) = &self.df_conv0;
-        let buf = qv(&st.df_buf);
-        let mut c0 = vec![0.0; NDF * C];
+        let buf = qv(df_buf);
+        let raw = &mut t[..NDF * C];
         for p in 0..NDF {
             for c in 0..32 {
                 for (half, w) in [(0usize, wr), (1, wi)] {
@@ -620,26 +694,25 @@ impl Model {
                             }
                         }
                     }
-                    c0[p * C + half * 32 + c] = a;
+                    raw[p * C + half * 32 + c] = a;
                 }
             }
         }
-        let c0 = pointwise(&c0, NDF, pw, pb, C);
-        let xd = self.df_conv1.run(&c0, NDF);
-        (c0, xd)
+        pointwise(raw, NDF, pw, pb, C, c0);
+        self.df_conv1.run(c0, NDF, t, xd);
     }
 
-    /// ERB decoder: d [40][64] from the embedding head and the skips → mask [NB].
-    pub fn dec_cpu(&self, mut d: Vec<f32>, e: &[Vec<f32>; 4]) -> Vec<f32> {
-        self.skips[0].add(&e[3], &mut d);
-        let mut d = self.ups[0].run(&d, 40);
-        self.skips[1].add(&e[2], &mut d);
-        let mut d = self.ups[1].run(&d, 80);
-        self.skips[2].add(&e[1], &mut d);
-        let mut d = self.ups[2].run(&d, 160);
-        self.skips[3].add(&e[0], &mut d);
-        let d = qv(&d);
-        let mut mask = vec![0f32; NB];
+    /// ERB decoder: d [40][64] from the embedding head and the skips → mask [NB]. `a`, `b`, `t`: scratch of [480][64].
+    pub fn dec_cpu(&self, d: &[f32], e: &[Vec<f32>; 4], a: &mut [f32], b: &mut [f32], t: &mut [f32], mask: &mut [f32]) {
+        a[..40 * C].copy_from_slice(&d[..40 * C]);
+        self.skips[0].add(&e[3], &mut a[..40 * C]);
+        self.ups[0].run(a, 40, t, b);
+        self.skips[1].add(&e[2], &mut b[..80 * C]);
+        self.ups[1].run(b, 80, t, a);
+        self.skips[2].add(&e[1], &mut a[..160 * C]);
+        self.ups[2].run(a, 160, t, b);
+        self.skips[3].add(&e[0], &mut b[..480 * C]);
+        let d = qv(&b[..480 * C]);
         for p in 0..480 {
             let mut a = self.out_conv.1;
             for c in 0..C {
@@ -653,14 +726,13 @@ impl Model {
             mask[p] = sig(a);
         }
         mask[480] = mask[478];
-        mask
     }
 
-    /// DF path's convp over the last 5 frames of c0 ([5][96][64], oldest first) → [96][10].
-    pub fn convp_cpu(&self, buf: &[f32]) -> Vec<f32> {
+    /// DF path's convp over the last 5 frames of c0 ([5][96][64], oldest first) → qp [96][10]; `t`: scratch of [96][10].
+    pub fn convp_cpu(&self, buf: &[f32], t: &mut [f32], qp: &mut [f32]) {
         let (k0, k1, pw, pb) = &self.convp;
         let buf = qv(buf);
-        let mut qp = vec![0.0; NDF * 10];
+        let raw = &mut t[..NDF * 10];
         for f in 0..NDF {
             for (half, k) in [(0usize, k0), (1, k1)] {
                 for o in 0..5 {
@@ -670,16 +742,22 @@ impl Model {
                             a += k[(o * 32 + ci) * 5 + t] * buf[(t * NDF + f) * C + half * 32 + ci];
                         }
                     }
-                    qp[f * 10 + half * 5 + o] = a;
+                    raw[f * 10 + half * 5 + o] = a;
                 }
             }
         }
-        pointwise(&qp, NDF, pw, pb, 10)
+        pointwise(raw, NDF, pw, pb, 10, qp);
     }
 
-    pub fn hop_mid(&self, st: &mut State, spec: &[f32], hooks: Hooks) -> Vec<f32> {
+    /// One hop with some stages run elsewhere (`hooks`); `out`: the enhanced spectrum [481][2] (unscaled). With no
+    /// hooks (the CPU path) nothing is allocated.
+    pub fn hop_mid(&self, st: &mut State, spec: &[f32], hooks: Hooks, out: &mut [f32]) {
+        let sc = &mut st.sc;
         // ---- features (host) ----
-        let s: Vec<f32> = spec.iter().map(|v| v * self.wnorm).collect();
+        for (a, b) in sc.s.iter_mut().zip(spec) {
+            *a = b * self.wnorm;
+        }
+        let s = &sc.s;
         let mut erb = [0f32; NB];
         for k in 0..NB {
             let m = (s[2 * k] * s[2 * k] + s[2 * k + 1] * s[2 * k + 1]).sqrt();
@@ -700,19 +778,20 @@ impl Model {
         st.df_buf.copy_within(2 * NDF.., 0);
         st.df_buf[4 * NDF..].copy_from_slice(&dfin);
 
-        // ---- erb encoder ----
-        let ([e0, e1, e2, e3], c0, xd_enc) = match hooks.enc {
+        // ---- encoders ----
+        match hooks.enc {
             Some(e) => {
                 let r = e.run(&st.erb_buf, &st.df_buf);
                 // G14D_DEBUG_ENC: also run the CPU encoders and print the gap per output
                 if debug(0) {
-                    let c = self.erb_enc_cpu(st);
-                    let (c0, xd) = self.df_enc_cpu(st);
+                    let mut c = self.state(&st.erb_norm, &st.spec_norm).sc;
+                    self.erb_enc_cpu(&st.erb_buf, &mut c.e, &mut c.t);
+                    self.df_enc_cpu(&st.df_buf, &mut c.c0, &mut c.xd, &mut c.t);
                     let gaps: Vec<String> = r
                         .0
                         .iter()
                         .chain([&r.1, &r.2])
-                        .zip(c.iter().chain([&c0, &xd]))
+                        .zip(c.e.iter().chain([&c.c0, &c.xd]))
                         .map(|(n, c)| {
                             let e = n.iter().zip(c).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                             let m = c.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -721,88 +800,104 @@ impl Model {
                         .collect();
                     eprintln!("enc: max |npu - cpu| / max |cpu| (e0 e1 e2 e3 c0 xd): {}", gaps.join(" "));
                 }
-                r
+                for (a, b) in sc.e.iter_mut().zip(&r.0) {
+                    a.copy_from_slice(b);
+                }
+                sc.c0.copy_from_slice(&r.1);
+                sc.xd.copy_from_slice(&r.2);
             }
             None => {
-                let (c0, xd) = self.df_enc_cpu(st);
-                (self.erb_enc_cpu(st), c0, xd)
+                self.df_enc_cpu(&st.df_buf, &mut sc.c0, &mut sc.xd, &mut sc.t);
+                self.erb_enc_cpu(&st.erb_buf, &mut sc.e, &mut sc.t);
             }
-        };
-        let mut xe = e3.clone();
-        let mut xd = xd_enc;
+        }
+        sc.xe.copy_from_slice(&sc.e[3]);
         if let Some(r) = hooks.rnns {
-            r.run(&mut xe, &mut xd);
+            r.run(&mut sc.xe, &mut sc.xd);
         } else {
             match hooks.erb_rnn {
                 Some(r) => {
-                    let x0 = xe.clone();
-                    r.run(&mut xe);
+                    let x0 = if debug(1) { Some(sc.xe.clone()) } else { None };
+                    r.run(&mut sc.xe);
                     // G14D_DEBUG_RNN: also run the CPU blocks (on their own state) and print the gap per hop
-                    if debug(1) {
-                        let mut xc = x0;
+                    if let Some(mut xc) = x0 {
                         for (b, blk) in self.dprnn_erb.iter().enumerate() {
-                            blk.run(&mut xc, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C]);
+                            blk.run(&mut xc, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C], &mut sc.y);
                         }
-                        let e = xc.iter().zip(&xe).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        let e = xc.iter().zip(&sc.xe).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                         let m = xc.iter().fold(0f32, |m, v| m.max(v.abs()));
-                        eprintln!("erb rnn: max |npu - cpu| {e:.3e} (max |cpu| {m:.3}); cpu[0..4] {:?} npu[0..4] {:?}", &xc[..4], &xe[..4]);
+                        eprintln!("erb rnn: max |npu - cpu| {e:.3e} (max |cpu| {m:.3}); cpu[0..4] {:?} npu[0..4] {:?}", &xc[..4], &sc.xe[..4]);
                     }
                 }
                 None => {
                     for (b, blk) in self.dprnn_erb.iter().enumerate() {
-                        blk.run(&mut xe, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C]);
+                        blk.run(&mut sc.xe, W_ERB, &mut st.h_erb[b * W_ERB * C..(b + 1) * W_ERB * C], &mut sc.y);
                     }
                 }
             }
 
             match hooks.df_rnn {
-                Some(r) => r.run(&mut xd),
+                Some(r) => r.run(&mut sc.xd),
                 None => {
                     for (b, blk) in self.dprnn_df.iter().enumerate() {
-                        blk.run(&mut xd, W_DF, &mut st.h_df[b * W_DF * C..(b + 1) * W_DF * C]);
+                        blk.run(&mut sc.xd, W_DF, &mut st.h_df[b * W_DF * C..(b + 1) * W_DF * C], &mut sc.y);
                     }
                 }
             }
         }
 
         st.convp_buf.copy_within(NDF * C.., 0);
-        st.convp_buf[4 * NDF * C..].copy_from_slice(&c0);
-        let e = [e0, e1, e2, e3];
-        let (mut coefs, mask, qp) = if let Some(md) = hooks.mid_dec {
-            md.run(&xe, &xd, &e, &st.convp_buf)
+        st.convp_buf[4 * NDF * C..].copy_from_slice(&sc.c0);
+        if let Some(md) = hooks.mid_dec {
+            let (coefs, mask, qp) = md.run(&sc.xe, &sc.xd, &sc.e, &st.convp_buf);
+            sc.mid.coefs.copy_from_slice(&coefs);
+            sc.mask.copy_from_slice(&mask);
+            sc.qp.copy_from_slice(&qp);
         } else {
             // ---- embedding + decoder heads (on the NPU when `mid` is given) ----
-            let (d, coefs) = match hooks.mid {
-                Some(m) => m.run(&xe, &xd),
-                None => self.mid_cpu(st, &xe, &xd),
-            };
-            let (mask, qp) = match hooks.dec {
-                Some(dec) => {
-                    let r = dec.run(&d, &e, &st.convp_buf);
-                    if debug(2) {
-                        let (cm, cq) = (self.dec_cpu(d.clone(), &e), self.convp_cpu(&st.convp_buf));
-                        let gap = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-                        eprintln!("dec: max |npu - cpu| mask {:.2e}, convp {:.2e} (max {:.2})", gap(&r.0, &cm), gap(&r.1, &cq), cq.iter().fold(0f32, |m, v| m.max(v.abs())));
-                    }
-                    r
+            match hooks.mid {
+                Some(m) => {
+                    let (d, coefs) = m.run(&sc.xe, &sc.xd);
+                    sc.mid.d.copy_from_slice(&d);
+                    sc.mid.coefs.copy_from_slice(&coefs);
                 }
-                None => (self.dec_cpu(d, &e), self.convp_cpu(&st.convp_buf)),
-            };
-            (coefs, mask, qp)
-        };
-        for (a, b) in coefs.iter_mut().zip(&qp) {
+                None => self.mid_cpu(&mut st.h_emb, &mut st.h_ed, &mut st.h_dd, &mut sc.mid, &sc.xe, &sc.xd),
+            }
+            match hooks.dec {
+                Some(dec) => {
+                    let r = dec.run(&sc.mid.d, &sc.e, &st.convp_buf);
+                    if debug(2) {
+                        self.dec_cpu(&sc.mid.d, &sc.e, &mut sc.a, &mut sc.b, &mut sc.t, &mut sc.mask);
+                        self.convp_cpu(&st.convp_buf, &mut sc.t, &mut sc.qp);
+                        let gap = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                        eprintln!("dec: max |npu - cpu| mask {:.2e}, convp {:.2e} (max {:.2})", gap(&r.0, &sc.mask), gap(&r.1, &sc.qp), sc.qp.iter().fold(0f32, |m, v| m.max(v.abs())));
+                    }
+                    sc.mask.copy_from_slice(&r.0);
+                    sc.qp.copy_from_slice(&r.1);
+                }
+                None => {
+                    self.dec_cpu(&sc.mid.d, &sc.e, &mut sc.a, &mut sc.b, &mut sc.t, &mut sc.mask);
+                    self.convp_cpu(&st.convp_buf, &mut sc.t, &mut sc.qp);
+                }
+            }
+        }
+        let coefs = &mut sc.mid.coefs;
+        for (a, b) in coefs.iter_mut().zip(&sc.qp) {
             *a += b;
         }
 
         // ---- mask and deep filter (host) ----
         st.mask_spec.copy_within(2 * NB.., 0);
-        st.mask_spec[4 * NB..].copy_from_slice(&s);
-        let masked: Vec<f32> = (0..2 * NB).map(|i| st.mask_spec[i] * mask[i / 2]).collect();
+        st.mask_spec[4 * NB..].copy_from_slice(&sc.s);
+        for i in 0..2 * NB {
+            sc.masked[i] = st.mask_spec[i] * sc.mask[i / 2];
+        }
         st.coefs_buf.copy_within(NDF * 10.., 0);
-        st.coefs_buf[2 * NDF * 10..].copy_from_slice(&coefs);
+        st.coefs_buf[2 * NDF * 10..].copy_from_slice(coefs);
         st.df_spec.copy_within(2 * NB.., 0);
-        st.df_spec[8 * NB..].copy_from_slice(&masked);
-        let mut out = st.df_spec[4 * NB..6 * NB].to_vec(); // middle frame
+        st.df_spec[8 * NB..].copy_from_slice(&sc.masked);
+        let out = &mut out[..2 * NB];
+        out.copy_from_slice(&st.df_spec[4 * NB..6 * NB]); // middle frame
         for f in 0..NDF {
             let (mut re, mut im) = (0.0, 0.0);
             for t in 0..5 {
@@ -815,6 +910,5 @@ impl Model {
             out[2 * f + 1] = im;
         }
         out.iter_mut().for_each(|v| *v /= self.wnorm);
-        out
     }
 }

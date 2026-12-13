@@ -87,6 +87,8 @@ pub struct Dpdfnet {
     ola: Vec<f32>,
     frame: Vec<f32>,
     spec: Vec<f32>,
+    /// The enhanced spectrum of the hop.
+    enh: Vec<f32>,
     #[cfg(feature = "npu")]
     npu: Option<Box<NpuParts>>,
 }
@@ -117,6 +119,7 @@ impl Dpdfnet {
             ola: vec![0.0; N],
             frame: vec![0.0; N],
             spec: vec![0.0; 2 * NB],
+            enh: vec![0.0; 2 * NB],
             #[cfg(feature = "npu")]
             npu: None,
         })
@@ -171,12 +174,12 @@ impl Dpdfnet {
         };
         #[cfg(not(feature = "npu"))]
         let hooks = model::Hooks::default();
-        let o = self.model.hop_mid(&mut self.st, &self.spec, hooks);
+        self.model.hop_mid(&mut self.st, &self.spec, hooks, &mut self.enh);
         #[cfg(feature = "npu")]
         if let Some(e) = self.npu.as_deref().and_then(|p| p.fail()) {
             return Err(e.to_string());
         }
-        self.spec.copy_from_slice(&o);
+        self.spec.copy_from_slice(&self.enh);
         self.stft.irfft(&self.spec, &mut self.frame);
         for i in 0..N {
             self.ola[i] += self.frame[i] * self.win[i];

@@ -106,6 +106,7 @@ pub fn maxpool2(x: &[i8], c: usize, h: usize, w: usize) -> Vec<i8> {
 
 /// Nearest upsample ×2 of `low` [c][h/2][w/2] plus `high` [c][h][w] (`upadd_i8.cc`):
 /// `y = sat8((up2(low)·ma + high·mb + 2^(S−1)) >> S)` per channel.
+#[allow(clippy::too_many_arguments)]
 pub fn upadd(low: &[i8], high: &[i8], c: usize, h: usize, w: usize, ma: &[i16], mb: &[i16], shift: i32) -> Vec<i8> {
     let (hl, wl) = (h / 2, w / 2);
     let mut y = vec![0i8; c * h * w];

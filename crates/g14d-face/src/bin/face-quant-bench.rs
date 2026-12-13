@@ -96,6 +96,13 @@ fn main() {
         let mut cs: Vec<f32> = qe.iter().zip(&ref_test).map(|(e, r)| sface::cosine(e, r)).collect();
         let ms = t.elapsed().as_secs_f64() * 1e3 / test.len() as f64;
         println!("int8 per_channel_w={pc:<5} clip={clip:<6}: cos(int8, fp32) {}  ({ms:.0} ms/img wall sim)", stats(&mut cs));
+        if pc && clip == 1e-4 {
+            // the CPU tail after the NPU: dequantise + Gemm 50176 -> 128 (fp32, one thread)
+            let last = q.forward(&test[0]).1.pop().unwrap();
+            let mut ts: Vec<f64> = (0..200).map(|_| { let t = Instant::now(); std::hint::black_box(q.embed(&last)); t.elapsed().as_secs_f64() * 1e6 }).collect();
+            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("  CPU tail (dequantise + Gemm 50176x128, fp32, 1 thread): p50 {:.0} us  p99 {:.0} us", ts[100], ts[198]);
+        }
         if std::env::var("VERBOSE").is_ok() {
             for (l, ql) in q.layers.iter().enumerate() {
                 let c = &ql.conv;

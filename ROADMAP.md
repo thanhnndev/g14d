@@ -315,7 +315,7 @@ What this machine has (checked 2026-12-12, read-only):
   enrolled templates (`/var/lib/g14d/face/`, root 0600). Not the per-user g14d daemon.
 - ◐ Pipeline (model survey with licences done, [face-unlock.md §2](docs/face-unlock.md#2-models); shortlist YuNet
   (MIT) + SFace (Apache-2.0), both official ONNX + INT8; InsightFace / AdaFace / EdgeFace weights are non-commercial;
-  models downloaded 2026-12-13; layer-by-layer NPU analysis done — target path mlir-aie/IRON, runtime = Arch XRT only, see [face-unlock.md](docs/face-unlock.md#comparison-for-g14d)): IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
+  models downloaded 2026-12-13; layer-by-layer NPU analysis done — target path mlir-aie/IRON, runtime = Arch XRT only, see [face-unlock.md](docs/face-unlock.md#comparison-for-g14d); **SFace int8 runs on the NPU** — 27 layers in one dispatch, bit-exact vs the Rust reference, 7.3 ms/frame + 1.2 ms CPU Gemm, cosine vs fp32 ≥ 0.993, [measured](docs/face-unlock.md#measured-sface-int8-on-the-npu-whole-network-from-rust-2026-12-13); still to do: 8-column split, Gemm off fp32 CPU, YuNet, FAR/FRR): IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
   liveness check (IR reflectance / several frames). Candidate models in ONNX. **Target: run on the NPU** (decided 2026-12-13); CPU is the
   baseline and fallback while NPU ONNX is blocked (Phase 1a). Plan in [face-unlock.md](docs/face-unlock.md#npu-target). Check each model's **licence** — many face-recognition weights are non-commercial only.
 - ☐ Timeouts and no-camera cases: give up after ~2–3 s, return `PAM_AUTHINFO_UNAVAIL` (never `PAM_AUTH_ERR`, so

@@ -101,6 +101,9 @@ Details in [face-unlock.md](face-unlock.md#measured-rust-reaches-the-npu-on-this
 An mlir-aie int8 1×1 conv (32×32, 64→64, one core), built with `aiecc` + Peano and no Python, runs bit-exact from Rust:
 p50 82–85 µs per run including buffer syncs, ~50 GMAC/s on one core
 ([face-unlock.md](face-unlock.md#measured-an-int8-conv-layer-from-rust-built-without-python-2026-12-13)).
+The whole SFace embedding network (27 int8 conv layers, one core per layer, one dispatch of a full ELF) runs in
+p50 7.3 ms / p99 ~8 ms per frame, bit-exact vs the Rust reference
+([face-unlock.md](face-unlock.md#measured-sface-int8-on-the-npu-whole-network-from-rust-2026-12-13)).
 
 ONNX on the NPU: not run yet. Nothing on this machine provides the Vitis AI execution provider (Arch `onnxruntime-*`
 1.29 packages have CPU/CUDA/ROCm only; no Ryzen AI files installed). See ROADMAP Phase 1a.

@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! L ─► eq_l_0 … eq_l_9 ─┬─► mid  (½L + ½R) ───────────────────────────────┬─► out_l (M + S') ─┐
-//! R ─► eq_r_0 … eq_r_9 ─┴─► side (g·L − g·R) ─► ms_0 … ms_5 ─► (S') ──────┴─► out_r (M − S') ─┴─► leveler ─► limiter
+//! R ─► eq_r_0 … eq_r_9 ─┴─► side (g·L − g·R) ─► ms_0 … ms_5 ─► (S') ──────┴─► out_r (M − S') ─┴─► leveler ─► limiter ─► vol_l/vol_r (sink volume)
 //! ```
 //!
 //! Every biquad slot is a `bq_raw` node, whose coefficients can change at runtime, so a slot can be a shelf in one
@@ -345,7 +345,17 @@ pub fn render(chain: &SpeakerChain, target: &Target) -> String {
     links.push((port("out_r", "Out"), port("leveler", dsp::IN_R)));
     links.push((port("leveler", dsp::OUT_L), port("limiter", dsp::IN_L)));
     links.push((port("leveler", dsp::OUT_R), port("limiter", dsp::IN_R)));
-    let outputs = [port("limiter", dsp::OUT_L), port("limiter", dsp::OUT_R)];
+    // Volume after the limiter, as on Windows where the endpoint volume follows the APO: the sink's volume drives
+    // these gains (`capture.volumes`), so the leveler does not undo a lower volume. Not part of `controls()`, so a
+    // preset switch keeps the volume.
+    for (name, from) in [("vol_l", dsp::OUT_L), ("vol_r", dsp::OUT_R)] {
+        let _ = writeln!(
+            nodes,
+            "          {{ type = builtin name = {name} label = mixer control = {{ \"Gain 1\" = 1.0 }} }}"
+        );
+        links.push((port("limiter", from), port(name, "In 1")));
+    }
+    let outputs = [port("vol_l", "Out"), port("vol_r", "Out")];
 
     let mut out = String::new();
     let _ = writeln!(
@@ -369,6 +379,15 @@ pub fn render(chain: &SpeakerChain, target: &Target) -> String {
     let _ = writeln!(out, "        ]");
     let _ = writeln!(out, "        inputs = [ {} ]", inputs.join(" "));
     let _ = writeln!(out, "        outputs = [ {} ]", outputs.join(" "));
+    let _ = writeln!(out, "        capture.volumes = [");
+    for name in ["vol_l", "vol_r"] {
+        let _ = writeln!(
+            out,
+            "          {{ control = {} min = 0.0 max = 1.0 scale = linear }}",
+            port(name, "Gain 1")
+        );
+    }
+    let _ = writeln!(out, "        ]");
     let _ = writeln!(out, "      }}");
     let _ = writeln!(out, "      capture.props = {{");
     let _ = writeln!(
@@ -547,7 +566,12 @@ mod tests {
 
     #[test]
     fn music_bypasses_the_widener() {
-        let c = controls(&SpeakerPreset::Music.chain().unwrap(), 48_000.0);
+        let c = controls(
+            &SpeakerPreset::Music(crate::preset::Ieq::Balanced)
+                .chain()
+                .unwrap(),
+            48_000.0,
+        );
         let get = |n: &str| c.iter().find(|c| c.name == n).unwrap().value;
         assert_eq!(get("side:Gain 1"), 0.5);
         assert_eq!(get("ms_0:b0"), 1.0, "music: widener slots are identity");
@@ -558,7 +582,12 @@ mod tests {
 
     #[test]
     fn switch_fades_out_applies_muted_then_fades_in() {
-        let steps = switch_steps(&SpeakerPreset::Music.chain().unwrap(), 48_000.0);
+        let steps = switch_steps(
+            &SpeakerPreset::Music(crate::preset::Ieq::Balanced)
+                .chain()
+                .unwrap(),
+            48_000.0,
+        );
         let level = |s: &SwitchStep| {
             s.controls
                 .iter()

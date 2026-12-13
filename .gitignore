@@ -20,3 +20,6 @@ linux-migration-backup/
 /packaging/*/xdna-driver/
 /packaging/*/*.pkg.tar.*
 /packaging/*/*.log
+
+# release bundles
+/dist/

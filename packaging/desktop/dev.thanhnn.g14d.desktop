@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=G14 Settings
+GenericName=Laptop settings
+Comment=Performance, GPU, battery, lighting and speaker settings for the ASUS ROG Zephyrus G14
+Exec=/usr/bin/g14d-gui
+Icon=preferences-system
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=asus;rog;g14;fan;battery;speaker;keyboard;
+StartupWMClass=dev.thanhnn.g14d

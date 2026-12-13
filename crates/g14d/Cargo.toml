@@ -7,3 +7,5 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+zbus = "6.6.0"
+g14d-core = { path = "../g14d-core" }

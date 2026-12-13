@@ -4,6 +4,7 @@
 //! ASUS hardware control is NOT here: that belongs to asusctl/asusd.
 
 pub mod biquad;
+pub mod dbus;
 pub mod display;
 pub mod filter_chain;
 pub mod fitted;
@@ -11,4 +12,4 @@ pub mod leveler;
 pub mod measured;
 pub mod preset;
 
-pub use preset::{SpeakerChain, SpeakerPreset};
+pub use preset::{Ieq, Profile, SpeakerChain, SpeakerPreset};

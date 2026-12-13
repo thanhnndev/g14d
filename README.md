@@ -71,13 +71,47 @@ A GUI crate is added once the daemon works (iced is the current candidate; see R
 - [zephyrus-g14-linux-migration](https://github.com/thanhnndev/zephyrus-g14-linux-migration): the Dolby loopback measurements
   (19 profile states) and migration research this project builds on.
 
-## Building
+## Install
+
+Everything installs per user, without root, into `~/.local`. The installer then runs `g14 setup`: it starts the
+`g14d` user service and makes "G14 Speakers" the default sink at your current volume (the speakers go to 100 % and
+the volume control moves after the processing, so nothing gets louder).
+
+**From a release** (downloads the latest bundle and checks its SHA-256):
 
 ```bash
-cargo build --release
+curl -fsSLO https://github.com/thanhnndev/g14d/releases/latest/download/install.sh && bash install.sh
 ```
 
-Requires Rust 1.90 or later. Nothing is installed or enabled yet.
+**Arch / CachyOS package** (builds from git; then run `g14 setup` once as your user):
+
+```bash
+cd packaging/arch && makepkg -si
+```
+
+**From a checkout** (needs Rust 1.90 or later):
+
+```bash
+./install.sh --build
+```
+
+Options: `--no-setup` (files only), `--tray` / `--no-tray` (the tray is enabled when Noctalia is not installed),
+`--force` (speaker processing on another model; the presets are measured on the GA403WM). Needs PipeWire,
+WirePlumber and `pactl`; the settings window and the panel need `asusd` for the ASUS controls.
+
+Remove it again: `~/.local/share/g14d/install.sh --uninstall` restores the previous default sink and volume, stops
+the services and deletes the installed files (your settings in `~/.config/g14d` stay). For the package:
+`g14 setup --undo`, then `sudo pacman -R g14d-git`.
+
+Releases are built by GitHub Actions when a `v*` tag is pushed (`.github/workflows/release.yml`).
+
+## Support
+
+If g14d is useful to you, you can support its development:
+
+- [GitHub Sponsors](https://github.com/sponsors/thanhnndev) (no fee for personal sponsors)
+- [Ko-fi](https://ko-fi.com/thanhnndev)
+- MoMo (Vietnam): **0346542636**
 
 ## License
 

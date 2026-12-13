@@ -684,6 +684,10 @@ Ways to start the face at lock time on noctalia (checked 2026-12-13, noctalia 5.
 | another locker (hyprlock starts PAM at once) | swap the lock screen | loses the noctalia look |
 | virtual keyboard presses Enter | `zwp_virtual_keyboard` into the lock surface | hack; a compositor may refuse input while locked |
 
+Built and measured 2026-12-13 (`src/lockwatch.rs`, setting `lock_screen`, default on): noctalia locked at 16:03:58, a
+key press at 16:04:01 started the face (NPU load 232 ms), match 0.74 in 643 ms, `Unlock`, and noctalia was open at
+16:04:03, with no password typed. Resume from suspend (lid) is wired (`PrepareForSleep(false)`) but not tried yet.
+
 Measured: the user's own process may call `Unlock` on their own session without polkit (logind lets a session's owner
 lock and unlock it), and logind then emits the signal. So the logind path adds no new power: any process of the user can
 already unlock noctalia this way. Only the root service will do it, and only after a live face match for the session's owner.

@@ -207,3 +207,40 @@ memtile join that compiles fine alone; [decoder, mid] builds. The combined build
 
 All 25 cores in one dispatch would need 25 weight streams against 16 shim MM2S channels; that needs weights
 distributed through memtiles or shared shim channels.
+
+## Integration: "G14 Mic" (2026-12-13)
+
+```
+mic (or InputDevice) ──passive capture──▶ filter-chain child of g14d ──▶ "G14 Mic" (Audio/Source)
+                                            └ LADSPA g14d_denoise (crate g14d-mic)
+                                                └ g14d_denoise::rt::Threaded ─ worker ─ NPU (3 dispatches) │ CPU
+```
+
+- **Engine.** `g14d_denoise::dpdf::Dpdfnet` loads the ONNX file (`$XDG_DATA_HOME/g14d/models/dpdfnet2_48khz_hr.onnx`),
+  checks every weight size, and runs a hop on the CPU (vectorized, AVX2+FMA when present: 136 dB vs ORT, ~2 ms/hop)
+  or the NPU (`open_npu`; designs from `$XDG_DATA_HOME/g14d/npu/designs`, keyed by MLIR + kernel sources).
+- **Designs at install time.** `g14d-mic-setup` builds the three designs with aiecc + Peano (about 150 s) and runs one
+  hop. The plugin never compiles: no designs means the CPU.
+- **Real time.** `rt::Threaded`: the audio callback copies samples into lock-free rings and back; the worker runs the
+  model. Added latency = model latency (2400) + HOP + max(quantum, HOP): 70 ms at a 256 quantum, 81 ms at 1024,
+  103 ms at 2048. A hop that is not back in time is replaced by the delayed input (counted as `FallbackCount`); an NPU
+  dispatch error switches to the CPU for good (`LastError` says why).
+- **Plugin.** Mono, 48 kHz (other rates pass through). Controls `Enabled`, `Engine` (0 auto, 1 NPU, 2 CPU), `Strength`
+  (wet/dry). A non-RT thread writes a status file every 100 ms (`$G14D_MIC_STATUS`).
+- **Daemon.** `crates/g14d/src/mic.rs`: config `mic.enabled`, `mic.node_name`, `mic.description`, `mic.plugin`; state
+  `mic.enabled`, `mic.engine`, `mic.strength`, `mic.input_device`. Controls go live with `pw-cli set-param`; a new
+  input device restarts the chain. The default source is not changed.
+
+Checks (VCTK-DEMAND p257_008 played into a private source):
+
+| Path | Result |
+|---|---|
+| Plugin, Enabled = 0 | bit-exact delayed input (200 dB) |
+| Plugin NPU vs plugin CPU through PipeWire | 50.4 dB |
+| DNSMOS OVRL / P.808: unprocessed, offline model, plugin NPU, plugin CPU | 2.20 / 2.75, 2.95 / 3.83, 3.05 / 3.69, 3.02 / 3.69 |
+| Filter-chain process CPU while recording, NPU / CPU engine | 5.6 % / 22 % of one core |
+| Same, nothing recording (passive capture) | 0 % |
+| Late hops in a 5.6 s run, no switching / with engine switches | 2 / 15 (at start and on each switch) |
+
+Open: the worker keeps its NPU context while the chain runs (also when nobody records); it should release it when idle
+so face unlock gets the whole NPU. Battery power is not measured yet.

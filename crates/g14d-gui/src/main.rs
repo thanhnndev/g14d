@@ -8,6 +8,7 @@
 
 mod dbus;
 mod fan;
+mod popover;
 mod ui;
 
 use dbus::{Asus, Buses, FanCurve, Power, Profile, SpeakerState, Write};
@@ -17,6 +18,30 @@ use iced::widget::{
 use iced::{Element, Fill, Length, Size, Subscription, Task, Theme, time, window};
 
 fn main() -> iced::Result {
+    if is_popover() {
+        return iced::application(App::new, App::update, App::view)
+            .title("g14d")
+            .theme(App::theme)
+            .subscription(App::subscription)
+            // The popover draws its own rounded background; the window itself is transparent.
+            .style(|_, _| iced::theme::Style {
+                background_color: iced::Color::TRANSPARENT,
+                text_color: ui::TEXT,
+            })
+            .window(window::Settings {
+                size: Size::new(popover::WIDTH, popover::HEIGHT),
+                resizable: false,
+                decorations: false,
+                transparent: true,
+                platform_specific: window::settings::PlatformSpecific {
+                    application_id: popover::APP_ID.into(),
+                    ..Default::default()
+                },
+                ..window::Settings::default()
+            })
+            .antialiasing(true)
+            .run();
+    }
     iced::application(App::new, App::update, App::view)
         .title("g14d")
         .theme(App::theme)
@@ -25,13 +50,19 @@ fn main() -> iced::Result {
             size: Size::new(1040.0, 740.0),
             min_size: Some(Size::new(820.0, 560.0)),
             platform_specific: window::settings::PlatformSpecific {
-                application_id: "g14d".into(),
+                application_id: SETTINGS_APP_ID.into(),
                 ..Default::default()
             },
             ..window::Settings::default()
         })
         .antialiasing(true)
         .run()
+}
+
+const SETTINGS_APP_ID: &str = "dev.thanhnn.g14d";
+
+fn is_popover() -> bool {
+    std::env::args().any(|a| a == "--popover")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +130,8 @@ enum Message {
     DismissError,
     TakeScreenshot,
     Screenshot(window::Screenshot),
+    OpenSettings,
+    Close,
 }
 
 struct App {
@@ -116,6 +149,7 @@ struct App {
     limits_open: bool,
     error: Option<String>,
     screenshot: Option<std::path::PathBuf>,
+    popover: bool,
 }
 
 impl App {
@@ -143,6 +177,7 @@ impl App {
                 limits_open: false,
                 error: None,
                 screenshot: std::env::var_os("G14D_GUI_SCREENSHOT").map(Into::into),
+                popover: is_popover(),
             },
             Task::perform(dbus::connect(), Message::Connected),
         )
@@ -153,11 +188,25 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        if self.screenshot.is_some() {
+        let shot = if self.screenshot.is_some() {
             time::every(std::time::Duration::from_secs(2)).map(|_| Message::TakeScreenshot)
         } else {
             Subscription::none()
+        };
+        if !self.popover {
+            return shot;
         }
+        // The popover goes away when focus leaves it or on Escape, like a menu.
+        let unfocus = window::events()
+            .filter_map(|(_, e)| matches!(e, window::Event::Unfocused).then_some(Message::Close));
+        let escape = iced::keyboard::listen().filter_map(|e| match e {
+            iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            } => Some(Message::Close),
+            _ => None,
+        });
+        Subscription::batch([shot, unfocus, escape])
     }
 
     fn reload(&self, what: Reload) -> Task<Message> {
@@ -271,6 +320,13 @@ impl App {
             }
             Message::ToggleLimits => self.limits_open = !self.limits_open,
             Message::DismissError => self.error = None,
+            Message::OpenSettings => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).spawn();
+                }
+                return iced::exit();
+            }
+            Message::Close => return iced::exit(),
             Message::TakeScreenshot => {
                 return window::latest()
                     .and_then(window::screenshot)
@@ -301,6 +357,9 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        if self.popover {
+            return self.popover_view();
+        }
         let nav = Column::with_children(
             Page::ALL.map(|p| ui::nav_item(p.name(), p == self.page, Message::Nav(p))),
         )
@@ -657,59 +716,12 @@ impl App {
             }
         };
         let current = s.presets.iter().find(|p| p.0 == s.current);
-        let current_profile = current.map_or("", |p| p.1.as_str());
-        let mut profiles: Vec<&str> = Vec::new();
-        for p in &s.presets {
-            if !profiles.contains(&p.1.as_str()) {
-                profiles.push(&p.1);
-            }
-        }
-        let chips = row(profiles.iter().map(|&prof| {
-            // A profile chip selects that profile's Windows default (listed first).
-            let first = s
-                .presets
-                .iter()
-                .find(|p| p.1 == prof)
-                .map(|p| p.0.clone())
-                .unwrap_or_default();
-            ui::chip(
-                prof.to_string(),
-                prof == current_profile,
-                Message::Write(Write::SpeakerPreset(first), Reload::Speaker),
-            )
-        }))
-        .spacing(6)
-        .wrap();
-
-        let options: Vec<(usize, String)> = s
-            .presets
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.1 == current_profile)
-            .map(|(i, p)| {
-                let opt = p.2.split_once(" · ").map_or("Default", |(_, o)| o);
-                (i, capitalise(opt))
-            })
-            .collect();
-        let selected = s.presets.iter().position(|p| p.0 == s.current);
-        let ids: Vec<String> = s.presets.iter().map(|p| p.0.clone()).collect();
-
         let status = if s.running {
             ui::status(true, "● Running")
         } else {
             ui::status(false, "● Stopped")
         };
-        let mut body = column![chips].spacing(12);
-        if options.len() > 1 {
-            body = body.push(ui::label(if current_profile == "Custom" {
-                "Options"
-            } else {
-                "Intelligent EQ"
-            }));
-            body = body.push(ui::segmented(options, selected, move |i| {
-                Message::Write(Write::SpeakerPreset(ids[i].clone()), Reload::Speaker)
-            }));
-        }
+        let mut body = speaker_controls(s, true);
         body = body.push(ui::note(match current {
             Some(p) => format!("{} · rebuilt from the Windows measurement", p.2),
             None => s.current.clone(),
@@ -725,6 +737,62 @@ impl App {
         );
         column![speakers, mic].spacing(12).into()
     }
+}
+
+/// Speaker profile chips and, for profiles with options (IEQ, Custom toggles), a segmented control.
+fn speaker_controls(s: &SpeakerState, labels: bool) -> Column<'_, Message> {
+    let current = s.presets.iter().find(|p| p.0 == s.current);
+    let current_profile = current.map_or("", |p| p.1.as_str());
+    let mut profiles: Vec<&str> = Vec::new();
+    for p in &s.presets {
+        if !profiles.contains(&p.1.as_str()) {
+            profiles.push(&p.1);
+        }
+    }
+    let chips = row(profiles.iter().map(|&prof| {
+        // A profile chip selects that profile's Windows default (listed first).
+        let first = s
+            .presets
+            .iter()
+            .find(|p| p.1 == prof)
+            .map(|p| p.0.clone())
+            .unwrap_or_default();
+        ui::chip(
+            prof.to_string(),
+            prof == current_profile,
+            Message::Write(Write::SpeakerPreset(first), Reload::Speaker),
+        )
+    }))
+    .spacing(6)
+    .wrap();
+
+    let options: Vec<(usize, String)> = s
+        .presets
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.1 == current_profile)
+        .map(|(i, p)| {
+            let opt = p.2.split_once(" · ").map_or("Default", |(_, o)| o);
+            (i, capitalise(opt))
+        })
+        .collect();
+    let selected = s.presets.iter().position(|p| p.0 == s.current);
+    let ids: Vec<String> = s.presets.iter().map(|p| p.0.clone()).collect();
+
+    let mut body = column![chips].spacing(12);
+    if options.len() > 1 {
+        if labels {
+            body = body.push(ui::label(if current_profile == "Custom" {
+                "Options"
+            } else {
+                "Intelligent EQ"
+            }));
+        }
+        body = body.push(ui::segmented(options, selected, move |i| {
+            Message::Write(Write::SpeakerPreset(ids[i].clone()), Reload::Speaker)
+        }));
+    }
+    body
 }
 
 fn gpu(a: &Asus) -> Element<'_, Message> {

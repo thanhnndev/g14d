@@ -365,6 +365,8 @@ pub async fn load_speaker(conn: Connection) -> Result<SpeakerState, String> {
 pub enum Write {
     ProfileOnAc(Profile),
     ProfileOnBattery(Profile),
+    /// Switch now and remember it for the current power source (`true` = on battery).
+    ProfileNow(Profile, bool),
     ChargeLimit(u8),
     FullChargeOnce,
     Attr(String, i32),
@@ -389,6 +391,16 @@ pub async fn apply(buses: Buses, w: Write) -> Result<(), String> {
         Write::ProfileOnBattery(p) => {
             let px = PlatformProxy::new(sys).await.map_err(err)?;
             px.set_platform_profile_on_battery(p.to_u32()).await
+        }
+        Write::ProfileNow(p, on_battery) => {
+            let px = PlatformProxy::new(sys).await.map_err(err)?;
+            if on_battery {
+                px.set_platform_profile_on_battery(p.to_u32()).await
+            } else {
+                px.set_platform_profile_on_ac(p.to_u32()).await
+            }
+            .map_err(err)?;
+            px.set_platform_profile(p.to_u32()).await
         }
         Write::ChargeLimit(v) => {
             let px = PlatformProxy::new(sys).await.map_err(err)?;

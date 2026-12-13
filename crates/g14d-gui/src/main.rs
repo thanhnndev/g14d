@@ -9,6 +9,7 @@
 //! check against the real face service.
 
 use g14d_gui::dbus;
+mod dashboard;
 mod face_page;
 mod fan;
 mod mic_page;
@@ -25,9 +26,9 @@ use g14d_gui::mic::{self, MicState, MicWrite};
 
 use dbus::{Asus, Buses, FanCurve, Power, Profile, SpeakerState, Write};
 use iced::widget::{
-    Canvas, Column, column, container, pick_list, row, scrollable, slider, space, text, toggler,
+    Canvas, Column, column, container, pick_list, row, slider, space, text, toggler,
 };
-use iced::{Element, Fill, Length, Size, Subscription, Task, Theme, color, time, window};
+use iced::{Element, Fill, Length, Size, Subscription, Task, Theme, time, window};
 
 fn main() -> iced::Result {
     if is_popover() {
@@ -59,8 +60,8 @@ fn main() -> iced::Result {
         .theme(App::theme)
         .subscription(App::subscription)
         .window(window::Settings {
-            size: Size::new(1040.0, 740.0),
-            min_size: Some(Size::new(820.0, 560.0)),
+            size: Size::new(1240.0, 860.0),
+            min_size: Some(Size::new(1040.0, 700.0)),
             platform_specific: window::settings::PlatformSpecific {
                 application_id: SETTINGS_APP_ID.into(),
                 ..Default::default()
@@ -134,7 +135,11 @@ enum Message {
     AsusLoaded(Result<Asus, String>),
     CurvesLoaded(Profile, Result<Vec<FanCurve>, String>),
     SpeakerLoaded(Result<SpeakerState, String>),
+    /// Open the page as a dialog over the dashboard.
     Nav(Page),
+    CloseDialog,
+    /// New temperature, power or fan readings (sent only when what is shown changes).
+    Live(dashboard::Shown),
     Write(Write, Reload),
     Written(Reload, Result<(), String>),
     FanProfile(Profile),
@@ -186,7 +191,9 @@ enum Message {
 }
 
 struct App {
-    page: Page,
+    /// The page open as a dialog over the dashboard.
+    dialog: Option<Page>,
+    live: dashboard::Shown,
     buses: Option<Buses>,
     asus: Option<Asus>,
     speaker: Result<SpeakerState, String>,
@@ -241,14 +248,12 @@ impl App {
             .filter(|v| !v.is_empty());
         (
             Self {
-                page: std::env::var("G14D_GUI_PAGE")
-                    .ok()
-                    .and_then(|n| {
-                        Page::ALL
-                            .into_iter()
-                            .find(|p| p.name().eq_ignore_ascii_case(&n))
-                    })
-                    .unwrap_or(Page::Performance),
+                dialog: std::env::var("G14D_GUI_PAGE").ok().and_then(|n| {
+                    Page::ALL
+                        .into_iter()
+                        .find(|p| p.name().eq_ignore_ascii_case(&n))
+                }),
+                live: dashboard::Shown::default(),
                 buses: None,
                 asus: None,
                 speaker: Err("Connecting…".into()),
@@ -348,9 +353,10 @@ impl App {
             Subscription::none()
         };
         if !self.popover {
-            let levels = if self.page == Page::Microphone
-                && !self.demo
-                && matches!(&self.mic, Some(Ok(m)) if m.enabled || m.monitor)
+            // The microphone card shows a level meter, so levels are read while suppression or the monitor is on.
+            let levels = if !self.demo
+                && matches!(&self.mic, Some(Ok(m))
+                    if m.monitor || m.enabled && m.active_engine.ends_with("dpdfnet2"))
             {
                 time::every(std::time::Duration::from_millis(100)).map(|_| Message::MicLevelsTick)
             } else {
@@ -383,7 +389,19 @@ impl App {
             } else {
                 Subscription::none()
             };
-            return Subscription::batch([shot, levels, job, tick]);
+            let live = Subscription::run(dashboard::updates);
+            let close = if self.dialog.is_some() {
+                iced::keyboard::listen().filter_map(|e| match e {
+                    iced::keyboard::Event::KeyPressed {
+                        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                        ..
+                    } => Some(Message::CloseDialog),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            };
+            return Subscription::batch([shot, levels, job, tick, live, close]);
         }
         // The popover goes away when focus leaves it or on Escape, like a menu.
         let unfocus = window::events()
@@ -472,8 +490,13 @@ impl App {
             }
             Message::CurvesLoaded(_, Err(e)) => self.error = Some(format!("Fan curves: {e}")),
             Message::SpeakerLoaded(r) => self.speaker = r,
+            Message::CloseDialog => self.dialog = None,
+            Message::Live(l) => {
+                self.live = l;
+                self.power = dbus::read_power();
+            }
             Message::Nav(p) => {
-                self.page = p;
+                self.dialog = Some(p);
                 self.power = dbus::read_power();
                 match p {
                     Page::Audio => return self.reload(Reload::Speaker),
@@ -767,72 +790,7 @@ impl App {
         if self.popover {
             return self.popover_view();
         }
-        let nav = Column::with_children(
-            Page::ALL.map(|p| ui::nav_item(p.name(), p == self.page, Message::Nav(p))),
-        )
-        .spacing(2);
-        let sidebar = container(
-            column![
-                ui::big("G14D", 22),
-                ui::label("Zephyrus G14 · GA403WM"),
-                space::vertical().height(18),
-                nav,
-            ]
-            .spacing(4),
-        )
-        .padding([20, 12])
-        .width(200)
-        .height(Fill)
-        .style(|_| container::Style {
-            background: Some(ui::BG.into()),
-            ..container::Style::default()
-        });
-
-        let header = row![
-            ui::title(self.page.name()),
-            space::horizontal(),
-            ui::note(power_text(self.power)),
-        ]
-        .align_y(iced::Center);
-
-        let body: Element<'_, Message> = match (&self.asus, self.page) {
-            (_, Page::Audio) => self.audio(),
-            (_, Page::Microphone) => self.microphone(),
-            (_, Page::FaceUnlock) => self.face_unlock(),
-            (Some(a), Page::Performance) => self.performance(a),
-            (Some(a), Page::Gpu) => gpu(a),
-            (Some(a), Page::Battery) => self.battery(a),
-            (Some(a), Page::Lighting) => self.lighting(a),
-            (Some(a), Page::Display) => display(a),
-            (Some(a), Page::General) => general(a),
-            (None, _) => ui::card(ui::note("Reading asusd…")),
-        };
-
-        let mut content = column![header, body].spacing(16).padding([20, 24]);
-        if let Some(e) = &self.error {
-            content = content.push(ui::card(
-                row![
-                    text(e.as_str()).size(13).color(ui::BAD).width(Fill),
-                    ui::link("Dismiss", Message::DismissError),
-                ]
-                .spacing(12)
-                .align_y(iced::Center),
-            ));
-        }
-
-        let divider = container(space::vertical())
-            .width(1)
-            .height(Fill)
-            .style(|_| container::Style {
-                background: Some(color!(0x1a1b20).into()),
-                ..container::Style::default()
-            });
-        row![
-            sidebar,
-            divider,
-            scrollable(content).width(Fill).height(Fill)
-        ]
-        .into()
+        self.dashboard_view()
     }
 
     fn performance<'a>(&'a self, a: &'a Asus) -> Element<'a, Message> {

@@ -105,6 +105,41 @@ pub fn card<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     plate(content, CARD, LINE, 14.0, [18, 20])
 }
 
+/// Panel that fills the height its row gives it (dashboard rows have a fixed height, so cards line up).
+pub fn panel<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    stack![
+        container(content)
+            .padding([16, 18])
+            .width(Fill)
+            .height(Fill)
+    ]
+    .push_under(
+        Canvas::new(Chamfer {
+            fill: CARD,
+            line: LINE,
+            cut: 14.0,
+        })
+        .width(Fill)
+        .height(Fill),
+    )
+    .width(Fill)
+    .height(Fill)
+    .into()
+}
+
+/// A whole-area button with no look of its own (for tiles that select something).
+pub fn press<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>, msg: M) -> Element<'a, M> {
+    button(content)
+        .padding(0)
+        .width(Fill)
+        .on_press(msg)
+        .style(|_, _| button::Style {
+            text_color: TEXT,
+            ..button::Style::default()
+        })
+        .into()
+}
+
 /// Small raised tile inside a panel; `on` draws it selected (deep red, red edge).
 pub fn tile<'a, M: 'a>(content: impl Into<Element<'a, M>>, on: bool) -> Element<'a, M> {
     if on {
@@ -192,40 +227,6 @@ pub fn chip<'a, M: Clone + 'a>(name: String, on: bool, msg: M) -> Element<'a, M>
         .on_press(msg)
         .style(move |_, status| square(on, status))
         .into()
-}
-
-/// Sidebar navigation item: a red bar and a deep-red wash when selected.
-pub fn nav_item<'a, M: Clone + 'a>(name: &'a str, on: bool, msg: M) -> Element<'a, M> {
-    let bar = container(iced::widget::space::vertical())
-        .width(3)
-        .height(20)
-        .style(move |_| container::Style {
-            background: on.then_some(ACCENT.into()),
-            ..container::Style::default()
-        });
-    button(
-        row![bar, text(name).size(14)]
-            .spacing(12)
-            .align_y(iced::Center),
-    )
-    .width(Fill)
-    .padding([9, 0])
-    .on_press(msg)
-    .style(move |_, status| {
-        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: if on {
-                Some(Background::Color(ACCENT_DEEP))
-            } else if hover {
-                Some(Background::Color(RAISED))
-            } else {
-                None
-            },
-            text_color: if on { TEXT } else { MUTED },
-            ..button::Style::default()
-        }
-    })
-    .into()
 }
 
 /// Quiet text button ("Reset to default", "Details").

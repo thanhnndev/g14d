@@ -22,3 +22,5 @@ iced = { version = "0.14", default-features = false, features = [
 ] }
 # Same version as the daemon and the CLI.
 zbus = "6.6.0"
+# Timer for the sensor stream (already in the tree through iced's smol executor).
+async-io = "2.6.0"

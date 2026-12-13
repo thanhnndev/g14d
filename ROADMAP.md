@@ -363,8 +363,13 @@ Findings on this laptop:
   - stripped release binary size, clean build time, one-line rebuild time; fractional scaling at 125 % and 150 %.
   Downloads needed (rough estimate, ask first): iced ~250–350 crates, ~150–250 MB sources, 1.5–3 GB `target/`;
   Slint similar (more if Skia fetches prebuilt binaries); GPUI Kit ~500–700 crates, ~400–600 MB, 4–8 GB `target/`.
-- ◐ Settings window (`g14d-gui`, ROG look approved 2026-12-13): Performance, GPU, Battery, Lighting, Audio, Display,
-  General, Microphone (engine, striped meters, Listen live), Face unlock. Per-app display rules wait for Phase 3.
+- ◐ Settings window (`g14d-gui`, ROG look approved 2026-12-13): one screen, no side menu (layout A of
+  `docs/mockups/dashboard-brainstorm.html`, chosen 2026-12-13). Live card (CPU temperature gauge from `k10temp`,
+  package power from `amdgpu` PPT, three fans from the `asus` hwmon, read once a second while the window is open),
+  mode card, sound, microphone and face unlock cards, battery / GPU / keyboard / display tiles. The pages
+  (Performance with fan curves and power limits, GPU, Battery, Lighting, Audio, Microphone, Face unlock, Display,
+  General) open as dialogs over the dimmed screen; Esc or a click outside closes them. Per-app display rules wait for
+  Phase 3.
 - ◐ Quick panel: Noctalia plugin `thanhnn/g14d` and an Umbriel popover (`g14d-shell`); the tray (`g14d-tray`) for
   desktops without Noctalia.
 

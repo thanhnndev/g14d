@@ -922,6 +922,7 @@ dependencies = [
 name = "g14d-gui"
 version = "0.0.1"
 dependencies = [
+ "async-io",
  "iced",
  "zbus",
 ]

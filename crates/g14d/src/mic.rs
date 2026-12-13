@@ -297,6 +297,51 @@ impl Drop for Monitor {
     }
 }
 
+/// Why Listen live is refused when the sound would come out of the built-in speakers: the mic picks the speakers up,
+/// so the user hears an echo (the processing delay) and it can howl.
+pub const SPEAKER_ECHO: &str =
+    "Listen live needs headphones: through the built-in speakers the mic hears itself (echo)";
+
+/// True if `target` (a sink's node name, empty for the default output) plays on the laptop's built-in speakers:
+/// the sink, or for the g14d speaker chain the ALSA sink behind it, has its speaker port active.
+pub fn plays_on_speakers(target: &str) -> bool {
+    let target = if target.is_empty() {
+        match Command::new("pactl").arg("get-default-sink").output() {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            _ => return false,
+        }
+    } else {
+        target.to_string()
+    };
+    match Command::new("pactl").args(["list", "sinks"]).output() {
+        Ok(o) if o.status.success() => {
+            speaker_port_active(&String::from_utf8_lossy(&o.stdout), &target)
+        }
+        _ => false,
+    }
+}
+
+/// `pactl list sinks` text: does `target` end on a sink whose active port is a speaker port?
+fn speaker_port_active(list: &str, target: &str) -> bool {
+    let through_chain = target.starts_with("g14d.speaker");
+    let mut name = "";
+    for line in list.lines().map(str::trim) {
+        if let Some(n) = line.strip_prefix("Name: ") {
+            name = n;
+        } else if let Some(port) = line.strip_prefix("Active Port: ") {
+            let ours = if through_chain {
+                name.starts_with("alsa_output.")
+            } else {
+                name == target
+            };
+            if ours && port.contains("speaker") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Where the model and the NPU designs are (same rules as g14d_denoise::rt::Config::default_paths).
 fn data_paths() -> (PathBuf, PathBuf) {
     let data = std::env::var_os("XDG_DATA_HOME")
@@ -349,6 +394,14 @@ impl Mic {
         let running = self.chain.is_some();
         if !self.monitor_on || !running {
             self.monitor = None;
+            return;
+        }
+        if plays_on_speakers(&self.settings.monitor_target) {
+            if self.monitor.take().is_some() {
+                eprintln!("g14d: monitor stopped: the output is now the built-in speakers");
+            }
+            self.monitor_on = false;
+            self.last_error = SPEAKER_ECHO.into();
             return;
         }
         if let Some(m) = &mut self.monitor
@@ -568,8 +621,8 @@ impl MicIface {
         Ok(())
     }
 
-    /// Play G14 Mic to the default output, to hear yourself (as apps get you). Off at every daemon start; use
-    /// headphones (through the speakers the mic picks itself up).
+    /// Play G14 Mic to the default output, to hear yourself (as apps get you). Off at every daemon start. Refused,
+    /// and switched off within 2 s, when the output is the built-in speakers (the mic would pick itself up).
     #[zbus(property)]
     fn monitor(&self) -> bool {
         self.lock().monitor_on
@@ -581,7 +634,9 @@ impl MicIface {
         m.monitor_on = v;
         m.ensure_monitor();
         if v && m.monitor.is_none() {
-            let e = if m.chain.is_none() {
+            let e = if m.last_error == SPEAKER_ECHO {
+                m.last_error.clone()
+            } else if m.chain.is_none() {
                 "G14 Mic is not running".to_string()
             } else {
                 m.last_error.clone()
@@ -647,6 +702,20 @@ impl MicIface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SINKS: &str = "Sink #50\n\tName: alsa_output.pci-0000_65_00.6.analog-stereo\n\tActive Port: analog-output-speaker\n\nSink #90\n\tName: g14d.speaker.input\n\nSink #95\n\tName: bluez_output.AA_BB.1\n\tActive Port: headset-output\n";
+
+    #[test]
+    fn listen_live_refused_on_the_built_in_speakers() {
+        assert!(speaker_port_active(SINKS, "g14d.speaker.input"));
+        assert!(speaker_port_active(
+            SINKS,
+            "alsa_output.pci-0000_65_00.6.analog-stereo"
+        ));
+        assert!(!speaker_port_active(SINKS, "bluez_output.AA_BB.1"));
+        let phones = SINKS.replace("analog-output-speaker", "analog-output-headphones");
+        assert!(!speaker_port_active(&phones, "g14d.speaker.input"));
+    }
 
     fn settings() -> MicSettings {
         MicSettings::from_map(&config::parse("mic.plugin = /p/libg14d_mic.so").unwrap()).unwrap()

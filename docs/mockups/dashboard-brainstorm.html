@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<!-- Brainstorm (2026-12-13): g14d settings window without the left sidebar. Three layouts, ROG look as approved
+     (rog-control-macos style). Sample values, no real data. -->
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>g14d · brainstorm: bỏ sidebar</title>
+<style>
+  :root {
+    --bg: #0e0f12; --panel: #1b1c20; --panel2: #23242a; --line: #2e3037;
+    --text: #eceef2; --dim: #9a9ca5; --faint: #5c5f68;
+    --red: #e0383e; --red-deep: #3a1418; --red-mid: #9e2a30; --ok: #4cc26a; --warn: #f0b03a;
+    --cut: 14px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #08090b; color: var(--text); font: 15px/1.35 "Noto Sans", "Nimbus Sans", sans-serif; padding: 36px; }
+  h2.c { font: 800 30px/1 "Nimbus Sans", sans-serif; letter-spacing: .04em; margin: 54px 0 8px; }
+  h2.c span { color: var(--red); margin-right: 10px; }
+  p.n { color: var(--dim); max-width: 1100px; margin: 6px 0; font-size: 15.5px; }
+  p.n b { color: var(--text); }
+  ul.n { color: var(--dim); margin: 8px 0 18px 22px; max-width: 1100px; }
+  ul.n li { margin: 3px 0; }
+  .pro { color: var(--ok); } .con { color: var(--warn); }
+  .intro { max-width: 1100px; color: var(--dim); }
+  .intro h1 { font: 800 34px/1 "Nimbus Sans", sans-serif; color: var(--text); margin-bottom: 12px; letter-spacing: .03em; }
+
+  .win { background: var(--bg); border: 1px solid #22242a; width: 1440px; padding: 18px 22px 22px; margin-top: 14px; }
+  .ch { --b: var(--line); --f: var(--panel); background: var(--b); padding: 1px;
+        clip-path: polygon(0 0, calc(100% - var(--cut)) 0, 100% var(--cut), 100% 100%, 0 100%); }
+  .ch > .in { background: var(--f); height: 100%; padding: 16px 18px;
+        clip-path: polygon(0 0, calc(100% - var(--cut) + 0.5px) 0, 100% calc(var(--cut) - 0.5px), 100% 100%, 0 100%); }
+  .ch.on { --b: var(--red); --f: #2a1417; }
+  .cap { font: 700 12px/1 "Nimbus Sans", sans-serif; letter-spacing: .22em; text-transform: uppercase; color: var(--dim); white-space: nowrap; }
+  .big { font: 800 58px/0.9 "Nimbus Sans", sans-serif; letter-spacing: -.02em; }
+  .big small { font-size: 22px; color: var(--dim); margin-left: 4px; letter-spacing: 0; }
+  .num { font: 700 20px/1 "Nimbus Sans", sans-serif; white-space: nowrap; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .sp { flex: 1; }
+  .dim { color: var(--dim); } .faint { color: var(--faint); font-size: 13px; }
+  .col { display: flex; flex-direction: column; gap: 10px; }
+
+  .top { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .brand { font: 800 25px/1 "Nimbus Sans", sans-serif; letter-spacing: .08em; }
+  .model { margin-left: 12px; }
+  .chip { display: flex; align-items: center; gap: 8px; padding: 7px 13px; background: var(--panel); font-size: 13.5px; color: var(--dim); white-space: nowrap;
+          clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 0 100%); }
+  .chip i { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+  .chip b { color: var(--text); font-weight: 600; }
+
+  .stripes { display: flex; gap: 4px; }
+  .stripes s { flex: 1; height: 10px; background: #2b2d33; transform: skewX(-24deg); }
+  .stripes s.f { background: var(--red); }
+  .seg { display: flex; gap: 4px; }
+  .seg span { flex: 1; text-align: center; padding: 8px 6px; background: var(--panel2); font-size: 14px; color: var(--dim); white-space: nowrap;
+              clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 0 100%); }
+  .seg span.on { background: var(--red); color: #fff; font-weight: 700; }
+  .seg.fit span { flex: 0 0 auto; padding: 8px 14px; }
+  .tog { width: 40px; height: 22px; border-radius: 11px; background: #3a3c43; position: relative; flex: 0 0 auto; }
+  .tog::after { content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: #c9cbd1; }
+  .tog.on { background: var(--red); } .tog.on::after { left: 21px; background: #fff; }
+  .link { font-size: 13.5px; color: var(--dim); background: var(--panel2); padding: 6px 10px; white-space: nowrap; }
+  .gauge { width: 150px; height: 150px; border-radius: 50%; position: relative; flex: 0 0 auto;
+           background: conic-gradient(from 225deg, var(--red) 0 200deg, #2b2d33 200deg 270deg, transparent 270deg); }
+  .gauge::before { content: ""; position: absolute; inset: 12px; border-radius: 50%; background: var(--panel); }
+  .gauge div { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  .mode { display: flex; align-items: center; gap: 12px; padding: 11px 12px; background: var(--panel2); }
+  .mode.on { background: #2a1417; box-shadow: inset 0 0 0 1px var(--red); }
+  .mode b { font: 700 17px/1 "Nimbus Sans", sans-serif; }
+  .ico { width: 26px; height: 26px; background: #2e3037; flex: 0 0 auto; }
+  .mode.on .ico { background: var(--red); }
+  .lvl { display: flex; gap: 3px; } .lvl s { width: 9px; height: 5px; background: #3a3c43; transform: skewX(-24deg); }
+  .lvl s.f { background: var(--red); }
+  .face { width: 74px; height: 92px; flex: 0 0 auto;
+          background: radial-gradient(ellipse 22px 30px at 50% 42%, #cfcfcf 0, #7a7a7a 50%, #262626 80%, transparent 81%), linear-gradient(#1f1f1f, #121212); }
+
+  /* A */
+  .gA1 { display: grid; grid-template-columns: 1fr 360px; gap: 12px; }
+  .gA2 { display: grid; grid-template-columns: 1.35fr 1fr 1fr; gap: 12px; margin-top: 12px; }
+  .gA3 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 12px; }
+
+  /* B */
+  .tabs { display: flex; gap: 2px; margin: 0 0 14px; border-bottom: 1px solid #22242a; }
+  .tabs span { padding: 12px 22px; font: 700 14px/1 "Nimbus Sans", sans-serif; letter-spacing: .18em; text-transform: uppercase; color: var(--dim); }
+  .tabs span.on { color: var(--text); box-shadow: inset 0 -3px var(--red); background: linear-gradient(0deg, var(--red-deep), transparent); }
+  .gB { display: grid; grid-template-columns: 1.3fr 1fr; gap: 12px; }
+
+  /* C */
+  .gC { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .tile .in { min-height: 150px; display: flex; flex-direction: column; gap: 10px; }
+  .wrapC { position: relative; }
+  .dimmer { position: absolute; inset: 0; background: rgba(5,6,8,.72); }
+  .sheet { position: absolute; left: 230px; right: 230px; top: 70px; }
+  .sheet .in { padding: 22px 24px; }
+</style>
+</head>
+<body>
+
+<div class="intro">
+  <h1>Bỏ sidebar trái: 3 hướng bố cục</h1>
+  <p>Cả 3 hướng đều giữ giao diện ROG đã duyệt: nền gần đen, một màu đỏ, panel cắt góc, số to, nhãn chữ in hoa giãn cách, thanh vạch xiên kiểu Slash.</p>
+  <p>Lấy từ rog-control-macos:</p>
+  <ul class="n">
+    <li><b>Một màn hình, không menu bên.</b> Việc dùng hằng ngày thì bấm luôn tại chỗ.</li>
+    <li><b>Việc chỉ cài một lần mở thành hộp thoại</b> nổi trên nền làm mờ (fan curve, giới hạn công suất, Slash, đăng ký khuôn mặt, quy tắc màu theo app).</li>
+    <li><b>Đỏ nghĩa là đang chọn.</b> Lỗi và cảnh báo dùng màu hổ phách.</li>
+  </ul>
+  <p>Khác với bản macOS: g14d có thêm ba phần riêng của Linux là Âm thanh (19 preset), Mic NPU và Face unlock, nên lưới chia khác.</p>
+</div>
+
+<!-- ============ A ============ -->
+<h2 class="c"><span>A</span>Dashboard một màn hình (giống ROG Control macOS)</h2>
+<p class="n">Mọi thứ nằm trên một màn hình. Hàng trên là số liệu đang chạy và chế độ hiệu năng. Hàng giữa là ba phần riêng của g14d. Hàng dưới là bốn ô nhỏ, mỗi ô có sẵn nút chỉnh hay dùng nhất; phần chi tiết mở thành hộp thoại.</p>
+<ul class="n">
+  <li class="pro">+ Nhìn một lần là thấy hết trạng thái máy, không phải chuyển trang. Giống app macOS bạn đã làm.</li>
+  <li class="pro">+ Không còn cảm giác "CRUD": không có danh sách menu, không có trang form.</li>
+  <li class="con">− Màn hình dày đặc. Mỗi phần phải chọn kỹ cái gì ra ngoài, cái gì vào hộp thoại.</li>
+</ul>
+<div class="win">
+  <div class="top">
+    <span class="brand">G14D</span><span class="cap model">Zephyrus G14 · GA403WM</span><span class="sp"></span>
+    <span class="chip"><i></i>asusd</span><span class="chip"><i></i>NPU</span><span class="chip"><b>On charger</b></span><span class="chip">⚙</span>
+  </div>
+
+  <div class="gA1">
+    <div class="ch"><div class="in row" style="gap:26px">
+      <div class="gauge"><div><span class="big">71<small>°C</small></span><span class="cap" style="margin-top:6px">CPU</span></div></div>
+      <div class="col" style="flex:1;gap:14px">
+        <div class="row"><span class="cap">CPU fan</span><span class="sp"></span><span class="num">3900</span><span class="faint">rpm</span></div>
+        <div class="stripes"><s class=f></s><s class=f></s><s class=f></s><s class=f></s><s class=f></s><s class=f></s><s class=f></s><s class=f></s><s class=f></s><s class=f></s><s class=f></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s></div>
+        <div class="row"><span class="cap">GPU fan</span><span class="sp"></span><span class="num">0</span><span class="faint">rpm</span></div>
+        <div class="stripes"><s></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s></div>
+        <div class="row" style="gap:36px;margin-top:4px">
+          <div class="col" style="gap:6px"><span class="cap">Package</span><span class="num">23 W</span></div>
+          <div class="col" style="gap:6px"><span class="cap">GPU</span><span class="num">Integrated</span></div>
+          <div class="col" style="gap:6px"><span class="cap">Battery</span><span class="num">84 %</span></div>
+          <div class="col" style="gap:6px"><span class="cap">NPU</span><span class="num">Mic · 6 %</span></div>
+        </div>
+      </div>
+    </div></div>
+    <div class="ch"><div class="in col">
+      <span class="cap">Mode</span>
+      <div class="mode"><span class="ico"></span><b>Quiet</b><span class="sp"></span><span class="lvl"><s class=f></s><s></s><s></s></span></div>
+      <div class="mode on"><span class="ico"></span><b>Balanced</b><span class="sp"></span><span class="lvl"><s class=f></s><s class=f></s><s></s></span></div>
+      <div class="mode"><span class="ico"></span><b>Performance</b><span class="sp"></span><span class="lvl"><s class=f></s><s class=f></s><s class=f></s></span></div>
+      <div class="row" style="margin-top:4px"><span class="dim">On battery</span><span class="sp"></span><span class="link">Quiet ⌄</span></div>
+    </div></div>
+  </div>
+
+  <div class="gA2">
+    <div class="ch"><div class="in col">
+      <div class="row"><span class="cap">Sound</span><span class="sp"></span><span class="faint">G14 Speakers · 52 %</span></div>
+      <div class="seg"><span>Off</span><span class="on">Dynamic</span><span>Game</span><span>Movie</span><span>Music</span><span>Voice</span><span>Custom</span></div>
+      <div class="row"><span class="dim">Intelligent EQ</span><span class="sp"></span>
+        <div class="seg fit"><span>Detailed</span><span class="on">Balanced</span><span>Warm</span><span>Off</span></div></div>
+      <div class="faint">Dynamic has no EQ choice; Game, Movie, Music do.</div>
+    </div></div>
+    <div class="ch"><div class="in col">
+      <div class="row"><span class="cap">Microphone</span><span class="sp"></span><span class="tog on"></span></div>
+      <div class="row"><span class="num">Noise suppression</span></div>
+      <div class="faint">DPDFNet2 on the NPU · 80 ms · apps record from G14 Mic</div>
+      <div class="stripes" style="margin-top:4px"><s class=f></s><s class=f></s><s class=f></s><s class=f></s><s class=f></s><s></s><s></s><s></s><s></s><s></s><s></s><s></s></div>
+      <div class="row"><span class="faint">−32 dBFS</span><span class="sp"></span><span class="link">Listen live</span></div>
+    </div></div>
+    <div class="ch"><div class="in row" style="gap:14px;align-items:flex-start">
+      <div class="face"></div>
+      <div class="col" style="flex:1;gap:8px">
+        <span class="cap">Face unlock</span>
+        <span class="num" style="color:var(--ok)">Ready</span>
+        <span class="faint">Last: sudo · 0.71 · 0.4 s ago</span>
+        <div class="row" style="gap:6px;flex-wrap:wrap"><span class="link">Login ✓</span><span class="link">Lock ✓</span><span class="link">sudo ✓</span></div>
+      </div>
+    </div></div>
+  </div>
+
+  <div class="gA3">
+    <div class="ch"><div class="in col">
+      <div class="row"><span class="cap">Battery</span><span class="sp"></span><span class="faint">Holding at 80 %</span></div>
+      <div class="seg"><span>60%</span><span class="on">80%</span><span>100%</span></div>
+    </div></div>
+    <div class="ch"><div class="in col">
+      <div class="row"><span class="cap">GPU</span><span class="sp"></span><span class="faint">RTX off</span></div>
+      <div class="seg"><span class="on">Integrated</span><span>Hybrid</span><span>Ultimate</span></div>
+    </div></div>
+    <div class="ch"><div class="in col">
+      <div class="row"><span class="cap">Keyboard</span><span class="sp"></span><span class="faint">Slash: Flux</span></div>
+      <div class="seg"><span>Off</span><span>Low</span><span class="on">Med</span><span>High</span></div>
+    </div></div>
+    <div class="ch"><div class="in col">
+      <div class="row"><span class="cap">Display</span><span class="sp"></span><span class="faint">3 app rules</span></div>
+      <div class="row"><span class="num">Native</span><span class="sp"></span><span class="link">Rules ›</span></div>
+    </div></div>
+  </div>
+</div>
+
+<!-- ============ B ============ -->
+<h2 class="c"><span>B</span>Tab ngang trên đầu, mỗi tab là một dashboard</h2>
+<p class="n">Bỏ sidebar nhưng vẫn chia nhóm: 4 tab nằm ngang là <b>Performance · Sound · Security · Display</b>. Mỗi tab là một dashboard theo kiểu A nhưng thoáng hơn.</p>
+<ul class="n">
+  <li class="pro">+ Mỗi tab có chỗ cho đồ thị, đường cong EQ, camera xem trực tiếp. Thêm tính năng sau này cũng không bị chật.</li>
+  <li class="con">− Vẫn phải bấm chuyển tab mới thấy phần khác, nhẹ hơn sidebar nhưng vẫn là "trang".</li>
+</ul>
+<div class="win">
+  <div class="top">
+    <span class="brand">G14D</span><span class="cap model">Zephyrus G14 · GA403WM</span><span class="sp"></span>
+    <span class="chip"><i></i>asusd</span><span class="chip"><b>On charger</b></span>
+  </div>
+  <div class="tabs"><span>Performance</span><span class="on">Sound</span><span>Security</span><span>Display</span></div>
+  <div class="gB">
+    <div class="ch"><div class="in col">
+      <span class="cap">Sound profile</span>
+      <div class="seg"><span>Off</span><span class="on">Dynamic</span><span>Game</span><span>Movie</span><span>Music</span><span>Voice</span><span>Custom</span></div>
+      <svg viewBox="0 0 700 170" style="width:100%;height:170px;margin-top:6px">
+        <g stroke="#26282e"><line x1="0" y1="40" x2="700" y2="40"/><line x1="0" y1="85" x2="700" y2="85"/><line x1="0" y1="130" x2="700" y2="130"/></g>
+        <path d="M0 120 C60 118 90 70 160 66 S260 92 330 88 S430 60 480 70 S590 110 700 96" fill="none" stroke="#e0383e" stroke-width="3"/>
+        <path d="M0 120 C60 118 90 70 160 66 S260 92 330 88 S430 60 480 70 S590 110 700 96 V170 H0 Z" fill="#e0383e" opacity=".12"/>
+      </svg>
+      <div class="row faint"><span>20 Hz</span><span class="sp"></span><span>1 kHz</span><span class="sp"></span><span>20 kHz</span></div>
+    </div></div>
+    <div class="col" style="gap:12px">
+      <div class="ch"><div class="in col">
+        <span class="cap">Output</span>
+        <div class="seg"><span class="on">G14 Speakers</span><span>Built-in, direct</span></div>
+      </div></div>
+      <div class="ch"><div class="in col">
+        <div class="row"><span class="cap">Microphone</span><span class="sp"></span><span class="tog on"></span></div>
+        <div class="faint">Noise suppression on the NPU · 80 ms</div>
+        <div class="stripes"><s class=f></s><s class=f></s><s class=f></s><s class=f></s><s></s><s></s><s></s><s></s><s></s><s></s></div>
+      </div></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ C ============ -->
+<h2 class="c"><span>C</span>Lưới ô kiểu Control Center, bấm vào ô thì phóng to</h2>
+<p class="n">Màn hình chính chỉ có 8 ô như nhau, mỗi ô một con số và một nút bấm nhanh. Bấm vào ô thì phần chi tiết mở thành tấm lớn nổi trên nền làm mờ; Esc hoặc bấm ra ngoài để đóng.</p>
+<ul class="n">
+  <li class="pro">+ Gọn và nhất quán nhất, giống bảng điều khiển của máy chơi game. Cửa sổ có thể nhỏ.</li>
+  <li class="con">− Muốn chỉnh gì sâu cũng phải mở tấm lớn. Lúc tấm lớn mở thì không thấy được hai phần cùng lúc.</li>
+</ul>
+<div class="win wrapC">
+  <div class="top">
+    <span class="brand">G14D</span><span class="cap model">Zephyrus G14 · GA403WM</span><span class="sp"></span>
+    <span class="chip"><i></i>asusd</span><span class="chip"><b>On charger</b></span>
+  </div>
+  <div class="gC">
+    <div class="ch tile"><div class="in"><span class="cap">CPU</span><span class="big">71<small>°C</small></span><span class="faint">23 W · fan 3900</span></div></div>
+    <div class="ch tile on"><div class="in"><span class="cap">Mode</span><span class="num">Balanced</span><div class="seg"><span>Q</span><span class="on">B</span><span>P</span></div></div></div>
+    <div class="ch tile"><div class="in"><span class="cap">Sound</span><span class="num">Dynamic</span><span class="faint">G14 Speakers · 52 %</span></div></div>
+    <div class="ch tile"><div class="in"><span class="cap">Mic</span><span class="num">Clean · NPU</span><div class="stripes"><s class=f></s><s class=f></s><s class=f></s><s></s><s></s><s></s><s></s><s></s></div></div></div>
+    <div class="ch tile"><div class="in"><span class="cap">Face unlock</span><span class="num" style="color:var(--ok)">Ready</span><span class="faint">Last 0.71</span></div></div>
+    <div class="ch tile"><div class="in"><span class="cap">Battery</span><span class="big">84<small>%</small></span><span class="faint">Limit 80 %</span></div></div>
+    <div class="ch tile"><div class="in"><span class="cap">GPU</span><span class="num">Integrated</span><span class="faint">RTX off</span></div></div>
+    <div class="ch tile"><div class="in"><span class="cap">Lighting</span><span class="num">Med</span><span class="faint">Slash Flux</span></div></div>
+  </div>
+  <div class="dimmer"></div>
+  <div class="ch sheet"><div class="in col" style="gap:14px">
+    <div class="row"><span class="cap">Sound</span><span class="sp"></span><span class="link">Esc ✕</span></div>
+    <div class="seg"><span>Off</span><span class="on">Dynamic</span><span>Game</span><span>Movie</span><span>Music</span><span>Voice</span><span>Custom</span></div>
+    <div class="row"><span class="dim">Intelligent EQ</span><span class="sp"></span><div class="seg fit"><span>Detailed</span><span class="on">Balanced</span><span>Warm</span><span>Off</span></div></div>
+    <div class="faint">… EQ curve, output, volume leveler for Custom</div>
+  </div></div>
+</div>
+
+<h2 class="c"><span>→</span>Đề xuất</h2>
+<p class="n"><b>Chọn A, phần cài đặt sâu thì mở thành hộp thoại như C.</b> Lý do:</p>
+<ul class="n">
+  <li>A giống app macOS bạn đã làm và đã thấy dùng ổn.</li>
+  <li>Thứ hay đổi (mode, preset âm thanh, bật/tắt lọc ồn, giới hạn sạc, đèn bàn phím) bấm được ngay, không phải chuyển trang.</li>
+  <li>Thứ cài một lần thì mở hộp thoại: fan curve, giới hạn công suất, đăng ký khuôn mặt, quy tắc ICC, hiệu ứng Slash, cài đặt chung.</li>
+</ul>
+<p class="n">Popover trên thanh bar (phiên shell đang làm) sẽ là bản thu nhỏ của hàng trên A, giống popover macOS.</p>
+
+</body>
+</html>

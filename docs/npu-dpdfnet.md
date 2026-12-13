@@ -105,3 +105,8 @@ blob, builds the xclbin through `Toolchain`, and runs one dispatch per hop throu
 The state stays on the core between dispatches (only a reset flag on step 0). **Rounding mode matters**: the core's
 default f32 → bf16 conversion is not round-to-nearest-even; without `aie::set_rounding(conv_even)` the same kernel was
 5e-3 off the reference. (The DTLN design does not set it either: a likely part of its 48 dB gap to ORT.)
+
+Library rules agreed with the coordinator (2026-12-13): every bf16 kernel sets `conv_even` rounding on entry;
+`ops::build` for chained designs passes `--expand-load-pdis --reconfig-teardown` by default (via
+`Toolchain::build_full_elf_with`; SFace 6.96 → 4.67 ms, bit-exact). To do when DTLN is next touched: rerun it with
+`conv_even` and report whether its 48.4 dB gap to ORT closes.

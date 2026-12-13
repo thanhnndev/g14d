@@ -11,7 +11,7 @@ Last reviewed 2026-12-12.
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine | D-Bus name, config location | — |
-| NPU bring-up | `xrt-smi validate` passes; **Rust drives the NPU via XRT** (no-op p50 58–67 µs back to back, ~0.2 ms / p99 ≤ 0.8 ms paced per audio hop; AMD's 53.6 MB sanity net bit-exact in 15–16 ms) ([Rust route](docs/npu-rust.md)) | Compile our own model for the NPU (IRON/mlir-aie + Peano), DTLN first | mlir-aie + Peano wheels (~400 MB, ask first) |
+| NPU bring-up | `xrt-smi validate` passes; **Rust drives the NPU via XRT** (no-op p50 58–67 µs back to back, ~0.2 ms / p99 ≤ 0.8 ms paced per audio hop; AMD's 53.6 MB sanity net bit-exact in 15–16 ms); own IRON kernels from Rust incl. a DTLN LSTM step ([Rust route](docs/npu-rust.md)) | Whole DTLN in one NPU dispatch, battery power vs CPU | — |
 | Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN; DNSMOS scorer ([plan](docs/mic-benchmark.md)) | Quality numbers on the user's own recordings (DNSMOS + listening) | User's recordings; DFN3 / VCTK-DEMAND / PESQ downloads (ask first); NPU column parked until ONNX runs on the NPU |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`) | Listen on the real speakers, install path, daemon | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
@@ -65,8 +65,9 @@ variants become an extra column. Design, first numbers and download questions: [
 - ☑ Measure per-dispatch latency (p50 / p99) from Rust: no-op back to back 58–67 / 95–121 µs; paced one per 8–16 ms (the
   audio case) ~0.2 ms / 0.4–0.8 ms, max up to ~10 ms. So an NPU denoiser runs one hop behind on a worker with a CPU
   fallback. NPU `--pmode performance` not tried yet (needs root).
-- ☐ Compile our own model to xclbin + instructions with mlir-aie / IRON + Peano (no Vitis; upstream supports non-Ubuntu with
-  the in-tree driver) and run it from the Rust shim: IRON `matrix_vector` first, then DTLN. Needs wheel downloads (ask).
+- ◐ Compile our own model with mlir-aie / IRON + Peano (no Vitis; installed user-local 2026-12-13) and run it from Rust:
+  ☑ IRON `matrix_vector` (exact 1000/1000); ☑ DTLN's first LSTM step, gate mat-vec bf16 on the NPU, h within 0.024 of
+  f32 over 1000 steps, whole step p50 ~180 µs / p99 ≤ 0.7 ms at one per 8 ms; ☐ whole DTLN in one dispatch, battery power.
 
 ### 1b. Candidates
 

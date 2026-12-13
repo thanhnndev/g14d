@@ -45,26 +45,42 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
         s
     };
     let i0b = i0(beta);
+    let tap = |d: f64| -> f64 {
+        let u = d / hw;
+        if u.abs() >= 1.0 {
+            return 0.0;
+        }
+        let s = if d.abs() < 1e-12 { 1.0 } else { (PI * fc * d).sin() / (PI * fc * d) };
+        fc * s * i0(beta * (1.0 - u * u).sqrt()) / i0b
+    };
     let n_out = (x.len() as f64 * r).floor() as usize;
     let mut y = Vec::with_capacity(n_out);
-    for n in 0..n_out {
-        let t = n as f64 / r;
-        let k0 = (t - hw).ceil().max(0.0) as usize;
-        let k1 = ((t + hw).floor() as usize).min(x.len().saturating_sub(1));
+    // Output n sits at input time t = n * down / up: integer part i, phase (n * down) % up. The taps of each
+    // phase are computed once (same formula as per sample).
+    let g = {
+        let (mut a, mut b) = (from as u64, to as u64);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let (up, down) = (to as u64 / g, from as u64 / g);
+    let kw = hw.ceil() as i64 + 1;
+    let table: Vec<Vec<f64>> = (0..up)
+        .map(|p| {
+            let frac = p as f64 / up as f64;
+            (-kw..=kw).map(|j| tap(frac - j as f64)).collect()
+        })
+        .collect();
+    for n in 0..n_out as u64 {
+        let (i, p) = ((n * down / up) as i64, (n * down % up) as usize);
+        let row = &table[p];
         let mut acc = 0.0;
-        for k in k0..=k1 {
-            let d = t - k as f64;
-            let u = d / hw;
-            if u.abs() >= 1.0 {
-                continue;
+        for (jj, c) in row.iter().enumerate() {
+            let k = i + jj as i64 - kw;
+            if k >= 0 && (k as usize) < x.len() && *c != 0.0 {
+                acc += x[k as usize] as f64 * c;
             }
-            let s = if d.abs() < 1e-12 {
-                1.0
-            } else {
-                (PI * fc * d).sin() / (PI * fc * d)
-            };
-            let w = i0(beta * (1.0 - u * u).sqrt()) / i0b;
-            acc += x[k] as f64 * fc * s * w;
         }
         y.push(acc as f32);
     }
@@ -72,7 +88,7 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
 }
 
 /// In-place iterative radix-2 FFT on (re, im).
-fn fft(re: &mut [f64], im: &mut [f64]) {
+pub fn fft(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
     let mut j = 0;
     for i in 1..n {

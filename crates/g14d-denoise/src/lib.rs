@@ -1,5 +1,16 @@
-//! Microphone noise-suppression backends. The engine is chosen from the
-//! benchmark in `bench/mic`, not up front. NPU (XDNA2) is evaluated first.
+//! Microphone noise-suppression backends. The engine was chosen from the benchmark in `bench/mic`: DPDFNet2, on the
+//! XDNA2 NPU (feature `npu`) with the same model on the CPU as the fallback.
+
+// Numeric code: index loops mirror the model's layout; fixed chunk sizes are the point.
+#![allow(clippy::needless_range_loop, clippy::manual_range_contains, clippy::chunks_exact_to_as_chunks, clippy::type_complexity)]
+
+pub mod dpdf;
+pub mod onnx;
+pub mod rt;
+
+/// The native NPU build tools (mlir-aie `aiecc` + Peano), for building designs at install time.
+#[cfg(feature = "npu")]
+pub use g14d_npu::toolchain::Toolchain as NpuToolchain;
 
 /// A streaming denoiser. `process` is called from a real-time thread and must
 /// never block or allocate.

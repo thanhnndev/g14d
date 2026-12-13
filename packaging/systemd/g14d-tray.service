@@ -1,0 +1,15 @@
+# Tray icon (StatusNotifierItem) for desktops without the Noctalia panel. `g14 setup` enables it when Noctalia is not
+# installed; enable by hand with: systemctl --user enable --now g14d-tray
+[Unit]
+Description=g14d tray icon
+Documentation=https://github.com/thanhnndev/g14d
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/g14d-tray
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

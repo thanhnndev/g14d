@@ -1,10 +1,30 @@
 //! `g14d-bench-mic`: offline benchmark of microphone noise-suppression engines.
 //! See docs/mic-benchmark.md for the design and what each number means.
 #![allow(clippy::chunks_exact_to_as_chunks)]
+mod dfn;
+mod dnsmos;
+// Shared with bench/npu: an ONNX weight reader, DTLN on the CPU (f32 reference) and on the NPU (via g14d-npu).
+mod dsp;
+#[path = "../../npu/src/dtln.rs"]
+#[allow(dead_code)]
+mod dtln;
 mod engines;
 mod metrics;
+mod onnx;
+mod onnx_engines;
+#[path = "../../npu/src/onnx_pb.rs"]
+#[allow(dead_code)]
+mod onnx_pb;
+/// The DPDFNet2 model and its NPU designs live in the shipping crate.
+mod dpdf {
+    pub use g14d_denoise::dpdf::model::*;
+}
+#[path = "../../npu/src/onnx_run.rs"]
+#[allow(dead_code)]
+mod onnx_run;
 mod signals;
 mod wav;
+
 
 use engines::{FRAME, NAMES, RATE, make, run_all};
 use std::{path::PathBuf, time::Instant};
@@ -304,6 +324,239 @@ fn cmd_eval(a: &[String]) {
     }
 }
 
+/// VCTK-DEMAND test set (Valentini-Botinhao et al. 2017; 824 pairs, 48 kHz): every engine on the noisy files of
+/// the chosen noise types, scored against the clean file (SI-SDR, STOI) and blind (DNSMOS). Engine output is
+/// aligned by its declared latency (checked by `latency`). Means per engine and per SNR; WAVs of a few files to --out.
+fn cmd_vctk(a: &[String]) {
+    let dir = PathBuf::from(arg(a, "--dir").unwrap_or("data/vctk-demand"));
+    let noises: Vec<String> = arg(a, "--noise").unwrap_or("cafe").split(',').map(str::to_owned).collect();
+    let names: Vec<String> = arg(a, "--engines")
+        .unwrap_or("rnnoise,webrtc-ns-moderate,webrtc-ns-high,gtcrn,dtln,dtln-npu")
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let limit: usize = arg(a, "--limit").map_or(usize::MAX, |v| v.parse().unwrap());
+    let keep: usize = arg(a, "--keep").map_or(4, |v| v.parse().unwrap());
+    let out = arg(a, "--out").map(PathBuf::from);
+    let log = std::fs::read_to_string(dir.join("log_testset.txt")).expect("log_testset.txt");
+    let files: Vec<(String, String, f32)> = log
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() == 3 && noises.iter().any(|n| n == f[1])).then(|| (f[0].to_owned(), f[1].to_owned(), f[2].parse().unwrap()))
+        })
+        .take(limit)
+        .collect();
+    println!("{} files ({}), engines {:?}\n", files.len(), noises.join(","), names);
+    // rows: (engine, snr) -> sums of [si_sdr, stoi, sig, bak, ovrl, p808], count
+    let mut acc: std::collections::BTreeMap<(usize, i32), ([f64; 6], usize)> = Default::default();
+    let mut engines: Vec<_> = names.iter().map(|n| make(n).unwrap()).collect();
+    let mut scorers: Vec<dnsmos::Dnsmos> = (0..=names.len()).map(|_| dnsmos::Dnsmos::new()).collect();
+    let all: Vec<String> = std::iter::once("noisy".to_string()).chain(names.iter().cloned()).collect();
+    if let Some(o) = &out {
+        std::fs::create_dir_all(o).unwrap();
+    }
+    let t0 = Instant::now();
+    for (fi, (id, _noise, snr)) in files.iter().enumerate() {
+        let clean = load_mono48(dir.join("clean_testset_wav").join(format!("{id}.wav")).to_str().unwrap(), "0");
+        let noisy = load_mono48(dir.join("noisy_testset_wav").join(format!("{id}.wav")).to_str().unwrap(), "0");
+        let snr_k = (*snr * 10.0).round() as i32;
+        // Engines run in turn (fast); the scoring (STOI, DNSMOS) of the outputs runs in parallel, one thread each.
+        let ys: Vec<Vec<f32>> = (0..all.len())
+            .map(|ei| {
+                if ei == 0 {
+                    return noisy.clone();
+                }
+                let e = engines[ei - 1].as_mut();
+                e.reset();
+                let lat = e.latency_samples();
+                let mut padded = noisy.clone();
+                padded.extend(std::iter::repeat_n(0.0, lat + e.frame_len()));
+                let y = engines::run_named(&all[ei], e, &padded);
+                y[lat..lat + clean.len()].to_vec()
+            })
+            .collect();
+        let scores: Vec<[f64; 6]> = std::thread::scope(|sc| {
+            let hs: Vec<_> = ys
+                .iter()
+                .zip(scorers.iter_mut())
+                .map(|(y, d)| {
+                    let clean = &clean;
+                    sc.spawn(move || {
+                        let m = d.score(y, RATE);
+                        [
+                            metrics::si_sdr(clean, y),
+                            metrics::stoi(clean, y, RATE).unwrap_or(f64::NAN),
+                            m.sig,
+                            m.bak,
+                            m.ovrl,
+                            m.p808,
+                        ]
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (ei, (name, (y, sc))) in all.iter().zip(ys.iter().zip(&scores)).enumerate() {
+            for key in [(ei, snr_k), (ei, i32::MAX)] {
+                let e = acc.entry(key).or_insert(([0.0; 6], 0));
+                for (s, v) in e.0.iter_mut().zip(sc) {
+                    *s += v;
+                }
+                e.1 += 1;
+            }
+            if let (Some(o), true) = (&out, fi < keep) {
+                wav::write_mono_f32(&o.join(format!("{id}_{name}.wav")), RATE, y).unwrap();
+                if ei == 0 {
+                    wav::write_mono_f32(&o.join(format!("{id}_clean.wav")), RATE, &clean).unwrap();
+                }
+            }
+        }
+        if fi % 20 == 19 {
+            eprintln!("{} / {} files, {:.0} s", fi + 1, files.len(), t0.elapsed().as_secs_f64());
+        }
+    }
+    println!("| SNR dB | engine | n | SI-SDR dB | STOI | DNSMOS SIG | BAK | OVRL | P.808 |");
+    println!("|---|---|---|---|---|---|---|---|---|");
+    let by_snr: std::collections::BTreeMap<(i32, usize), ([f64; 6], usize)> =
+        acc.iter().map(|(&(e, k), v)| ((k, e), *v)).collect();
+    for ((snr_k, ei), (s, n)) in by_snr {
+        let nn = n as f64;
+        let snr = if snr_k == i32::MAX { "all".to_string() } else { format!("{}", snr_k as f64 / 10.0) };
+        println!(
+            "| {snr} | {} | {n} | {:.2} | {:.3} | {:.2} | {:.2} | {:.2} | {:.2} |",
+            all[ei],
+            s[0] / nn,
+            s[1] / nn,
+            s[2] / nn,
+            s[3] / nn,
+            s[4] / nn,
+            s[5] / nn
+        );
+    }
+}
+
+#[repr(C)]
+struct Timespec {
+    sec: i64,
+    nsec: i64,
+}
+unsafe extern "C" {
+    fn clock_gettime(clk: i32, ts: *mut Timespec) -> i32;
+}
+fn process_cpu_s() -> f64 {
+    let mut t = Timespec { sec: 0, nsec: 0 };
+    unsafe { clock_gettime(2, &mut t) }; // CLOCK_PROCESS_CPUTIME_ID
+    t.sec as f64 + t.nsec as f64 * 1e-9
+}
+
+/// Each engine paced like a live 48 kHz stream (one 10 ms frame every 10 ms): CPU time of the whole
+/// process (all threads: ONNX Runtime's, XRT's) over wall time, and per-frame call time.
+fn cmd_pace(a: &[String]) {
+    let secs: f64 = arg(a, "--seconds").map_or(10.0, |v| v.parse().unwrap());
+    let names: Vec<String> = match arg(a, "--engines") {
+        Some(v) => v.split(',').map(str::to_owned).collect(),
+        None => NAMES.iter().map(|s| s.to_string()).collect(),
+    };
+    let n = (secs * 100.0) as usize;
+    let mut x = signals::voiced(n * FRAME, RATE, 1);
+    signals::scale_to(&mut x, -26.0);
+    println!(
+        "| engine | CPU % of one core (process) | CPU µs per 10 ms | call p50 µs | p99 µs | max µs |"
+    );
+    println!("|---|---|---|---|---|---|");
+    for name in names {
+        let mut e = make(&name).unwrap();
+        let mut out = vec![0f32; FRAME];
+        for f in x.chunks_exact(FRAME).take(20) {
+            e.process(f, &mut out); // warm-up
+        }
+        let mut t = Vec::with_capacity(n);
+        let (c0, w0) = (process_cpu_s(), Instant::now());
+        for (i, f) in x.chunks_exact(FRAME).enumerate() {
+            let due = w0 + std::time::Duration::from_micros(10_000 * i as u64);
+            if let Some(dl) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(dl);
+            }
+            let t0 = Instant::now();
+            e.process(f, &mut out);
+            t.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        let (cpu, wall) = (process_cpu_s() - c0, w0.elapsed().as_secs_f64());
+        t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let q = |p: f64| t[((t.len() - 1) as f64 * p) as usize];
+        println!(
+            "| {name} | {:.2} | {:.0} | {:.0} | {:.0} | {:.0} |",
+            100.0 * cpu / wall,
+            1e6 * cpu / n as f64,
+            q(0.5),
+            q(0.99),
+            t[t.len() - 1]
+        );
+    }
+}
+
+/// DTLN three ways on the same input: ONNX Runtime (`dtln`), plain Rust f32 (`dtln-rs`), NPU (`dtln-npu`).
+/// Prints how far each output is from the ONNX Runtime one, DNSMOS of each, and the NPU engine's timing.
+fn cmd_dtln_cmp(a: &[String]) {
+    let x: Vec<f32> = match arg(a, "--in") {
+        Some(p) => load_mono48(p, arg(a, "--channel").unwrap_or("0")),
+        None => {
+            // synthetic: voiced + pink noise at 5 dB SNR, 20 s (not speech; for equivalence, not quality)
+            let n = 20 * RATE as usize;
+            let mut v = signals::voiced(n, RATE, 1);
+            signals::scale_to(&mut v, -26.0);
+            let p = signals::pink(n, -31.0, 2);
+            v.iter().zip(&p).map(|(a, b)| a + b).collect()
+        }
+    };
+    let names = ["dtln", "dtln-rs", "dtln-npu"];
+    let mut outs = Vec::new();
+    for n in names {
+        let mut e = make(n).unwrap();
+        let t = Instant::now();
+        let y = run_all(e.as_mut(), &x);
+        println!(
+            "{n}: {:.2} s for {:.1} s of audio",
+            t.elapsed().as_secs_f64(),
+            x.len() as f64 / RATE as f64
+        );
+        outs.push(y);
+    }
+    let snr = |r: &[f32], y: &[f32]| {
+        let e: f64 = r.iter().zip(y).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+        let p: f64 = r.iter().map(|a| (*a as f64).powi(2)).sum();
+        10.0 * (p / e).log10()
+    };
+    println!("\n| engine | SNR vs dtln (ORT) dB | DNSMOS SIG | BAK | OVRL | P.808 |");
+    println!("|---|---|---|---|---|---|");
+    let mut d = dnsmos::Dnsmos::new();
+    let s = d.score(&x, RATE);
+    println!(
+        "| input | — | {:.2} | {:.2} | {:.2} | {:.2} |",
+        s.sig, s.bak, s.ovrl, s.p808
+    );
+    for (n, y) in names.iter().zip(&outs) {
+        let s = d.score(y, RATE);
+        let r = if *n == "dtln" {
+            "—".to_string()
+        } else {
+            format!("{:.1}", snr(&outs[0], y))
+        };
+        println!(
+            "| {n} | {r} | {:.2} | {:.2} | {:.2} | {:.2} |",
+            s.sig, s.bak, s.ovrl, s.p808
+        );
+    }
+    if let Some(o) = arg(a, "--out") {
+        let o = PathBuf::from(o);
+        std::fs::create_dir_all(&o).unwrap();
+        for (n, y) in names.iter().zip(&outs) {
+            wav::write_mono_f32(&o.join(format!("{n}.wav")), RATE, y).unwrap();
+        }
+    }
+}
+
 fn cmd_run(a: &[String]) {
     let name = arg(a, "--engine").expect("--engine");
     let x = load_mono48(
@@ -315,6 +568,43 @@ fn cmd_run(a: &[String]) {
     wav::write_mono_f32(&PathBuf::from(arg(a, "--out").expect("--out")), RATE, &y).unwrap();
 }
 
+/// Every engine on one real recording, scored by DNSMOS (no reference exists).
+fn cmd_real(a: &[String]) {
+    let path = arg(a, "--in").expect("--in");
+    let x = load_mono48(path, arg(a, "--channel").unwrap_or("0"));
+    let out = arg(a, "--out").map(PathBuf::from);
+    let mut d = dnsmos::Dnsmos::new();
+    println!("DNSMOS P.835 (SIG, BAK, OVRL; 1–5, higher is better) and P.808, {path}\n");
+    println!("| engine | SIG | BAK | OVRL | P.808 | 9 s segments |");
+    println!("|---|---|---|---|---|---|");
+    let names: Vec<&str> = match arg(a, "--engines") {
+        Some(l) => std::iter::once("passthrough").chain(l.split(',')).collect(),
+        None => NAMES.iter().copied().filter(|n| *n != "dfn3").collect(),
+    };
+    for name in &names {
+        let mut e = make(name).unwrap();
+        // Output aligned to the input (latency removed) so the files line up when compared.
+        let lat = e.latency_samples();
+        let mut padded = x.clone();
+        padded.extend(std::iter::repeat_n(0.0, lat));
+        let y = engines::run_named(name, e.as_mut(), &padded)[lat..].to_vec();
+        let s = d.score(&y, RATE);
+        let label = if *name == "passthrough" {
+            "unprocessed"
+        } else {
+            name
+        };
+        println!(
+            "| {label} | {:.3} | {:.3} | {:.3} | {:.3} | {} |",
+            s.sig, s.bak, s.ovrl, s.p808, s.segments
+        );
+        if let Some(dir) = &out {
+            std::fs::create_dir_all(dir).unwrap();
+            wav::write_mono_f32(&dir.join(format!("{name}.wav")), RATE, &y).unwrap();
+        }
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a.first().map(String::as_str) {
@@ -324,6 +614,49 @@ fn main() {
         Some("noise") => cmd_noise(),
         Some("eval") => cmd_eval(&a),
         Some("run") => cmd_run(&a),
+        Some("dtln-cmp") => cmd_dtln_cmp(&a),
+        Some("pace") => cmd_pace(&a),
+        Some("vctk") => cmd_vctk(&a),
+        Some("real") => cmd_real(&a),
+        Some("dnsmos") => {
+            let mut d = dnsmos::Dnsmos::new();
+            for f in &a[1..] {
+                let w = wav::read(&PathBuf::from(f)).unwrap();
+                let s = d.score(&w.channels[0], w.rate);
+                println!(
+                    "{f}: SIG {:.3} BAK {:.3} OVRL {:.3} P808 {:.3} ({} segments)",
+                    s.sig, s.bak, s.ovrl, s.p808, s.segments
+                );
+            }
+        }
+        Some("onnx-macs") => {
+            let rel = a.get(1).expect("model (relative to data/models)");
+            let b = std::fs::read(onnx::models_dir().join(rel)).unwrap();
+            let g = onnx_run::Graph::load(&b);
+            let mut d = dfn::Dpdfnet::new(rel);
+            let feeds = d.initial_feeds();
+            let env = g.run(&feeds.iter().map(|(k, v)| (k.as_str(), v.clone())).collect::<Vec<_>>());
+            let (mut tm, mut tp) = (0, 0);
+            for (op, name, m, p) in g.macs(&env) {
+                println!("{op:<5} {:>9} MAC {:>8} w  {name}", m, p);
+                tm += m;
+                tp += p;
+            }
+            println!("total {tm} MAC per 10 ms frame, {tp} weights in compute nodes");
+            if let Some(pat) = a.get(2) {
+                let mut k: Vec<_> = env.iter().filter(|(n, _)| n.contains(pat.as_str())).collect();
+                k.sort_by_key(|(n, _)| n.as_str());
+                for (n, v) in k {
+                    println!("{n} {:?}", v.dims());
+                }
+            }
+            let _ = &mut d;
+        }
+        Some("probe") => {
+            for m in &a[1..] {
+                onnx::probe(m);
+            }
+        }
         Some("gen-synth") => {
             // Synthetic WAVs to smoke-test `eval` end to end. Not speech; numbers from them mean nothing.
             let d = PathBuf::from(arg(&a, "--out").expect("--out"));
@@ -339,6 +672,8 @@ fn main() {
                 "usage: g14d-bench-mic selftest | latency | timing [--seconds N] | noise\n\
                  \x20      | eval --clean c.wav (--noise n.wav [--snr 0,5,10,20] | --noisy y.wav) [--channel 0|1|mix] [--out dir]\n\
                  \x20      | run --engine NAME --in x.wav --out y.wav [--channel 0|1|mix]\n\
+                 \x20      | real --in rec.wav [--channel 0|1|mix] [--out dir]   (all engines, DNSMOS)\n\
+                 \x20      | dnsmos a.wav b.wav ...   | probe model.onnx ...\n\
                  engines: {NAMES:?}"
             );
             std::process::exit(2);

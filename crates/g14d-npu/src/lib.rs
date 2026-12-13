@@ -12,3 +12,4 @@ pub mod mlir;
 pub mod toolchain;
 #[cfg(feature = "xrt")]
 pub mod xrt;
+pub mod ops;

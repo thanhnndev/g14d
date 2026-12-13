@@ -44,7 +44,7 @@ pub fn find_node_id(ls_output: &str, name: &str) -> Option<u32> {
     None
 }
 
-fn node_id(name: &str) -> io::Result<Option<u32>> {
+pub(crate) fn node_id(name: &str) -> io::Result<Option<u32>> {
     let out = Command::new("pw-cli").args(["ls", "Node"]).output()?;
     Ok(find_node_id(&String::from_utf8_lossy(&out.stdout), name))
 }
@@ -70,70 +70,21 @@ impl FilterChain {
         let input = format!("{}.input", target.node_prefix);
         // A filter-chain of a daemon that just stopped takes a moment to go away (restart); anything that stays is
         // another instance and must not be duplicated.
-        let gone_by = Instant::now() + STALE_TIMEOUT;
-        while node_id(&input)?.is_some() && Instant::now() < gone_by {
-            sleep(Duration::from_millis(100));
-        }
-        if let Some(id) = node_id(&input)? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "node {input} already exists (id {id}): another g14d or filter-chain is running"
-                ),
-            ));
-        }
+        wait_gone(&input)?;
         let pw_dir = runtime_dir.join("pw");
-        fs::create_dir_all(pw_dir.join("filter-chain.conf.d"))?;
-        fs::copy(STOCK_CONFIG, pw_dir.join("filter-chain.conf"))?;
-        fs::write(
-            pw_dir.join("filter-chain.conf.d/g14d.conf"),
-            render(&preset.chain_or_flat(), &target),
+        let (child, id) = spawn(
+            &pw_dir,
+            "g14d.conf",
+            &render(&preset.chain_or_flat(), &target),
+            &[("LADSPA_PATH", settings.ladspa_path.as_os_str())],
+            &runtime_dir.join("filter-chain.log"),
+            &input,
         )?;
-        let log = fs::File::create(runtime_dir.join("filter-chain.log"))?;
-
-        let mut cmd = Command::new("pipewire");
-        cmd.args(["-c", "filter-chain.conf"])
-            .env("PIPEWIRE_CONFIG_DIR", &pw_dir)
-            .env("LADSPA_PATH", &settings.ladspa_path)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        // SAFETY: prctl is async-signal-safe and only affects the child about to exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn()?;
-
-        let deadline = Instant::now() + START_TIMEOUT;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Err(io::Error::other(format!(
-                    "filter-chain exited with {status}; see {}",
-                    runtime_dir.join("filter-chain.log").display()
-                )));
-            }
-            if let Some(id) = node_id(&input)? {
-                return Ok(Self {
-                    child,
-                    node_id: id,
-                    dir: runtime_dir.to_path_buf(),
-                });
-            }
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("node {input} did not appear"),
-                ));
-            }
-            sleep(Duration::from_millis(100));
-        }
+        Ok(Self {
+            child,
+            node_id: id,
+            dir: runtime_dir.to_path_buf(),
+        })
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -147,26 +98,98 @@ impl FilterChain {
     /// Switch the running filter to `preset` with the click-free fade sequence. Blocks for about 120 ms.
     pub fn switch(&mut self, preset: SpeakerPreset) -> io::Result<()> {
         for step in switch_steps(&preset.chain_or_flat(), GRAPH_RATE) {
-            let status = Command::new("pw-cli")
-                .args([
-                    "set-param",
-                    &self.node_id.to_string(),
-                    "Props",
-                    &props_json(&step.controls),
-                ])
-                .stdout(Stdio::null())
-                .status()?;
-            if !status.success() {
-                return Err(io::Error::other(format!(
-                    "pw-cli set-param failed: {status}"
-                )));
-            }
+            set_props(self.node_id, &props_json(&step.controls))?;
             if step.wait_ms > 0 {
                 sleep(Duration::from_millis(u64::from(step.wait_ms)));
             }
         }
         Ok(())
     }
+}
+
+/// Start `pipewire -c filter-chain.conf` with a private config dir `pw_dir` holding `conf` (as
+/// `filter-chain.conf.d/<conf_name>`), its output in `log`, and wait for the node `wait_for`. The child gets
+/// `PR_SET_PDEATHSIG`. Returns it and the node's id.
+pub(crate) fn spawn(
+    pw_dir: &Path,
+    conf_name: &str,
+    conf: &str,
+    env: &[(&str, &std::ffi::OsStr)],
+    log: &Path,
+    wait_for: &str,
+) -> io::Result<(Child, u32)> {
+    fs::create_dir_all(pw_dir.join("filter-chain.conf.d"))?;
+    fs::copy(STOCK_CONFIG, pw_dir.join("filter-chain.conf"))?;
+    fs::write(pw_dir.join("filter-chain.conf.d").join(conf_name), conf)?;
+    let log_file = fs::File::create(log)?;
+
+    let mut cmd = Command::new("pipewire");
+    cmd.args(["-c", "filter-chain.conf"])
+        .env("PIPEWIRE_CONFIG_DIR", pw_dir)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(log_file.try_clone()?)
+        .stderr(log_file);
+    // SAFETY: prctl is async-signal-safe and only affects the child about to exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "filter-chain exited with {status}; see {}",
+                log.display()
+            )));
+        }
+        if let Some(id) = node_id(wait_for)? {
+            return Ok((child, id));
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("node {wait_for} did not appear"),
+            ));
+        }
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// Wait up to a few seconds for a node called `name` left by a daemon that just stopped to go away; an error if it
+/// stays (another instance is running).
+pub(crate) fn wait_gone(name: &str) -> io::Result<()> {
+    let gone_by = Instant::now() + STALE_TIMEOUT;
+    while node_id(name)?.is_some() && Instant::now() < gone_by {
+        sleep(Duration::from_millis(100));
+    }
+    if let Some(id) = node_id(name)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("node {name} already exists (id {id}): another g14d or filter-chain is running"),
+        ));
+    }
+    Ok(())
+}
+
+/// `pw-cli set-param <id> Props <json>`.
+pub(crate) fn set_props(id: u32, json: &str) -> io::Result<()> {
+    let status = Command::new("pw-cli")
+        .args(["set-param", &id.to_string(), "Props", json])
+        .stdout(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("pw-cli set-param failed: {status}")));
+    }
+    Ok(())
 }
 
 impl Drop for FilterChain {

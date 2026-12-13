@@ -17,3 +17,7 @@ xrt = []
 [[example]]
 name = "npu-dispatch"
 required-features = ["xrt"]
+
+[[example]]
+name = "ops-check"
+required-features = ["xrt"]

@@ -1,7 +1,6 @@
 //! Microphone noise suppression in the g14d daemon (session bus).
 //!
-//! Draft API agreed with the mic session (side-session note mic-ui.md); the daemon does not serve it yet, so
-//! every caller must cope with [`Unavailable::NotInstalled`].
+//! Served by the daemon (crates/g14d/src/mic.rs); an older daemon without it gives [`Unavailable::NotInstalled`].
 
 use zbus::{Connection, proxy};
 
@@ -66,22 +65,19 @@ impl Engine {
 pub fn engine_name(id: &str) -> &str {
     match id {
         "auto" => "Automatic",
-        "npu-dtln" => "DTLN on the NPU",
-        "cpu-dtln" => "DTLN on the CPU",
-        "rnnoise" => "RNNoise",
-        "webrtc" => "WebRTC",
+        "npu-dpdfnet2" => "DPDFNet2 on the NPU",
+        "cpu-dpdfnet2" => "DPDFNet2 on the CPU",
         other => other,
     }
 }
 
-/// Measured on this machine (live-paced, one core, 48 kHz end to end), from the mic session's benchmarks.
+/// Measured on this machine through PipeWire (tools/verify/mic-daemon.sh; CPU is the whole filter-chain process
+/// while recording, in % of one core; delay at a 256-sample quantum, more at larger ones).
 pub fn engine_cost(id: &str) -> Option<&'static str> {
     Some(match id {
-        "auto" => "NPU DTLN when the NPU is free, otherwise RNNoise",
-        "npu-dtln" => "adds ~40 ms · 1.9 % CPU · voice only (cuts above 7.6 kHz)",
-        "cpu-dtln" => "adds ~32 ms · 6.9 % CPU · voice only (cuts above 7.6 kHz)",
-        "rnnoise" => "adds ~20 ms · 1.8 % CPU",
-        "webrtc" => "adds ~7 ms · 0.8 % CPU · lightest, least suppression",
+        "auto" => "the NPU when its designs are built, otherwise the CPU",
+        "npu-dpdfnet2" => "adds ~70 ms · ~6 % CPU · full band",
+        "cpu-dpdfnet2" => "adds ~70 ms · ~22 % CPU · full band",
         _ => return None,
     })
 }
@@ -168,14 +164,8 @@ pub fn demo() -> MicState {
         input_device: "alsa_input.pci-0000_65_00.6.analog-stereo".into(),
         engines: vec![
             engine("auto", true, ""),
-            engine("npu-dtln", true, ""),
-            engine("cpu-dtln", true, ""),
-            engine("rnnoise", true, ""),
-            engine(
-                "webrtc",
-                false,
-                "WebRTC audio processing library not installed",
-            ),
+            engine("npu-dpdfnet2", true, ""),
+            engine("cpu-dpdfnet2", true, ""),
         ],
         devices: vec![
             (
@@ -184,11 +174,11 @@ pub fn demo() -> MicState {
             ),
             ("bluez_input.headset".into(), "Headset microphone".into()),
         ],
-        active_engine: "npu-dtln".into(),
-        latency_ms: 39.6,
-        cpu_percent: 1.9,
+        active_engine: "npu-dpdfnet2".into(),
+        latency_ms: 70.0,
+        cpu_percent: 5.6,
         npu_available: true,
-        fallback_count: 3,
+        fallback_count: 2,
         error: String::new(),
     }
 }

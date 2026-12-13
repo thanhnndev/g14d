@@ -1,4 +1,5 @@
 //! Engines under test, each behind `g14d_denoise::Denoiser`. Mono, 48 kHz, 10 ms frames.
+use crate::onnx_engines::{Dtln, DtlnNpu, DtlnRs, Gtcrn, Wrap16};
 use g14d_denoise::Denoiser;
 use std::ffi::c_void;
 
@@ -139,6 +140,21 @@ pub const NAMES: &[&str] = &[
     "webrtc-ns-moderate",
     "webrtc-ns-high",
     "webrtc-ns-veryhigh",
+    "gtcrn",
+    "gtcrn-simple",
+    "dtln",
+    "dtln-rs",
+    "dtln-npu",
+    "dpdfnet2",
+    "dpdfnet8",
+    "dpdfnet2-rs",
+    "dpdfnet2-st",
+    "dpdfnet2-bf16w",
+    "dpdfnet2-bf16",
+    "dpdfnet2-bf16s",
+    "dpdfnet2-npu",
+    "opennc",
+    "dfn3",
 ];
 
 pub fn make(name: &str) -> Option<Box<dyn Denoiser>> {
@@ -149,11 +165,38 @@ pub fn make(name: &str) -> Option<Box<dyn Denoiser>> {
         "webrtc-ns-moderate" => Box::new(WebrtcNs::new(1)),
         "webrtc-ns-high" => Box::new(WebrtcNs::new(2)),
         "webrtc-ns-veryhigh" => Box::new(WebrtcNs::new(3)),
+        "gtcrn" => Box::new(Wrap16::new(Gtcrn::new("gtcrn/gtcrn.onnx"))),
+        "gtcrn-simple" => Box::new(Wrap16::new(Gtcrn::new("gtcrn/gtcrn_simple.onnx"))),
+        "dtln" => Box::new(Wrap16::new(Dtln::new())),
+        "dtln-rs" => Box::new(Wrap16::new(DtlnRs::new())),
+        "dtln-npu" => Box::new(Wrap16::new(DtlnNpu::new())),
+        "dpdfnet2" => Box::new(crate::dfn::Dpdfnet::new("dpdfnet/dpdfnet2_48khz_hr.onnx")),
+        "dpdfnet8" => Box::new(crate::dfn::Dpdfnet::new("dpdfnet/dpdfnet8_48khz_hr.onnx")),
+        "dpdfnet2-rs" => Box::new(crate::dfn::Dpdfnet::with("dpdfnet/dpdfnet2_48khz_hr.onnx", true)),
+        "dpdfnet2-st" => Box::new(crate::dfn::Dpdfnet::structured("dpdfnet/dpdfnet2_48khz_hr.onnx", false)),
+        "dpdfnet2-npu" => Box::new(crate::dfn::Dpdfnet::npu("dpdfnet/dpdfnet2_48khz_hr.onnx")),
+        "dpdfnet2-bf16s" => {
+            crate::dpdf::BF16_STORE.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::dpdf::BF16_ACT.store(true, std::sync::atomic::Ordering::Relaxed);
+            Box::new(crate::dfn::Dpdfnet::structured("dpdfnet/dpdfnet2_48khz_hr.onnx", true))
+        }
+        "dpdfnet2-bf16" => {
+            crate::dpdf::BF16_ACT.store(true, std::sync::atomic::Ordering::Relaxed);
+            Box::new(crate::dfn::Dpdfnet::structured("dpdfnet/dpdfnet2_48khz_hr.onnx", true))
+        }
+        "dpdfnet2-bf16w" => Box::new(crate::dfn::Dpdfnet::structured("dpdfnet/dpdfnet2_48khz_hr.onnx", true)),
+        "opennc" => Box::new(crate::dfn::OpenNc::new()),
+        "dfn3" => Box::new(crate::dfn::Dfn3Offline),
         _ => return None,
     })
 }
 
 /// Run a whole buffer through an engine (zero-padded to a frame multiple), same length out.
+/// `run_all`, except for engines that only run on whole files (`dfn3`).
+pub fn run_named(name: &str, e: &mut dyn Denoiser, x: &[f32]) -> Vec<f32> {
+    if name == "dfn3" { crate::dfn::dfn3_offline(x) } else { run_all(e, x) }
+}
+
 pub fn run_all(e: &mut dyn Denoiser, x: &[f32]) -> Vec<f32> {
     let f = e.frame_len();
     let mut out = vec![0.0; x.len().div_ceil(f) * f];

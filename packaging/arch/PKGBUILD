@@ -1,0 +1,65 @@
+# Maintainer: thanhnndev <https://github.com/thanhnndev>
+# Arch / CachyOS package built from the git repository. Install with: makepkg -si   (in this directory)
+# Then, as your user (no root): g14 setup
+pkgname=g14d-git
+_pkgname=g14d
+pkgver=0.0.1.r0.g0000000
+pkgrel=1
+pkgdesc="ASUS ROG Zephyrus G14 (GA403WM) companion: speaker presets on PipeWire, settings window and Noctalia panel over asusd"
+arch=(x86_64)
+url="https://github.com/thanhnndev/g14d"
+license=(MIT)
+depends=(gcc-libs glibc pipewire wireplumber libpulse wayland libxkbcommon xrt-plugin-amdxdna)
+makedepends=(cargo git xrt)
+optdepends=(
+  'asusctl: ASUS controls in the settings window and the panel (asusd)'
+  'noctalia: the g14d bar panel'
+)
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+install=g14d.install
+source=("$_pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  local v
+  v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+  printf '%s.r%s.g%s' "$v" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$_pkgname"
+  local b
+  for b in g14d g14 g14d-gui g14d-tray g14d-shell g14d-mic-setup; do
+    install -Dm755 "target/release/$b" "$pkgdir/usr/bin/$b"
+  done
+  install -Dm644 target/release/libg14d_dsp.so "$pkgdir/usr/lib/ladspa/libg14d_dsp.so"
+  install -Dm644 target/release/libg14d_mic.so "$pkgdir/usr/lib/ladspa/libg14d_mic.so"
+  install -Dm644 packaging/systemd/g14d.service "$pkgdir/usr/lib/systemd/user/g14d.service"
+  install -Dm644 packaging/systemd/g14d-tray.service "$pkgdir/usr/lib/systemd/user/g14d-tray.service"
+  install -Dm644 packaging/desktop/dev.thanhnn.g14d.desktop "$pkgdir/usr/share/applications/dev.thanhnn.g14d.desktop"
+  install -d "$pkgdir/usr/share/noctalia/plugins"
+  cp -r packaging/noctalia/g14d "$pkgdir/usr/share/noctalia/plugins/g14d"
+  install -Dm644 packaging/umbriel/g14d.toml "$pkgdir/usr/share/g14d/umbriel/g14d.toml"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

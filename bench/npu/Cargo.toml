@@ -1,0 +1,13 @@
+[package]
+name = "g14d-bench-npu"
+description = "DTLN on the XDNA2 NPU through the shared g14d-npu crate (Phase 1 research). Not shipped."
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Own workspace: needs the system XRT headers/libs (g14d-npu feature `xrt`), which the shipping crates must not require.
+[workspace]
+
+[dependencies]
+g14d-npu = { path = "../../crates/g14d-npu", features = ["xrt"] }

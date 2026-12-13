@@ -2,9 +2,10 @@
 //! `dev.thanhnn.G14d` (see `g14d_core::dbus`). Per-app display profiles and the tray come later (ROADMAP.md).
 
 mod config;
+mod mic;
 mod speaker;
 
-use config::SpeakerSettings;
+use config::{MicSettings, SpeakerSettings};
 use g14d_core::{SpeakerPreset, dbus};
 use speaker::FilterChain;
 use std::collections::BTreeMap;
@@ -74,9 +75,7 @@ impl Speaker {
             self.preset = preset;
             self.ensure_running();
         }
-        let mut state = config::read(&self.state_path).unwrap_or_default();
-        state.insert(STATE_KEY.into(), preset.id());
-        config::write(&self.state_path, "written by g14d", &state)
+        config::set_state(&self.state_path, STATE_KEY, &preset.id())
             .map_err(|e| format!("saving {}: {e}", self.state_path.display()))
     }
 }
@@ -175,6 +174,16 @@ fn load() -> Result<Speaker, String> {
     })
 }
 
+fn load_mic() -> Result<mic::Mic, String> {
+    let config_path = config::config_dir().join("config");
+    let settings_map = config::read(&config_path).map_err(|e| e.to_string())?;
+    let settings = MicSettings::from_map(&settings_map)
+        .map_err(|e| format!("{}: {e}", config_path.display()))?;
+    let state_path = config::state_dir().join("state");
+    let state = config::read(&state_path).unwrap_or_default();
+    Ok(mic::Mic::new(settings, &state, config::runtime_dir(), state_path))
+}
+
 fn main() {
     if std::env::args().nth(1).is_some_and(|a| a == "--version") {
         println!("g14d {}", env!("CARGO_PKG_VERSION"));
@@ -189,13 +198,27 @@ fn main() {
     };
     speaker.ensure_running();
     let speaker = Arc::new(Mutex::new(speaker));
+    let mut mic = match load_mic() {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("g14d: {e}");
+            std::process::exit(1);
+        }
+    };
+    mic.ensure_running();
+    let mic = Arc::new(Mutex::new(mic));
 
     // Restart the filter-chain if it stops (PipeWire restart, crash). The lock is held only between checks.
     let watched = Arc::clone(&speaker);
+    let watched_mic = Arc::clone(&mic);
     thread::spawn(move || {
         loop {
             thread::sleep(WATCH_INTERVAL);
             watched
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ensure_running();
+            watched_mic
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .ensure_running();
@@ -207,6 +230,7 @@ fn main() {
             .name(dbus::NAME)
             .serve_at(dbus::PATH, Daemon)
             .serve_at(dbus::PATH, SpeakerIface(speaker))
+            .serve_at(dbus::PATH, mic::MicIface(mic))
             .build()
             .await?;
         eprintln!("g14d: serving {} on the session bus", dbus::NAME);

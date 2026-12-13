@@ -72,6 +72,16 @@ pub fn read(path: &Path) -> io::Result<BTreeMap<String, String>> {
     }
 }
 
+/// Set one key of the daemon's state file (read, change, write; serialized, since the speaker and the mic both
+/// write it).
+pub fn set_state(path: &Path, key: &str, value: &str) -> io::Result<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut state = read(path).unwrap_or_default();
+    state.insert(key.into(), value.into());
+    write(path, "written by g14d", &state)
+}
+
 /// Write `key = value` lines atomically (temp file + rename).
 pub fn write(path: &Path, header: &str, values: &BTreeMap<String, String>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -97,8 +107,8 @@ pub struct SpeakerSettings {
     pub node_prefix: String,
     /// Name of the virtual sink (`speaker.description`, default `G14 Speakers`).
     pub description: String,
-    /// Directory holding `libg14d_dsp.so` (`speaker.ladspa_path`); default: next to the g14d binary if it is there,
-    /// else `/usr/lib/ladspa`.
+    /// Directory holding `libg14d_dsp.so` (`speaker.ladspa_path`); default: the first of next to the g14d binary,
+    /// `<prefix>/lib/ladspa` for a binary in `<prefix>/bin`, and `/usr/lib/ladspa` that has it.
     pub ladspa_path: PathBuf,
 }
 
@@ -128,15 +138,68 @@ impl SpeakerSettings {
 }
 
 fn default_ladspa_path() -> PathBuf {
-    let plugin = format!("{}.so", g14d_core::filter_chain::dsp::PLUGIN);
-    if let Some(dir) = env::current_exe()
+    find_plugin(&format!("{}.so", g14d_core::filter_chain::dsp::PLUGIN))
+}
+
+/// The first [`ladspa_candidates`] directory holding `plugin`, else `/usr/lib/ladspa`.
+fn find_plugin(plugin: &str) -> PathBuf {
+    let exe_dir = env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        && dir.join(&plugin).exists()
-    {
-        return dir;
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    ladspa_candidates(exe_dir.as_deref())
+        .into_iter()
+        .find(|d| d.join(plugin).exists())
+        .unwrap_or_else(|| PathBuf::from("/usr/lib/ladspa"))
+}
+
+/// Where the plugin is looked for: next to the binary (a cargo build), `<prefix>/lib/ladspa` for a binary in
+/// `<prefix>/bin` (`~/.local` installs), then the system directory.
+fn ladspa_candidates(exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = exe_dir {
+        out.push(dir.to_path_buf());
+        if let Some(prefix) = dir.parent() {
+            out.push(prefix.join("lib/ladspa"));
+        }
     }
-    PathBuf::from("/usr/lib/ladspa")
+    out.push(PathBuf::from("/usr/lib/ladspa"));
+    out
+}
+
+/// File name of the mic plugin (crate g14d-mic).
+pub const MIC_PLUGIN: &str = "libg14d_mic.so";
+
+/// Microphone settings from the config file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MicSettings {
+    /// Run the "G14 Mic" filter-chain at all (`mic.enabled`, default true). Whether it suppresses noise is the
+    /// `Enabled` D-Bus property, kept in the state file.
+    pub run: bool,
+    /// Name of the virtual source (`mic.node_name`, default `g14d.mic`); the capture stream is `<name>.capture`.
+    pub node_name: String,
+    /// Its description (`mic.description`, default `G14 Mic`).
+    pub description: String,
+    /// The plugin (`mic.plugin`); default `libg14d_mic.so` looked for like the speaker plugin.
+    pub plugin: PathBuf,
+}
+
+impl MicSettings {
+    pub fn from_map(m: &BTreeMap<String, String>) -> Result<Self, String> {
+        let get = |k: &str| m.get(k).cloned();
+        let run = match get("mic.enabled").as_deref() {
+            None | Some("true") => true,
+            Some("false") => false,
+            Some(v) => return Err(format!("mic.enabled: expected true or false, got `{v}`")),
+        };
+        Ok(Self {
+            run,
+            node_name: get("mic.node_name").unwrap_or_else(|| "g14d.mic".into()),
+            description: get("mic.description").unwrap_or_else(|| "G14 Mic".into()),
+            plugin: get("mic.plugin")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| find_plugin(MIC_PLUGIN).join(MIC_PLUGIN)),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -160,6 +223,30 @@ mod tests {
         let s = SpeakerSettings::from_map(&m).unwrap();
         assert_eq!((s.sink.as_str(), s.enabled), ("x", false));
         assert!(SpeakerSettings::from_map(&parse("speaker.enabled = yes").unwrap()).is_err());
+    }
+
+    #[test]
+    fn ladspa_is_looked_for_beside_the_binary_then_under_the_prefix() {
+        let c = ladspa_candidates(Some(Path::new("/home/u/.local/bin")));
+        assert_eq!(
+            c,
+            [
+                PathBuf::from("/home/u/.local/bin"),
+                PathBuf::from("/home/u/.local/lib/ladspa"),
+                PathBuf::from("/usr/lib/ladspa")
+            ]
+        );
+    }
+
+    #[test]
+    fn mic_defaults_and_overrides() {
+        let d = MicSettings::from_map(&BTreeMap::new()).unwrap();
+        assert!(d.run);
+        assert_eq!((d.node_name.as_str(), d.description.as_str()), ("g14d.mic", "G14 Mic"));
+        assert!(d.plugin.ends_with(MIC_PLUGIN));
+        let m = parse("mic.enabled = false\nmic.plugin = /x/p.so").unwrap();
+        let s = MicSettings::from_map(&m).unwrap();
+        assert_eq!((s.run, s.plugin), (false, PathBuf::from("/x/p.so")));
     }
 
     #[test]

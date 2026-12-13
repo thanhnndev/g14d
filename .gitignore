@@ -1,5 +1,5 @@
 /target
-/bench/mic/target/
+/bench/*/target/
 *.wav
 *.flac
 /bench/**/out/
@@ -23,3 +23,6 @@ linux-migration-backup/
 
 # Model weights: downloaded by the user, never committed
 *.onnx
+
+# release bundles
+/dist/

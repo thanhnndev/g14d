@@ -31,9 +31,44 @@ g14d chỉ thêm phần ASUS khi đã kiểm tra là asusctl không làm đượ
 - **Lúc rảnh gần như không tốn tài nguyên.** Daemon ngủ chờ sự kiện; GUI chỉ chạy khi mở.
 - **Không dùng code hay file của Dolby.** Chuỗi xử lý loa dựng lại từ số đo loopback, không dùng binary hay file tuning của Dolby.
 
+## Cài đặt
+
+Mọi thứ cài theo user, không cần root, vào `~/.local`. Sau đó trình cài chạy `g14 setup`: bật service `g14d` của
+user và đặt "G14 Speakers" làm đầu ra mặc định ở đúng mức âm lượng bạn đang nghe (loa lên 100 %, núm âm lượng chuyển
+ra sau phần xử lý, nên không bị to lên đột ngột).
+
+**Từ bản release** (tải bundle mới nhất và kiểm tra SHA-256):
+
+```bash
+curl -fsSLO https://github.com/thanhnndev/g14d/releases/latest/download/install.sh && bash install.sh
+```
+
+**Gói Arch / CachyOS** (build từ git; sau đó chạy `g14 setup` một lần bằng user của bạn):
+
+```bash
+cd packaging/arch && makepkg -si
+```
+
+**Từ mã nguồn** (cần Rust 1.90 trở lên):
+
+```bash
+./install.sh --build
+```
+
+Gỡ: `~/.local/share/g14d/install.sh --uninstall` trả lại đầu ra mặc định và âm lượng cũ, tắt service và xoá các file
+đã cài (cài đặt trong `~/.config/g14d` được giữ). Với gói Arch: `g14 setup --undo` rồi `sudo pacman -R g14d-git`.
+
 ## Liên quan
 
 - [zephyrus-g14-linux-migration](https://github.com/thanhnndev/zephyrus-g14-linux-migration): số đo Dolby (19 trạng thái) và nghiên cứu migration.
+
+## Ủng hộ
+
+Nếu g14d có ích cho bạn, bạn có thể ủng hộ dự án:
+
+- MoMo: **0346542636**
+- [GitHub Sponsors](https://github.com/sponsors/thanhnndev) (không mất phí với tài khoản cá nhân)
+- [Ko-fi](https://ko-fi.com/thanhnndev)
 
 ## License
 

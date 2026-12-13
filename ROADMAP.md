@@ -11,12 +11,12 @@ Last reviewed 2026-12-12.
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine, D-Bus name and config location | CI | — |
-| NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain): nop p50 56 µs, int8 conv bit-exact from Rust ([architecture](docs/npu-architecture.md)) | Runtime worker with deadline + CPU fallback; face and mic branches move onto `g14d-npu` | — |
-| Mic | `Denoiser` trait; `bench/mic` harness; RNNoise + WebRTC NS delay and CPU measured ([plan](docs/mic-benchmark.md)) | Quality numbers: user's recordings, then GTCRN / DTLN / DFN3 / DNSMOS | NPU compile route not chosen yet (Ryzen AI SDK vs mlir-aie/IRON, both need downloads) |
+| NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain, shared op library `g14d_npu::ops`); whole DTLN on the NPU in one dispatch ([Rust route](docs/npu-rust.md)); **whole DPDFNet2 on the NPU, 3 dispatches per hop, 52.4 dB vs ORT, quality = f32** ([DPDFNet2](docs/npu-dpdfnet.md)); real-time worker with deadline and CPU fallback (`g14d_denoise::rt`); designs built once at install (`g14d-mic-setup`) | Battery power; share the NPU with face unlock | — |
+| Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN, DPDFNet2 (CPU and NPU); DNSMOS scorer; VCTK-DEMAND café quick check ([plan](docs/mic-benchmark.md)); **"G14 Mic" source in the daemon: DPDFNet2 on the NPU, CPU fallback, D-Bus `Mic` API, checked in an isolated graph** ([integration](docs/npu-dpdfnet.md#integration-g14-mic-2026-12-13)) | Install for the owner and test live; quality on the user's own recordings | Model file location on install (not shipped) |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`), volume after the chain, installed for the owner and running | Listening test on the real speakers (in progress; `tools/listen/sweep.py` for rattles), package | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, offline `g14` commands; GUI toolkits reviewed from docs | Package; tray; merge the iced GUI branch | — |
-| Face login (IR) | IR emitter works out of the box (lit/dark alternating frames, 15 fps); design + model survey in [docs/face-unlock.md](docs/face-unlock.md); shortlist YuNet + SFace | Benchmark YuNet + SFace on IR frames (false accept/reject, p50/p99); webcam LED + sunlight checks at the machine | Model downloads + `onnxruntime-cpu` install (ask first) |
+| Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI | Move the face designs onto `g14d_npu::ops`; the untested cases (password at the greeter, lid resume, spoofs, false accepts) | False-accept data: other faces or a dataset download (ask first) |
 
 Installed for the owner at user level only (2026-12-12, for listening): `~/.local/bin/g14d`, `~/.local/bin/g14`,
 `~/.local/lib/ladspa/libg14d_dsp.so`, `~/.config/g14d/config`, `~/.config/systemd/user/g14d.service` (enabled), with
@@ -31,7 +31,8 @@ filter-chain feeding a private null sink (the daemon on a private session bus).
 - ☑ D-Bus name `dev.thanhnn.G14d` (reverse DNS of the owner's domain thanhnn.dev), object `/dev/thanhnn/G14d`,
   interfaces `dev.thanhnn.G14d1` and `dev.thanhnn.G14d1.Speaker` (constants in `g14d_core::dbus`). Config
   `~/.config/g14d/config` and state `~/.local/state/g14d/state`, plain `key = value` (no TOML crate).
-- ☐ CI: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` on every push.
+- ◐ CI: `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` on every push
+  and PR (not run on GitHub yet). `release.yml` builds and publishes the bundle on a `v*` tag.
 
 ## Phase 1 — Microphone: benchmark first, NPU first
 
@@ -71,14 +72,18 @@ mlir-aie / IRON (hand-written kernels). Design, CPU baseline numbers and downloa
 - ☐ Shared runtime worker in `g14d-npu` (deadline + CPU fallback), and two processes holding NPU contexts at once
   (face root service + mic user daemon): measure.
 - ☐ `sudo xrt-smi configure --pmode performance` (user runs it): does it remove the paced-dispatch tail?
+- ☑ Compile our own model and run it from Rust, no Python (Peano clang + aiecc native, Rust builder; 2026-12-13):
+  whole DTLN in one dispatch per 8 ms hop, output vs ONNX Runtime 48.4 dB, DNSMOS identical, 32 ms latency,
+  CPU 1.2–1.9 % vs 6.5–7.1 % of one core live-paced, NPU hop p50 ~0.69 ms ([docs/npu-rust.md](docs/npu-rust.md)).
+  ☐ battery power, ☐ multi-core layout.
 
 ### 1b. Candidates
 
 | Candidate | Runs on | Note | CPU bench |
 |---|---|---|---|
-| GTCRN | NPU, CPU | 48K params, ONNX, streaming variant, 16 kHz (needs resampling), MIT | ⚠ model download (0.9 MB) |
+| GTCRN | NPU, CPU | 48K params, ONNX, streaming variant, 16 kHz (needs resampling), MIT | ◐ measured: 32.0 ms delay, 2.5 % of a core |
 | DeepFilterNet3 | NPU (if ops map), CPU | 48 kHz, Rust implementation, heavier, MIT/Apache-2.0 | ⚠ download (LADSPA 52.7 MB or ONNX 8 MB) |
-| DTLN | NPU, CPU | LSTM; likely partial CPU fallback on NPU, MIT | ⚠ model download (4 MB) |
+| DTLN | NPU, CPU | LSTM, MIT; **runs whole on the NPU** (own kernel) | ◐ measured: 32.0 ms delay; CPU 1.7 % (ORT, back to back); live-paced ORT 6.5–7.1 % vs NPU 1.2–1.9 % |
 | RNNoise | CPU | system `librnnoise` 0.2 (installed); `nnnoiseless` is the pure-Rust option | ◐ measured: 20.0 ms delay, 0.44 % of a core |
 | WebRTC NS + AGC + AEC | CPU | built into PipeWire `module-echo-cancel`; the only one with echo cancellation | ◐ NS measured: 7.0 ms delay, 0.08 % of a core |
 
@@ -96,19 +101,24 @@ NPU variants are quantized (BF16 / INT8) and checked for ops silently falling ba
     noise floor first).
 - ◐ Metrics:
   - Quality with reference: PESQ (☐, needs download), STOI (◐ implemented, cross-check vs pystoi pending), SI-SDR (☑).
-  - Quality without reference: DNSMOS on the real recordings (⚠ model download); blind ABX listening (☐).
+  - Quality without reference: DNSMOS on the real recordings (◐ scorer ported, waits for recordings); blind ABX listening (☐).
   - Latency: algorithmic latency (☑ measured by cross-correlation) + measured end-to-end through PipeWire, at the default
     quantum (1024) and a low one (☐). Found: 480-sample engines need +448 samples (9.3 ms) of adapter delay at every
     power-of-two quantum; a quantum that is a multiple of 480 removes it (to confirm live).
-  - Cost: CPU % of one core, p99 time per frame, missed deadlines (◐ offline, RNNoise + WebRTC), battery power draw (☐).
+  - Cost: CPU % of one core, p99 time per frame, missed deadlines (◐ offline: RNNoise, WebRTC, GTCRN, DTLN), battery power draw (☐).
 - ☐ Publish `bench/mic/RESULTS.md` with the table and the decision.
 
 ### 1d. Integration
 
 - ◐ `g14d_denoise::Denoiser` trait (real-time safe: no blocking, no allocation). Bench-only backends (RNNoise,
   WebRTC NS) live in `bench/mic`; nothing in the shipping crate until a choice has numbers.
-- ☐ Implement the chosen backend(s); NPU work runs on a worker with a one-frame deadline and a CPU fallback.
-- ☐ Expose it as a PipeWire virtual source ("G14 Mic"); WirePlumber makes it the default input.
+- ☑ DPDFNet2 in `g14d_denoise::dpdf` (pure-Rust CPU path with AVX2, NPU path in 3 dispatches); `rt::Threaded` runs it
+  on a worker: the audio thread only moves samples, a late hop passes the input through, an NPU error switches to the CPU.
+- ☑ LADSPA plugin `g14d_denoise` (crate `g14d-mic`) and the daemon's "G14 Mic" filter-chain (passive capture, so the
+  mic opens only while something records), `dev.thanhnn.G14d1.Mic` on the bus, GUI engine ids. Checked with
+  `tools/verify/mic.sh` and `tools/verify/mic-daemon.sh` (private source, private bus).
+- ☐ Install for the owner, choose G14 Mic in an app, measure live (latency at the app's quantum, CPU, battery).
+- ☐ Make it the default input (WirePlumber) only once the owner agrees after listening.
 
 ## Phase 2 — Speakers: rebuild the measured response
 
@@ -280,6 +290,23 @@ Needs the factory ICC files from the Windows backup (`GA403WM_1002_834C419C*.icm
 - ◐ Idle cost, measured over 60 s (release build, nothing playing, private bus): `g14d` 0 CPU ticks (< 0.02 %), RSS
   4.2 MB; its filter-chain child 0 ticks, RSS 10.2 MB. CPU while audio plays through the chain is still to measure
   (Phase 2).
+
+### Install (end users)
+
+- ☑ `install.sh`: user-level install into `~/.local` from a release bundle (downloads the latest
+  `g14d-x86_64-linux.tar.gz`, checks its SHA-256), from an unpacked bundle, or from a checkout (`--build`); records
+  the files it installs, removes ones an upgrade dropped, restarts running services, `--uninstall`.
+  Tested in a sandbox home with stub `pactl`/`systemctl` (install, upgrade, tampered bundle refused, uninstall leaves
+  no files) and for real on the owner's machine (replaced the hand install; volume and default sink unchanged).
+- ☑ `g14 setup` / `g14 setup --undo`: model check (GA403WM, else speaker processing off unless `--force`), enable
+  `g14d.service`, default sink at the current volume with the speakers at 100 %, previous default saved for undo;
+  tray unit when Noctalia is not installed.
+- ☑ `packaging/arch/PKGBUILD` (`g14d-git`): builds and passes its `check()` with `makepkg` (offline, local clone); not
+  installed with pacman yet, not on the AUR.
+- ☐ First tagged release (`v0.1.0`): needs the version bump and a tag push; the workflows have not run on GitHub yet.
+- ☐ Check that Noctalia loads plugins from `/usr/share/noctalia/plugins` (the package's location; it reads
+  `XDG_DATA_DIRS`, not tested).
+- ☐ Release bundle built on Ubuntu 22.04 (glibc 2.35): check it runs on CachyOS.
 
 ## Phase 5 — GUI
 

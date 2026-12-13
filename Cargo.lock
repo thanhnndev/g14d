@@ -895,6 +895,9 @@ version = "0.0.1"
 [[package]]
 name = "g14d-denoise"
 version = "0.0.1"
+dependencies = [
+ "g14d-npu",
+]
 
 [[package]]
 name = "g14d-dsp"
@@ -921,6 +924,13 @@ version = "0.0.1"
 dependencies = [
  "iced",
  "zbus",
+]
+
+[[package]]
+name = "g14d-mic"
+version = "0.0.1"
+dependencies = [
+ "g14d-denoise",
 ]
 
 [[package]]

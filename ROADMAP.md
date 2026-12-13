@@ -433,15 +433,17 @@ Shared pieces:
   `catch_unwind`, `MSG_NOSIGNAL`, `PAM_RHOST` / `SSH_CONNECTION` / `off` refuse before connecting. Tests run real
   Linux-PAM (`pam_start_confdir`) against a scripted fake service as a normal user (18 pass). Built with
   `cargo build --profile pam` (panic = unwind). Behaviour as built: [face-unlock.md §4](docs/face-unlock.md#pam-socket-protocol-v1-2026-12-13).
-- ☐ Root service `g14d-faced`: socket-activated (`g14d-faced.socket` with `root.sock` 0600 and `user.sock` 0666 under
+- ◐ Root service `g14d-faced` (built 2026-12-13, `crates/g14d-face/src/bin/g14d-faced.rs`; tested end to end as the
+  user with `--user`, not yet installed as root; idle exit not implemented, it stays up once started): socket-activated (`g14d-faced.socket` with `root.sock` 0600 and `user.sock` 0666 under
   `/run/g14d-face`), speaks protocol v1, checks `SO_PEERCRED` (root.sock: peer uid 0; user.sock: uid of `<user>` =
   peer uid), opens the camera only during an attempt, runs YuNet + SFace on the NPU (CPU fallback), stops at
   `<timeout_ms>`, exits after idle. Templates in `/var/lib/g14d/face/<uid>.tpl` (root 0600, embeddings only).
 - ☐ Liveness as a gate with a pass criterion: refuse printed photos and photos on a screen (IR reflectance, lit/dark
   frame difference, several frames); measured in 7c, not just described.
-- ☐ Enrollment path the service owns (D-Bus `dev.thanhnn.G14d.Face`, polkit `enroll-self`), used by `g14 face enroll`
+- ◐ Enrollment path the service owns (D-Bus done and used by the GUI page; `g14 face enroll` not yet) (D-Bus `dev.thanhnn.G14d.Face`, polkit `enroll-self`), used by `g14 face enroll`
   and the GUI page.
-- ☐ Install / uninstall: `.so` to `/usr/lib/security/pam_g14face.so` (root 0755), units, `/var/lib/g14d/face`;
+- ◐ Install / uninstall (`packaging/face/`: units, D-Bus and polkit files, root steps in its README; no PKGBUILD,
+  no PAM backup/restore yet): `.so` to `/usr/lib/security/pam_g14face.so` (root 0755), units, `/var/lib/g14d/face`;
   packaged (PKGBUILD) so nothing is copied by hand. Uninstall restores the user's original PAM files. The user runs
   every step that needs root.
 

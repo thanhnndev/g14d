@@ -66,10 +66,23 @@ impl Drop for Scratch {
 /// build/<pkg>/<hash>/out/, depending on the cargo layout).
 pub fn module() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
+    // `cargo test` builds the cdylib but does not always copy it up to target/<profile>/; then take the newest one
+    // under target/<profile>/build/pam-g14face/*/out/.
+    let newest_built = |d: &std::path::Path| -> Option<PathBuf> {
+        std::fs::read_dir(d.join("build/pam-g14face"))
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join("out/libpam_g14face.so"))
+            .filter(|p| p.exists())
+            .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+    };
     exe.ancestors()
         .skip(1)
-        .map(|d| d.join("libpam_g14face.so"))
-        .find(|p| p.exists())
+        .find_map(|d| {
+            Some(d.join("libpam_g14face.so"))
+                .filter(|p| p.exists())
+                .or_else(|| newest_built(d))
+        })
         .unwrap_or_else(|| panic!("libpam_g14face.so not found above {}", exe.display()))
 }
 

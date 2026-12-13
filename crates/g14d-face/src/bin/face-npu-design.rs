@@ -59,7 +59,7 @@ fn main() {
     }
     let tc = g14d_npu::toolchain::Toolchain::discover().expect("NPU toolchain");
     let t = std::time::Instant::now();
-    let elf = npu::build(&p, &out, &tc).unwrap_or_else(|e| panic!("build: {e} (see {}/aiecc.log)", out.display()));
+    let elf = npu::build_grouped(&p, &out, &tc, std::env::var("G14D_NPU_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(1)).unwrap_or_else(|e| panic!("build: {e} (see {}/aiecc.log)", out.display()));
     eprintln!("built {} in {:.1} s", elf.display(), t.elapsed().as_secs_f64());
     let last = p.layers.last().unwrap();
     let sz = p.sizes();

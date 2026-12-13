@@ -2,7 +2,9 @@
 //! aiecc via g14d_npu::toolchain, no Python), params.bin, meta.txt, mask.bin, and test vectors (input_<k>.bin
 //! im2col in NPU layout, expect_<k>.bin the three head tensors as the NPU writes them). Run it with
 //! `face-npu-run <outdir>`. Calibration is face-yunet-quant's (first half of the lit frames, clip 1e-4).
-//! Usage: face-yunet-npu-design <yunet_2023mar.onnx> <frames.raw> <outdir> [scale=2] [layers]
+//! Usage: face-yunet-npu-design <yunet_2023mar.onnx> <frames.raw> <outdir> [scale=2] [layers|all] [group=1]
+//! group: layers per device (one column each), see npu::mlir_grouped; `flow` = one dataflow device (npu_flow).
+//! G14D_FLOW_SKIP="t:depth,..." sets the memtile hold depth of the up-add skip inputs; G14D_FLOW_TARGET the device.
 //! Test vectors contain face data: keep <outdir> private.
 use g14d_face::qyunet::{NGraph, QYuNet, im2col};
 use g14d_face::{npu, onnx, yunet};
@@ -32,7 +34,9 @@ fn main() {
     let mut q = QYuNet::calibrate(&g, &taps, 1e-4);
     drop(taps);
     // optional prefix (debugging): the last kept step's output becomes the only "head"
-    if let Some(n) = a.get(5).map(|s| s.parse::<usize>().unwrap()) {
+    let flow = a.get(6).map(|s| s == "flow").unwrap_or(false);
+    let group: usize = if flow { 1 } else { a.get(6).map(|s| s.parse().unwrap()).unwrap_or(1) };
+    if let Some(n) = a.get(5).and_then(|s| s.parse::<usize>().ok()) {
         q.steps.truncate(n);
         q.heads = [n; 3];
     }
@@ -45,7 +49,21 @@ fn main() {
     std::fs::write(out.join("params.bin"), &p.params).unwrap();
     let tc = g14d_npu::toolchain::Toolchain::discover().expect("NPU toolchain");
     let t = std::time::Instant::now();
-    let elf = npu::build(p, &out, &tc).unwrap_or_else(|e| panic!("build: {e} (see {}/aiecc.log)", out.display()));
+    let elf = if flow {
+        let mut skip = std::collections::HashMap::new();
+        for kv in std::env::var("G14D_FLOW_SKIP").unwrap_or_default().split(',').filter(|v| !v.is_empty()) {
+            let (k, v) = kv.split_once(':').unwrap();
+            skip.insert(k.parse().unwrap(), v.parse().unwrap());
+        }
+        let split = std::env::var("G14D_FLOW_SPLIT").is_ok();
+        let opt = g14d_face::npu_flow::FlowOptions { skip_depth: skip, split, target: std::env::var("G14D_FLOW_TARGET").unwrap_or("npu2".into()) };
+        for (k, w) in g14d_face::npu_flow::workers(&q, split).unwrap().iter().enumerate() {
+            eprintln!("W{k}: {w:?}");
+        }
+        g14d_face::npu_flow::build(&q, &yp, &opt, &out, &tc)
+    } else {
+        npu::build_grouped(p, &out, &tc, group)
+    }.unwrap_or_else(|e| panic!("build: {e} (see {}/aiecc.log)", out.display()));
     eprintln!("built {} in {:.1} s", elf.display(), t.elapsed().as_secs_f64());
 
     let sz = p.sizes();

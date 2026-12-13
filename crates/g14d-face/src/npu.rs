@@ -344,14 +344,19 @@ fn blocked(nb: usize, rows: usize, c: usize, cb: usize, wp: usize) -> Dims {
     if nb == 1 { contiguous(rows * c * wp, 1) } else { ([nb, rows, cb / 8, wp * 8], [cb * wp, c * wp, wp * 8, 1]) }
 }
 
-fn layer_device(i: usize, l: &Layer, sz: &Sizes) -> String {
+/// One layer: (tiles, FIFOs, kernel declaration and core, for inside an `aie.device`; its runtime-sequence ops).
+/// `col`: column constraint for its tiles (several layers in one device), or None (placer's choice).
+fn layer_parts(i: usize, l: &Layer, sz: &Sizes, col: Option<usize>) -> (String, String) {
     let sym = l.symbol(i);
     let (wpi, wpo) = (wp(l.w), wp(l.wo()));
     let nb = l.blocks();
     let blk = l.block_prm();
     let mut s = String::new();
-    let _ = writeln!(s, "  aie.device(npu2_1col) @l{i} {{");
-    s += "    %core = aie.logical_tile<CoreTile>(?, ?)\n    %shim_i = aie.logical_tile<ShimNOCTile>(?, ?)\n    %shim_p = aie.logical_tile<ShimNOCTile>(?, ?)\n    %shim_o = aie.logical_tile<ShimNOCTile>(?, ?)\n";
+    let c = col.map(|c| c.to_string()).unwrap_or("?".into());
+    let _ = writeln!(s, "    %core{i} = aie.logical_tile<CoreTile>({c}, ?)");
+    for t in ["i", "p", "o"] {
+        let _ = writeln!(s, "    %shim_{t}{i} = aie.logical_tile<ShimNOCTile>({c}, ?)");
+    }
     // act: main input rows; side: params (conv) or the low-resolution input (UpAdd)
     let (a_el, o_el, a_depth) = match l.kind {
         Kind::Pw { ic, ob, .. } => (ic * wpi, ob * wpo, 2),
@@ -364,11 +369,11 @@ fn layer_device(i: usize, l: &Layer, sz: &Sizes) -> String {
         Kind::UpAdd { cb, .. } => Some((format!("low{i}"), cb * wp(l.w / 2), 2)),
         Kind::MaxPool { .. } => None,
     };
-    let _ = writeln!(s, "    aie.objectfifo @act{i}(%shim_i, {{%core}}, {a_depth} : i32) : !aie.objectfifo<memref<{a_el}xi8>>");
+    let _ = writeln!(s, "    aie.objectfifo @act{i}(%shim_i{i}, {{%core{i}}}, {a_depth} : i32) : !aie.objectfifo<memref<{a_el}xi8>>");
     if let Some((name, n, depth)) = &side {
-        let _ = writeln!(s, "    aie.objectfifo @{name}(%shim_p, {{%core}}, {depth} : i32) : !aie.objectfifo<memref<{n}xi8>>");
+        let _ = writeln!(s, "    aie.objectfifo @{name}(%shim_p{i}, {{%core{i}}}, {depth} : i32) : !aie.objectfifo<memref<{n}xi8>>");
     }
-    let _ = writeln!(s, "    aie.objectfifo @out{i}(%core, {{%shim_o}}, 2 : i32) : !aie.objectfifo<memref<{o_el}xi8>>");
+    let _ = writeln!(s, "    aie.objectfifo @out{i}(%core{i}, {{%shim_o{i}}}, 2 : i32) : !aie.objectfifo<memref<{o_el}xi8>>");
     let a_t = format!("memref<{a_el}xi8>");
     let o_t = format!("memref<{o_el}xi8>");
     let p_t = side.as_ref().map(|(_, n, _)| format!("memref<{n}xi8>")).unwrap_or_default();
@@ -379,7 +384,8 @@ fn layer_device(i: usize, l: &Layer, sz: &Sizes) -> String {
         Kind::UpAdd { .. } => format!("{p_t}, {a_t}, {o_t}, i32, i32, i32"),
     };
     let _ = writeln!(s, "    func.func private @{sym}({sig}) attributes {{link_with = \"{sym}.o\"}}");
-    s += "    %0 = aie.core(%core) {\n      %c0 = arith.constant 0 : index\n      %c1 = arith.constant 1 : index\n";
+    let _ = write!(s, "    %cp{i} = aie.core(%core{i}) {{\n");
+    s += "      %c0 = arith.constant 0 : index\n      %c1 = arith.constant 1 : index\n";
     let _ = writeln!(s, "      %nb = arith.constant {nb} : index\n      %sh = arith.constant {} : i32", l.shift);
     s += "      scf.while : () -> () {\n        %true = arith.constant true\n        scf.condition(%true)\n      } do {\n";
     s += "        scf.for %b = %c0 to %nb step %c1 {\n";
@@ -461,16 +467,8 @@ fn layer_device(i: usize, l: &Layer, sz: &Sizes) -> String {
     s += "        }\n        scf.yield\n      }\n      aie.end\n    } ";
     s += &g14d_npu::mlir::core_attrs(&[("stack_size", 4096)]);
     s += "\n";
-
-    // runtime sequence
-    let _ = writeln!(
-        s,
-        "    aie.runtime_sequence @s{i}(%in: {}, %prm: {}, %out: {}, %scr: {}) {{",
-        memref(sz.input, "i8"),
-        memref(sz.params, "i8"),
-        memref(sz.out, "i8"),
-        memref(sz.scratch, "i8")
-    );
+    let dev = s;
+    let mut s = String::new();
     let (c, cout) = (l.cin(), l.cout());
     let (in_bd, out_bd): (Dims, Dims) = match l.kind {
         Kind::Pw { oc, ob, .. } => {
@@ -493,12 +491,12 @@ fn layer_device(i: usize, l: &Layer, sz: &Sizes) -> String {
     };
     let main_src = *l.src.last().unwrap();
     let (arg, total) = sz.arg(main_src.buf);
-    let _ = writeln!(s, "      %1 = aiex.dma_configure_task_for @act{i} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%1)", bd(arg, total, main_src.off, in_bd), attrs(&in_bd, false));
+    let _ = writeln!(s, "      %t{i}_1 = aiex.dma_configure_task_for @act{i} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%t{i}_1)", bd(arg, total, main_src.off, in_bd), attrs(&in_bd, false));
     match l.kind {
         Kind::Pw { .. } | Kind::Dw { .. } => {
             let _ = writeln!(
                 s,
-                "      %2 = aiex.dma_configure_task_for @prm{i} {{\n        {}\n        aie.end\n      }}\n      aiex.dma_start_task(%2)",
+                "      %t{i}_2 = aiex.dma_configure_task_for @prm{i} {{\n        {}\n        aie.end\n      }}\n      aiex.dma_start_task(%t{i}_2)",
                 bd("%prm", sz.params, l.prm_off, contiguous(l.prm_len, 1))
             );
         }
@@ -506,18 +504,18 @@ fn layer_device(i: usize, l: &Layer, sz: &Sizes) -> String {
             let low = l.src[0];
             let (arg, total) = sz.arg(low.buf);
             let d = blocked(nb, l.h / 2, c, cb, wp(l.w / 2));
-            let _ = writeln!(s, "      %2 = aiex.dma_configure_task_for @low{i} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%2)", bd(arg, total, low.off, d), attrs(&d, false));
+            let _ = writeln!(s, "      %t{i}_2 = aiex.dma_configure_task_for @low{i} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%t{i}_2)", bd(arg, total, low.off, d), attrs(&d, false));
         }
         Kind::MaxPool { .. } => {}
     }
     let (arg, total) = sz.arg(l.dst.buf);
-    let _ = writeln!(s, "      %3 = aiex.dma_configure_task_for @out{i} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%3)", bd(arg, total, l.dst.off, out_bd), attrs(&out_bd, true));
-    s += "      aiex.dma_await_task(%3)\n      aiex.dma_free_task(%1)\n";
+    let _ = writeln!(s, "      %t{i}_3 = aiex.dma_configure_task_for @out{i} {{\n        {}\n        aie.end\n      }}{}\n      aiex.dma_start_task(%t{i}_3)", bd(arg, total, l.dst.off, out_bd), attrs(&out_bd, true));
+    let _ = writeln!(s, "      aiex.dma_await_task(%t{i}_3)\n      aiex.dma_free_task(%t{i}_1)");
     if side.is_some() {
-        s += "      aiex.dma_free_task(%2)\n";
+        let _ = writeln!(s, "      aiex.dma_free_task(%t{i}_2)");
     }
-    s += "      aiex.dma_free_task(%3)\n    }\n  }\n";
-    s
+    let _ = writeln!(s, "      aiex.dma_free_task(%t{i}_3)");
+    (dev, s)
 }
 
 impl Plan {
@@ -526,17 +524,36 @@ impl Plan {
     }
 }
 
-/// The whole network as one module: entry `main:run(input, params, output, scratch)`.
-pub fn mlir(p: &Plan) -> String {
+/// The whole network as one module: entry `main:run(input, params, output, scratch)`. Layers are put `group` to a
+/// device (one column each, `npu2_<group>col`; group 1 = `npu2_1col`); the devices are chained by `aiex.configure`,
+/// and inside a device the layers run one after another from its runtime sequence (no reconfiguration).
+pub fn mlir_grouped(p: &Plan, group: usize) -> String {
     let sz = p.sizes();
+    let target = if group == 8 { "npu2".to_string() } else { format!("npu2_{group}col") };
     let types = [memref(sz.input, "i8"), memref(sz.params, "i8"), memref(sz.out, "i8"), memref(sz.scratch, "i8")];
     let mut chain = Chain::new();
-    for (i, l) in p.layers.iter().enumerate() {
-        chain.stage(&format!("l{i}"), &format!("s{i}"), &layer_device(i, l, &sz), &["%in", "%prm", "%out", "%scr"], &types);
+    for (g, chunk) in p.layers.chunks(group).enumerate() {
+        let (mut dev, mut seq) = (String::new(), String::new());
+        for (k, l) in chunk.iter().enumerate() {
+            let i = g * group + k;
+            let (d, s) = layer_parts(i, l, &sz, if group == 1 { None } else { Some(k) });
+            dev += &d;
+            seq += &s;
+        }
+        let device = format!(
+            "  aie.device({target}) @g{g} {{\n{dev}    aie.runtime_sequence @s{g}(%in: {}, %prm: {}, %out: {}, %scr: {}) {{\n{seq}    }}\n  }}\n",
+            types[0], types[1], types[2], types[3]
+        );
+        chain.stage(&format!("g{g}"), &format!("s{g}"), &device, &["%in", "%prm", "%out", "%scr"], &types);
     }
     let names = ["%in", "%prm", "%out", "%scr"];
     let params: Vec<(&str, String)> = names.iter().zip(types).map(|(n, t)| (*n, t)).collect();
-    chain.module("main", "npu2_1col", &params)
+    chain.module("main", &target, &params)
+}
+
+/// One layer per stage (`npu2_1col`).
+pub fn mlir(p: &Plan) -> String {
+    mlir_grouped(p, 1)
 }
 
 /// Shared kernel sources (`crates/g14d-npu/kernels`).
@@ -546,8 +563,13 @@ pub fn kernel_dir() -> PathBuf {
 
 /// Write the design into `dir`, compile each layer's kernel with Peano and the module with `aiecc` → `dir/design.elf`.
 pub fn build(p: &Plan, dir: &Path, tc: &Toolchain) -> Result<PathBuf, String> {
+    build_grouped(p, dir, tc, 1)
+}
+
+/// [`build`] with `group` layers per device ([`mlir_grouped`]).
+pub fn build_grouped(p: &Plan, dir: &Path, tc: &Toolchain, group: usize) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("design.mlir"), mlir(p)).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("design.mlir"), mlir_grouped(p, group)).map_err(|e| e.to_string())?;
     std::thread::scope(|s| {
         let jobs: Vec<_> = p
             .layers
@@ -556,7 +578,11 @@ pub fn build(p: &Plan, dir: &Path, tc: &Toolchain) -> Result<PathBuf, String> {
             .map(|(i, l)| {
                 s.spawn(move || {
                     let (src, defs) = l.kernel(i);
-                    let extra: Vec<String> = defs.split(' ').map(String::from).collect();
+                    let mut extra: Vec<String> = defs.split(' ').map(String::from).collect();
+                    // research hook, e.g. G14D_NPU_KERNEL_DEFS=-DKERNEL_NOP to time data movement alone
+                    if let Ok(more) = std::env::var("G14D_NPU_KERNEL_DEFS") {
+                        extra.extend(more.split_whitespace().map(String::from));
+                    }
                     tc.compile_kernel(&kernel_dir().join(src), &dir.join(format!("{}.o", l.symbol(i))), &extra)
                 })
             })

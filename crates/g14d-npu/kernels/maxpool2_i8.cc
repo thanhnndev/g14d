@@ -13,6 +13,9 @@ static_assert(WPI % 8 == 0 && WPO % 4 == 0 && CB % 8 == 0, "groups of 8");
 } // namespace
 
 extern "C" void MP_SYMBOL(const int8_t *__restrict r0, const int8_t *__restrict r1, int8_t *__restrict out) {
+#ifdef KERNEL_NOP
+  return;
+#endif
   for (int g = 0; g < CB / 8; g++) {
     const int8_t *a = r0 + g * WPI * 8, *b = r1 + g * WPI * 8;
     int8_t *o = out + g * WPO * 8;

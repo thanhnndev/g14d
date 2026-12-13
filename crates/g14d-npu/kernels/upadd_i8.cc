@@ -14,6 +14,9 @@ static_assert(WP % 8 == 0 && WPL * 2 >= WP && CB % 8 == 0, "shapes");
 
 extern "C" void UA_SYMBOL(const int8_t *__restrict low, const int8_t *__restrict high, int8_t *__restrict out,
                           const int32_t ma, const int32_t mb, const int32_t shift) {
+#ifdef KERNEL_NOP
+  return;
+#endif
   const aie::saturation_mode saved_sat = aie::swap_saturation(aie::saturation_mode::saturate);
   const aie::rounding_mode saved_rnd = aie::swap_rounding(aie::rounding_mode::positive_inf);
   const aie::vector<int16, 32> va = aie::broadcast<int16, 32>((int16_t)ma);

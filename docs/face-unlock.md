@@ -314,9 +314,66 @@ frames:
 - Both designs stay open in one process: two hardware contexts, 161 ms to open together.
 
 **Still open:**
-- The ~100–150 µs fixed cost per layer stage (41 stages) dominates YuNet's small layers. Fusing pw+dw pairs, or
-  splitting layers over columns, would cut it.
+- ~~The ~100–150 µs fixed cost per layer stage dominates YuNet's small layers.~~ Solved for YuNet; see the next
+  section.
 - The SFace threshold, and FAR/FRR with several people.
+
+#### Measured: where the per-layer cost goes, and YuNet as one dataflow design (2026-12-13)
+
+**What costs what.** Kernels compiled with `-DKERNEL_NOP` time data movement and orchestration alone. Times are p50
+of 300 runs, including input and output sync.
+
+| Design | Time | What it shows |
+|---|---|---|
+| 8 YuNet layers, one 8-column device, no reconfiguration | 217 µs | about 20 µs per layer of DMA + sync |
+| Same 8 layers, one 1-column device per layer | 1007 µs | about 110 µs per `aiex.configure` (LOAD_PDI) of a 1-column device |
+| 9 layers on 8 columns (two devices) | 833 µs | switching between 8-column devices costs about 600 µs |
+| All 41 YuNet layers, layer per stage, no compute | 4.9 ms | reconfiguration is most of the 5.8 ms |
+
+So the fixed cost is the reconfiguration between devices, not the layers. Grouping layers into multi-column devices
+(`npu::mlir_grouped`, one layer per column, sequenced by the runtime sequence) helps only part way:
+
+| YuNet layers per device | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| p50 | 5.7–6.4 ms | 5.3 ms | 4.56 ms | 4.48 ms |
+
+The best fix is what mlir-aie's own MobileNet / YOLO26n examples do: one device for the whole network,
+`programming_examples/ml/mobilenet` and `ml/yolo26n` upstream.
+- Layers become workers on separate cores.
+- Rows stream core to core through ObjectFifos.
+- Weights are baked into core memory.
+- Skips are held in memtiles.
+
+**YuNet as one dataflow design (`npu_flow.rs`).**
+- The 41 layers are grouped into 17 workers. Each worker is an optional input stage (rows, 2×2 max-pool or FPN
+  up-add), then pw convs, then a dw 3×3, all on one core.
+- Inside a core, the pw output feeds the dw through a same-tile ObjectFifo of depth 4: a 3-row window plus one row
+  being written.
+- The FPN skips P3 and P4 wait in memtile FIFOs (link). Depths of 24 and 12 rows work; 16 and 8 deadlock (the
+  pipeline lag is ~20 rows of 28 for P3).
+- The design is wrapped as one configured stage: a main device with cores of its own is not loaded by the full-ELF
+  flow, and it hung until wrapped.
+- Same kernels and parameter blobs as before.
+
+| YuNet on the NPU | p50 | p99 |
+|---|---|---|
+| Layer per stage (before) | 5.8 ms | 6.2–6.7 ms |
+| **One dataflow device, 17 cores, `npu2` or `npu2_5col`** | **0.59 ms** | **0.64 ms** |
+| Same, first worker split in two (18 cores) | 0.53–0.60 ms | 0.65–0.85 ms |
+| Same, no compute (`KERNEL_NOP`) | 0.11 ms | 0.14 ms |
+
+- Bit-exact on 8/8 frames.
+- `npu2_5col` is as fast as 8 columns and leaves 3 columns free for the mic denoiser.
+- What remains is compute on the 160×112 workers. Splitting their rows over two cores is the next lever there.
+
+**SFace** is the other way round: compute-bound, so grouping barely helps.
+
+| SFace layers per device | 1 | 4 | 8 |
+|---|---|---|---|
+| p50 | 6.96 ms | 6.29 ms | 6.76 ms |
+
+A dataflow design does not fit as is, because its pw weights (up to 1024×1024 int8) exceed core memory. Its lever is
+splitting each layer over several cores or columns, with weights streamed through memtiles.
 
 #### How a Rust program can run a CNN on the XDNA2 NPU (survey 2026-12-13)
 

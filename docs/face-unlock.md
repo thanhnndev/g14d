@@ -714,6 +714,35 @@ Not measured yet:
   validated. The scores of the right person reached 0.67–0.90.
 - Lighting, glasses, and a printed photo against the lit-by-emitter check.
 
+### Login keyring with face login: what changes, and how to get back (2026-12-13)
+
+It is still the GNOME keyring. Your secrets stay in `~/.local/share/keyrings/`, apps still use
+`org.freedesktop.secrets`, Seahorse still shows them. Only the password that opens the `login` keyring changes:
+
+- Before: the `login` keyring opens with your login password, which `pam_gnome_keyring` gets from what you type.
+- After `g14d-face-keyring setup`: it opens with a random 44-character password. g14d-faced keeps that password sealed
+  with this machine's TPM (`/var/lib/g14d/face/<uid>.keyring.cred`, root 0600, `systemd-creds --with-key=tpm2`, no
+  PCRs). At login, `pam_g14face.so keyring` in `/etc/pam.d/greetd` gets it from the service and hands it to
+  `pam_gnome_keyring` in place of the typed password. So a face login and a password login both open the keyring, and
+  a later change of the login password does not touch it.
+
+**Recovery key.** `setup` prints the random password once, and `g14d-face-keyring recovery-key` shows it again
+(polkit asks for your password or face each time). Keep it in a password manager or on paper, not only on this disk.
+
+What can go wrong, and what to do:
+
+| Situation | What you see | What to do |
+|---|---|---|
+| Face not recognised at login | password prompt | type your login password: the keyring still opens (the `keyring` line runs after the password too) |
+| g14d-faced stopped or not installed at login | login works with the password; then a "login keyring" unlock prompt | type the recovery key; start the service again |
+| TPM cleared / reset, motherboard swap, `/var/lib/g14d/face` deleted | keyring unlock prompt after every login | type the recovery key, then `g14d-face-keyring restore` (it takes the old password from the service; if the service cannot open it, change the keyring password in Seahorse from the recovery key to your login password) |
+| You want to stop using it | | `g14d-face-keyring restore`: asks for a new keyring password (use your login password), changes the keyring to it and deletes the sealed copy. If the change fails, it prints the current password so nothing is lost |
+| Uninstall | `install.sh uninstall` refuses | run `g14d-face-keyring restore` as that user first, then remove the `pam_g14face.so` lines, then uninstall |
+
+Without the recovery key, a lost TPM seal means the `login` keyring cannot be opened again: that is the same as
+forgetting a keyring password. Hence the key is shown at setup and is one command away afterwards. The settings window
+will show the keyring state, the recovery key and "move back to a password" on the Face unlock page.
+
 ### PAM socket protocol (v1, 2026-12-13)
 
 Between `pam_g14face.so` and `g14d-faced`. Plain text lines ending in `\n`, UTF-8, at most 512 bytes each. One

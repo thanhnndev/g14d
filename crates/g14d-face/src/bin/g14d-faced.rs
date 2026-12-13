@@ -499,6 +499,23 @@ impl Face {
         r.map_err(failed)
     }
 
+    /// Show the caller their sealed login keyring password: the recovery key, to keep somewhere safe. If the TPM is
+    /// cleared or the sealed file is lost, typing it at the keyring's unlock prompt opens the keyring.
+    async fn get_keyring_secret(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<Vec<u8>> {
+        let uid = self.authorize(conn, &hdr, ACTION_KEYRING).await?;
+        let dir = self.core.cfg.state_dir.clone();
+        let r = blocking::unblock(move || g14d_face::keyring::unseal(&dir, uid)).await;
+        eprintln!(
+            "g14d-faced: keyring recovery key shown to uid {uid}: {}",
+            r.is_ok()
+        );
+        r.map_err(failed)
+    }
+
     /// Give the caller their sealed login keyring password (to move the keyring back to a password) and forget it.
     async fn take_keyring_secret(
         &self,

@@ -4,6 +4,8 @@
 //!                               random password and has g14d-faced keep it sealed with the TPM
 //!   g14d-face-keyring restore   gives the keyring a password you choose and has g14d-faced forget the sealed one
 //!   g14d-face-keyring status
+//!   g14d-face-keyring recovery-key  prints the sealed password: keep it in a password manager or on paper; if the
+//!                               TPM is cleared or the sealed file lost, typing it at the keyring prompt opens it
 //!   g14d-face-keyring check     only checks a password against the login keyring
 //!
 //! After `setup`, `pam_g14face.so keyring` in /etc/pam.d/greetd hands the sealed password to pam_gnome_keyring at
@@ -31,7 +33,10 @@ fn main() {
             "restore" => restore().await,
             "status" => status().await,
             "check" => check().await,
-            _ => Err("usage: g14d-face-keyring setup | restore | status | check".into()),
+            "recovery-key" => recovery_key().await,
+            _ => Err(
+                "usage: g14d-face-keyring setup | restore | status | recovery-key | check".into(),
+            ),
         }
     });
     if let Err(e) = r {
@@ -161,6 +166,14 @@ async fn setup() -> Result<(), String> {
     }
     change(&ses, &s, &secret, &secret).await?;
     println!("Done: the login keyring now opens with a password sealed in this machine's TPM.");
+    println!();
+    println!("Recovery key (keep it in a password manager or on paper, not on this disk only):");
+    println!("    {}", String::from_utf8_lossy(&secret));
+    println!(
+        "If the TPM is ever cleared or /var/lib/g14d/face is lost, type it at the keyring's unlock prompt."
+    );
+    println!("`g14d-face-keyring recovery-key` shows it again.");
+    println!();
     println!(
         "Add `auth optional pam_g14face.so keyring` above pam_gnome_keyring in /etc/pam.d/greetd (see docs),"
     );
@@ -222,5 +235,22 @@ async fn check() -> Result<(), String> {
     let p = ask("Login keyring password to check: ")?;
     change(&ses, &s, &p, &p).await?;
     println!("correct");
+    Ok(())
+}
+
+async fn recovery_key() -> Result<(), String> {
+    let sys = Connection::system().await.map_err(err)?;
+    let m = sys
+        .call_method(
+            Some(FACE),
+            FACE_PATH,
+            Some(FACE_IFACE),
+            "GetKeyringSecret",
+            &(),
+        )
+        .await
+        .map_err(|e| format!("g14d-faced: {e}"))?;
+    let secret: Vec<u8> = m.body().deserialize().map_err(err)?;
+    println!("{}", String::from_utf8_lossy(&secret));
     Ok(())
 }

@@ -97,6 +97,10 @@ __attribute__((noinline)) static V tanh16(V x) {
 }
 __attribute__((noinline)) static V sig16(V x) { return vadd(vs(0.5f), vmul(vs(0.5f), tanh16(vmul(vs(0.5f), x)))); }
 // tanh / sigmoid to ~1e-5 relative: same approximation with the two-term multiply. Multiplying by 0.5 is exact.
+#ifdef G14D_NATIVE_TANH
+// The core's tanh unit (f32 in, bf16 out: ~3 significant digits)
+static inline V tanh16f(V x) { return tof(aie::tanh<bfloat16>(x)); }
+#else
 __attribute__((noinline)) static V tanh16f(V x) {
   x = aie::max(aie::min(x, vs(7.90531110763549805f)), vs(-7.90531110763549805f));
   V x2 = vmulf(x, x);
@@ -117,5 +121,6 @@ __attribute__((noinline)) static V tanh16f(V x) {
   r = vmulf(r, vsub(vs(2.0f), vmulf(q, r)));
   return vmulf(p, r);
 }
+#endif
 __attribute__((noinline)) static V sig16f(V x) { return vadd(vs(0.5f), vmulf(vs(0.5f), tanh16f(vmulf(vs(0.5f), x)))); }
 } // namespace g14d

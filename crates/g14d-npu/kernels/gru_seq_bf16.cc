@@ -1,17 +1,18 @@
 // One direction of a GRU run over a sequence of W positions within one dispatch (g14d_npu::ops::gru_seq), e.g. one
 // half of DPDFNet2's intra-frame bidirectional GRU. Input and hidden size 64. h starts at 0 every dispatch.
 //
-// The recurrent matrix R (192 x 64 bf16, kept column-major) stays in the arena for the whole sequence; the input matrix W is streamed
-// once per tile of T positions and the input projections of that tile are computed into gx (T x 192 f32), so the core
-// never holds W and all projections at once. Both matrices arrive transposed (input-major: for each input k, the 192
-// gate rows), so every product is a broadcast MAC over 64 gate rows, never a reduction. Stream: R^T, then bi | bh
-// (384 f32 = 768 slots), then W^T once per tile. order 0: PyTorch r,z,n; 1: ONNX z,r,h (linear_before_reset).
+// The recurrent matrix R (192 x 64 bf16, kept column-major) stays in the arena for the whole sequence: gh = R h is 64
+// broadcast MACs over the 192 gate rows per step. The input matrix W is streamed once per tile of T positions (T a
+// multiple of 4) as 8x8 tiles, and the tile's input projections gx = X W^T + bi (T x 192 f32) are a matrix product on
+// the native 4x8x8 bf16 mmul; the tile's inputs are packed into 4x8 blocks (xa, T x 64 bf16) first. Stream: R^T, then
+// bi | bh (384 f32 = 768 slots), then per tile W as [24 column blocks][8 k-blocks][8][8].
+// order 0: PyTorch r,z,n; 1: ONNX z,r,h (linear_before_reset).
 // x: bf16 [W][64]; y: bf16 [W][64], written at the position's index (reverse = 1 walks W-1 .. 0).
 #include "ops_common.h"
 using namespace g14d;
 
 struct Ctx {
-  int32_t x, y, r, gx, bias, w, t, rev, order, row, tile, phase;
+  int32_t x, y, r, gx, bias, w, t, rev, order, row, tile, phase; // gx: T x 192 f32, then xa: T x 64 bf16
   uint32_t prof[4];
   float h[64];
   float gh[192];
@@ -88,23 +89,37 @@ void g14d_gseq_chunk(uint8_t *a, bfloat16 *w, int32_t ctx) {
     } else if (c->phase == 1) { // biases: 12 units of 64 slots = 384 f32
       float *b = at<float>(a, c->bias) + 32 * c->row;
       for (int i = 0; i < 32; i += 16) stv(b + i, ld((const float *)unit + i));
-      if (++c->row == 12) c->row = 0, c->phase = 2;
-    } else { // W^T for this tile: unit = 64 gate rows (part row % 3) of input column k = row / 3
-      const bfloat16 *X = at<bfloat16>(a, c->x);
-      float *gx = at<float>(a, c->gx);
-      int s0 = c->tile * c->t, s1 = s0 + c->t;
-      if (s1 > c->w) s1 = c->w;
-      const int k = c->row / 3, part = 64 * (c->row % 3);
-      aie::vector<bfloat16, 64> wv = aie::load_v<64>(unit);
-      for (int s = s0; s < s1; s++) {
-        float *g = gx + (s - s0) * 192 + part;
-        aie::accum<accfloat, 64> acc;
-        if (k == 0) acc.from_vector(aie::load_v<64>(at<float>(a, c->bias) + part));
-        else acc.from_vector(aie::load_v<64>(g));
-        acc = aie::mac(acc, aie::broadcast<bfloat16, 64>(X[64 * pos(c, s) + k]), wv);
-        aie::store_v(g, acc.to_vector<float>());
+      if (++c->row == 12) {
+        c->row = 0, c->phase = 2;
+        return; // the rest of this chunk is padding: W starts on a chunk
       }
-      if (++c->row == 192) {
+    } else { // W for this tile: one 8x8 tile per unit, 8 units (k-blocks) per column block nb = row
+      float *gx = at<float>(a, c->gx);
+      bfloat16 *xa = (bfloat16 *)(gx + 192 * c->t);
+      const int s0 = c->tile * c->t, T = c->t;
+      if (c->row == 0) // pack the tile's inputs: xa[pb][kb] = X[4 positions][8 inputs], row-major
+        for (int pb = 0; pb < T / 4; pb++)
+          for (int kb = 0; kb < 8; kb++)
+            for (int i = 0; i < 4; i++) {
+              int s = s0 + 4 * pb + i;
+              aie::vector<bfloat16, 8> v = s < c->w ? aie::load_v<8>(at<bfloat16>(a, c->x) + 64 * pos(c, s) + 8 * kb)
+                                                    : aie::zeros<bfloat16, 8>();
+              aie::store_v(xa + 32 * (8 * pb + kb) + 8 * i, v);
+            }
+      const int nb = c->row;
+      const float *bi = at<float>(a, c->bias) + 8 * nb;
+      aie::vector<float, 8> b8 = aie::load_v<8>(bi);
+      for (int pb = 0; pb < T / 4; pb++) {
+        aie::accum<accfloat, 32> acc;
+        acc.from_vector(aie::concat(b8, b8, b8, b8));
+        aie::mmul<4, 8, 8, bfloat16, bfloat16> m(acc);
+        for (int kb = 0; kb < 8; kb++) m.mac(aie::load_v<32>(xa + 32 * (8 * pb + kb)), aie::load_v<64>(unit + 64 * kb));
+        aie::vector<float, 32> v = m.to_accum().to_vector<float>();
+        float *g = gx + 4 * pb * 192 + 8 * nb;
+        for (int i = 0; i < 4; i++) aie::store_v(g + 192 * i, v.extract<8>(i));
+      }
+      u += 7; // this column block took 8 units
+      if (++c->row == 24) {
         c->row = 0;
         steps(a, c);
         c->tile++;

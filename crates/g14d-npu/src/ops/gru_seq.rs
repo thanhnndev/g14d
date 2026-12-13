@@ -25,8 +25,9 @@ impl GruSeq {
     pub const CTX: usize = 64 + 4 * 64 + 4 * 192;
     pub const R_BYTES: usize = 2 * 192 * 64;
     pub const BIAS_BYTES: usize = 4 * 384;
+    /// gx (tile x 192 f32) and the packed tile inputs (tile x 64 bf16).
     pub fn gx_bytes(&self) -> usize {
-        4 * 192 * self.tile
+        4 * 192 * self.tile + 2 * 64 * self.tile
     }
     pub fn begin_args(&self, ctx: usize, x: usize, y: usize, r: usize, gx: usize, bias: usize) -> Vec<i64> {
         let o = match self.order {
@@ -43,8 +44,15 @@ impl GruSeq {
             s.push(u as u16);
             s.push((u >> 16) as u16);
         }
+        s.resize(s.len().div_ceil(ch) * ch, 0);
+        // W as 8x8 tiles: [24 column blocks nb][8 k-blocks kb][r][c] = W[8 nb + c][8 kb + r]
+        let wt: Vec<u16> = (0..24)
+            .flat_map(|nb| (0..8).flat_map(move |kb| (0..8).flat_map(move |r| (0..8).map(move |c| (nb, kb, r, c)))))
+            .map(|(nb, kb, r, c)| bf16(self.w[(8 * nb + c) * 64 + 8 * kb + r]))
+            .collect();
+        assert!(self.tile.is_multiple_of(4));
         for _ in 0..self.len.div_ceil(self.tile) {
-            s.extend(t(&self.w));
+            s.extend(&wt);
         }
         s.resize(s.len().div_ceil(ch) * ch, 0);
         s

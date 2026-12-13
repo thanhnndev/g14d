@@ -13,6 +13,7 @@ xrt = ["g14d-npu/xrt"]
 
 [dependencies]
 g14d-npu = { path = "../g14d-npu" }
+libc = "0.2"
 
 [[bin]]
 name = "face-npu-run"

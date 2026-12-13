@@ -102,11 +102,28 @@ Not measured yet. Published numbers (YuNet ~1.6 ms at 320×320 on a desktop i7; 
 the budget is dominated by camera start, exposure settling and how many frames are required, not by the models. To be
 measured (section 3).
 
-### NPU
+### NPU (target)
 
-Not now. Both shortlisted models are small plain CNNs with official INT8 ONNX, which is the kind of model the Vitis AI
-EP compiles, but ONNX on the NPU is blocked ([npu-onnx.md](npu-onnx.md)). With ~20 ms of compute per attempt the NPU
-would save little; CPU first.
+Decided with the user 2026-12-13: **face unlock has to run on the NPU.** CPU is the first benchmark baseline and the
+fallback when the NPU stack is missing or broken, not the end state. ONNX on the NPU is still blocked on the Ryzen AI
+SDK ([npu-onnx.md](npu-onnx.md)), so the work is split so that nothing has to be redone when it unblocks:
+
+- **Models.** Both shortlisted models are small plain CNNs (conv / BN / PReLU / pooling), the class the Vitis AI EP
+  compiles for XDNA2 (INT8 or BF16 CNNs). Use **static input shapes** for the NPU: YuNet `2023mar` (fixed shape) rather
+  than `2026may` (dynamic H×W), at one fixed size (e.g. 640×400 or a 320-wide downscale), and SFace at 112×112, batch 1.
+- **Quantisation.** The zoo's `_int8` files are ONNX Runtime dynamic/static-quantised for CPU; whether the Vitis AI EP
+  accepts them as-is or needs its own QDQ quantisation (AMD Quark, calibrated on IR frames from this camera) is to be
+  checked with the SDK. Calibration frames are taken at runtime and never stored in the repo.
+- **Runtime.** `ort` with `load-dynamic`: the service loads Arch's `libonnxruntime.so` (CPU EP) today and the Ryzen
+  AI `libonnxruntime.so` with the Vitis AI EP later, chosen at start-up; on any EP error it falls back to CPU and says
+  so in the log. The compiled NPU model is cached under `/var/lib/g14d/face/` (root) so the compile cost is paid once.
+- **Service.** The root service needs `/dev/accel/accel0` and a memlock limit ≥ 64 MB (`xrt-smi` needed that,
+  [baseline](baseline.md#npu)): `LimitMEMLOCK=infinity` in the unit, `DeviceAllow=/dev/accel/accel0 rw` and
+  `/dev/video2` if the unit is sandboxed.
+- **Measure.** Per model: share of ops placed on the NPU vs CPU fallback (EP report), per-frame latency p50/p99 CPU vs
+  NPU, first-inference (cold) cost after the service starts, and accuracy drift INT8-NPU vs fp32-CPU (distance between
+  embeddings of the same frames). The XRT dispatch floor is ~50 µs warm, ~4× slower cold
+  ([baseline](baseline.md#npu)); for a socket-activated service the cold path is the one that matters.
 
 ### Howdy (design reference, not code)
 
@@ -149,7 +166,7 @@ Crates for the implementation (versions from crates.io, 2026-12-12; nothing fetc
 
 | Slot | First choice | Why | Compared against (benchmark only, not shipped) |
 |---|---|---|---|
-| Detector | YuNet `2026may` fp32 + `2023mar_int8` | MIT, tiny, 5 landmarks, official INT8 | SCRFD-500M-KPS (NC) from `buffalo_s`, if the user agrees |
+| Detector | YuNet `2023mar` fp32 + `_int8` (fixed shape, needed for the NPU); `2026may` for CPU-only checks | MIT, tiny, 5 landmarks, official INT8 | SCRFD-500M-KPS (NC) from `buffalo_s`, if the user agrees |
 | Embedder | SFace fp32 + INT8 | Apache-2.0, official INT8, MobileFaceNet-sized | ArcFace w600k_mbf (NC) from `buffalo_s`, if the user agrees |
 | Liveness | lit − dark statistics (own) | native to this camera, no licence issue | — |
 

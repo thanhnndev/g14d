@@ -314,8 +314,8 @@ What this machine has (checked 2026-12-12, read-only):
 - ◐ Pipeline (model survey with licences done, [face-unlock.md §2](docs/face-unlock.md#2-models); shortlist YuNet
   (MIT) + SFace (Apache-2.0), both official ONNX + INT8; InsightFace / AdaFace / EdgeFace weights are non-commercial;
   benchmark downloads await a yes): IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
-  liveness check (IR reflectance / several frames). Candidate models in ONNX (CPU first; NPU is optional and depends on
-  Phase 1a). Check each model's **licence** — many face-recognition weights are non-commercial only.
+  liveness check (IR reflectance / several frames). Candidate models in ONNX. **Target: run on the NPU** (decided 2026-12-13); CPU is the
+  baseline and fallback while NPU ONNX is blocked (Phase 1a). Plan in [face-unlock.md](docs/face-unlock.md#npu-target). Check each model's **licence** — many face-recognition weights are non-commercial only.
 - ☐ Timeouts and no-camera cases: give up after ~2–3 s, return `PAM_AUTHINFO_UNAVAIL` (never `PAM_AUTH_ERR`, so
   `pam_faillock` does not count it), skip over SSH, when the lid is closed, or when the camera is busy.
 - ☐ PAM conversation: send a `PAM_TEXT_INFO` ("Looking for your face…"). Verify how noctalia-greeter and the Noctalia

@@ -6,15 +6,17 @@
 //! | reply | PAM |
 //! |---|---|
 //! | `MATCH <score> <model_id>` | `PAM_SUCCESS` |
-//! | `NOMATCH <score>` | `PAM_AUTH_ERR` |
-//! | `UNAVAIL`, malformed, closed, timeout, no service | `PAM_AUTHINFO_UNAVAIL` |
+//! | `NOMATCH <score>`, `UNAVAIL`, malformed, closed, timeout, no service | `PAM_AUTHINFO_UNAVAIL` |
+//!
+//! Never `PAM_AUTH_ERR`: a face miss must not fail a `required` line or look like a wrong password, so the
+//! password prompt that follows runs at once and `pam_faillock` (which only counts after `pam_unix`) sees nothing.
 //!
 //! Build: `cargo build --release -p pam-g14face` gives `target/release/libpam_g14face.so`; install it as
 //! `/usr/lib/security/pam_g14face.so` (root 0755). The PAM lines are the user's to add (see the GUI / docs).
 //!
 //! Module arguments:
 //! - `off`: return `PAM_AUTHINFO_UNAVAIL` at once.
-//! - `timeout_ms=N`: what the service may spend (default 2500); the module waits N + 1000 ms at most.
+//! - `timeout_ms=N`: what the service may spend (default 2500); the module waits N + 500 ms at most (3 s with the default).
 //! - `socket_dir=DIR`: use `DIR/{root,user}.sock` instead of `/run/g14d-face` (tests).
 //! - `quiet`: show no `INFO` text (for greeters that answer the first message with the typed password).
 //! - `keyring`: no face; as root, fetch the user's sealed login keyring password from the service and set it as
@@ -303,8 +305,8 @@ fn authenticate(pamh: *mut pam_handle_t, flags: c_int, args: Args) -> c_int {
             }
             PAM_SUCCESS
         }
-        Verdict::NoMatch => PAM_AUTH_ERR,
-        Verdict::Unavail => PAM_AUTHINFO_UNAVAIL,
+        // A face miss is not a failed password: never PAM_AUTH_ERR (docs/face-unlock.md, fallback).
+        Verdict::NoMatch | Verdict::Unavail => PAM_AUTHINFO_UNAVAIL,
     }
 }
 

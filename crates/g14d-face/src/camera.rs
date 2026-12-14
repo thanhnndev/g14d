@@ -122,6 +122,18 @@ pub fn find() -> Option<PathBuf> {
     })
 }
 
+/// The laptop lid is closed (ACPI `/proc/acpi/button/lid/*/state` says `closed`): the camera then sees the
+/// keyboard, so an attempt would only burn its timeout. No lid file means open.
+pub fn lid_closed() -> bool {
+    std::fs::read_dir("/proc/acpi/button/lid")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            std::fs::read_to_string(e.path().join("state")).is_ok_and(|s| s.contains("closed"))
+        })
+}
+
 struct Mapped {
     ptr: *mut libc::c_void,
     len: usize,

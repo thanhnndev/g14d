@@ -224,6 +224,9 @@ impl Core {
             Ok(m) => m,
             Err(e) => return Outcome::Unavail(e),
         };
+        if camera::lid_closed() {
+            return Outcome::Unavail("the lid is closed".into());
+        }
         let threshold = self.store.settings().threshold as f32;
         let Some(mut slot) = self.lock(deadline) else {
             return Outcome::Unavail("the camera is busy".into());

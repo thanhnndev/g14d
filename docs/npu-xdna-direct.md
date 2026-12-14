@@ -1,14 +1,16 @@
 # NPU without XRT: talking to amdxdna directly
 
-Status: crate `crates/g14d-xdna` works on the GA403WM: **bit-exact against XRT on the three DPDFNet2 designs of
-the mic**, same dispatch latency, less CPU per paced dispatch, one thread instead of two, and 2.5 MB instead of
-6.5 MB RSS before the NPU is opened. The XRT host in `g14d-npu` stays the default until the main chat switches it.
+Status: crate `crates/g14d-xdna` runs every g14d design on the GA403WM, **bit-exact against XRT**: the three
+DPDFNet2 designs of the mic (xclbin + instruction stream) and the eight full-ELF designs of face and `ops::chain`.
+Same dispatch latency, the same or less CPU, fewer threads, less memory. `g14d_npu::host` uses it (feature
+`xdna`, now what mic and face build with); the XRT host stays as a fallback (feature `xrt`, `G14D_NPU_HOST=xrt`).
+The mic's PipeWire process idles at 10 MB with it, against 36–68 MB with XRT (see the results).
 
 ## Why
 
-- The mic's PipeWire filter-chain process is ~35 MB RSS idle against ~10 MB for the speaker chain. The ~25 MB is
-  `libxrt_core`, `libxrt_coreutil`, `libxrt_driver_xdna` and their C++/boost dependencies, mapped as soon as the
-  LADSPA plugin is loaded, even if the NPU is never opened.
+- The mic's PipeWire filter-chain process is ~35 MB RSS idle against ~10 MB for the speaker chain. Measured
+  (results below): ~4.5 MB of it is the XRT libraries and `libstdc++` that stay mapped after first use, the rest
+  is memory glibc keeps after the worker and XRT's threads free it.
 - XRT starts a thread per hardware queue (`hwq::process_pending_queue`, sleeping on a condition variable) and keeps
   a device object, an xclbin registry, a kernel/arg metadata model and a buffer cache per process.
 - Building needs the system XRT and the out-of-tree `xrt-plugin-amdxdna` (a 1.7 GB build directory).
@@ -91,28 +93,80 @@ registration, memory topology, connectivity: the instruction buffer is a `DEV` B
 ## What we drop from XRT
 
 - The xclbin registry, UUIDs, `xrt::device` / `hw_context` objects, kernel argument metadata at run time (the
-  register map is built once per design and patched in place), the run object model.
+  register map is built once per design and patched in place), the run object model, the ELF section-buffer
+  machinery (we keep one patched copy of the control code per design).
 - The pending-queue thread per hardware queue (we submit from the caller's thread; one in-flight command per
   design is all g14d uses).
-- C++ exceptions, the INI config reader, trace points, BO dumps, the buffer cache, `xrt::ext::bo` and the ELF
-  module loader.
+- C++ exceptions, the INI config reader, trace points, BO dumps, the buffer cache, `xrt::ext::bo`, ELFIO,
+  preemption save/restore buffers and control packets (none of our ELFs has them).
 - Build-time dependencies: no C++ compiler, no XRT headers, no `xrt-plugin-amdxdna` build.
+
+## Full-ELF designs (face, `ops::chain`)
+
+`aiecc --get-full-elf` writes an AIE2P ELF32 (OS/ABI 69, ABI version 0x21 → "group ELF", major 2). Repackaging
+these as xclbin + insts is not possible for the chain designs: each layer is its own `aie.device`, and the control
+code reloads the array between layers with `load_pdi` ops that point at `.pdi.N` sections. So `elf.rs` reads the ELF
+the way XRT's `elf_aie_gen2` does (`xrt_elf.cpp`, `elf_patcher.cpp`, `xrt_module.cpp` `module_run_aie_gen2`):
+
+| piece | where |
+|---|---|
+| kernel `main:run` | the `.group` section whose signature symbol is the sub-kernel object `run`; that symbol's `st_shndx` is the index of the kernel function symbol `_Z4mainPcPcPcPc` (demangled up to `(`) |
+| control code | the group's `.ctrltext*` member sections, concatenated |
+| PDIs | `.pdi.N` sections, keyed by name (several sections of one name are concatenated) |
+| patches | `.rela.dyn` (`Elf32_Rela`) into the group's control code; the dynamic symbol's name is the argument index (`"0"`, `"2"`) or the PDI name, its `st_shndx` the patched `.ctrltext` section |
+| partition | first note of `.note.xrt.configuration`: number of columns |
+
+Only two relocation types occur in our ELFs, and only those are accepted:
+
+- `5` = `shim_dma_48`: a shim DMA buffer descriptor at `offset`; `base = ((bd[2] & 0xFFFF) << 32 | bd[1]) +
+  buffer address + addend + 0x8000_0000`, then `bd[1] = base & !3`, `bd[2] = bd[2] & 0xFFFF_0000 | base >> 32`;
+- `8` = `address_64`: the device address of a PDI buffer, two words little end first.
+
+Running one: `CREATE_HWCTX` with `num_tiles = partition columns × core rows` and `max_opc = 0`, **no**
+`CONFIG_CU` (the control code loads the PDIs itself); each PDI and the control code in a `DEV` buffer (XRT: use
+`pdi` / `instruction`, `XRT_BO_FLAGS_CACHEABLE`); on the first dispatch after a buffer change the pristine control
+code is copied, patched and synced. The packet is `ERT_START_NPU_PREEMPT_ELF` (opcode 22, chosen by XRT when the
+ELF has PDI sections): header with count 13, CU mask 1, `ert_npu_preempt_data` (instruction buffer address, save
+and restore buffers 0, instruction size, sizes 0, 0 properties), then argument 0's address. The driver's
+`aie2_cmdlist_fill_npu_elf` takes only the instruction buffer from it and sends `EXEC_NPU_TYPE_ELF`.
 
 ## What we do not cover yet
 
-- **Full-ELF designs** (`aiecc --get-full-elf`, used by face and `g14d_npu::ops::chain`): XRT parses the ELF,
-  configures the context from its PDIs, and *patches* buffer addresses into the control code (`.rela` entries)
-  before sending `ERT_START_NPU`. That is a larger job. The cheaper path is to package those designs as xclbin +
-  instruction stream too (same MLIR, `aiecc --xclbin --npu-insts`), which this crate already runs. To be checked
-  with face (`g14d-face` is owned by another session right now).
-- The XRT recipe flow (`validate.xclbin` + `nop.elf`), used only by the `npu-dispatch` example.
+- The XRT recipe flow (`validate.xclbin` + `nop.elf`), used only by the `npu-dispatch` example; `host::Design::
+  xclbin_elf` needs the `xrt` feature.
+- ELF features none of our designs use: preemption save/restore, control packets, scratch pads, relocation types
+  other than 5 and 8, more than one sub-kernel per kernel (rejected with a clear error).
 - Command chains (`ERT_CMD_CHAIN`, up to 64 commands in one submission): possible later for DPDFNet2's 3 dispatches
   per hop; the packet format is in the BTF (`struct amdxdna_cmd_chain`).
 
+## The switch in g14d-npu
+
+`g14d_npu::host::Design` has the API `xrt::Design` had (`xclbin_insts`, `full_elf`, `add_buffer`, `buffer`,
+`buffer_mut`, `dispatch`, `Error(pub String)`). Feature `xdna` uses g14d-xdna; feature `xrt` is the XRT shim, kept as
+the fallback. With both built in, `xdna` is used unless `G14D_NPU_HOST=xrt` is in the environment at load time.
+
+| crate | feature | host |
+|---|---|---|
+| g14d-denoise | `npu` | xdna |
+| g14d-denoise | `npu-xrt` | xdna, XRT with `G14D_NPU_HOST=xrt` |
+| g14d-mic | `npu` (default) / `npu-xrt` | as g14d-denoise |
+| g14d-face | `npu` | xdna |
+| g14d-face | `xrt` (= `npu` + XRT; the PKGBUILD's flag) | xdna, XRT with `G14D_NPU_HOST=xrt` |
+
+`libg14d_mic.so` and `g14d-faced` built with `npu` need only `libc`, `libm`, `libgcc_s`: no `libxrt_coreutil`, no
+`libstdc++`. g14d-xdna cannot depend on g14d-npu any more (cycle), so the parity and bench examples live in g14d-npu:
+`xdna-parity` (needs both features) and `xdna-bench`.
+
 ## Lifetime and background cost
 
-- Nothing is opened until the first `Device::open` / `Design::load`. The crate links only `libc` (already in the
-  lockfile); a process that never touches the NPU pays only the Rust code it links.
+- Nothing is opened until the first `Design` load. All designs of a process share one device (`Device::shared`:
+  one fd, one heap), as XRT does; it closes when the last design drops. With a device per design, face's four
+  designs held four heaps (280 MB RSS, against 84 MB shared).
+- Who closes: the mic worker (`g14d-denoise/src/rt.rs`) drops its NPU session 3 s after the last hop (`NPU_IDLE`);
+  `g14d-faced` loads the recognizer for an attempt and drops it right after (`warm_minutes` = 0 by default) or
+  after `warm_minutes`. Both drop every `Design`, so the device closes.
+- The crate links only `libc` (already in the lockfile); a process that never touches the NPU pays only the Rust
+  code it links.
 - Every handle is RAII: `Bo`, `HwCtx` and `Device` close their GEM handle / context / fd on drop, in that order
   (a `Design` owns its buffers before its context before its device).
 - The 64 MiB device heap is per open fd and is required by the driver (multiple of 64 MiB, `DEV` BOs live in it).
@@ -128,13 +182,15 @@ registration, memory topology, connectivity: the instruction buffer is a `DEV` B
   uapi (it is shared by XRT and the driver), so a driver change there would break XRT too. Mitigation: the crate
   checks ioctl struct sizes at compile time and the ioctl numbers in a unit test against the 7.3 header, refuses a
   driver whose `DRM_IOCTL_VERSION` name does not start with `amdxdna` (7.3 says `amdxdna_accel_driver`), and the
-  hardware test (`cargo test -p g14d-xdna -- --ignored`) and `examples/parity` should be run on every kernel update.
+  hardware test (`cargo test -p g14d-xdna -- --ignored`) and the `xdna-parity` example should be run on every kernel update.
 - **A wrong address is not reported.** With a bad buffer address (our first try passed `AMDXDNA_INVALID_ADDR`) the
   command still ends `COMPLETED` and the output is simply not written. The hardware test checks the output buffer
   was written; parity against XRT is the real check.
 - **Firmware behaviour XRT hides.** XRT retries `DEV` BO allocation by growing the heap on `EAGAIN`; we allocate a
   64 MiB heap and fail clearly if it is full (g14d designs use a few hundred KiB of `DEV` memory).
-- **Concurrent use.** Mic and face each open their own fd and context, as with XRT.
+- **Concurrent use.** Mic and face are separate processes: each has its own fd and contexts, as with XRT. Within
+  a process the designs share one fd and heap; 64 MiB holds all our `DEV` buffers (face's four designs together
+  use a few MiB of PDIs and control code).
 - The out-of-tree driver source is newer than the in-tree 7.3 module; code paths read there may not match. The
   parity test on the machine is the check, not the source reading.
 
@@ -146,7 +202,7 @@ the three installed DPDFNet2 designs of the mic (`~/.local/share/g14d/npu/design
 ### Parity
 
 ```
-cargo run --release -p g14d-xdna --features xrt-parity --example parity -- <3 design dirs> --runs 50
+cargo run --release -p g14d-npu --features xdna,xrt --example xdna-parity -- <3 design dirs> --runs 50
 5a4af8332f9ebce0: buffers [21952, 352256, 121792] × 50 runs: 0 of 24800000 bytes differ
 0ea98af106f48002: buffers [11392, 1900800, 11392] × 50 runs: 0 of 96179200 bytes differ
 4dd3f2d1b4eb3feb: buffers [180224, 5112000, 12352] × 50 runs: 0 of 265228800 bytes differ
@@ -160,7 +216,7 @@ sequence from a fresh load is what is compared.
 
 ### Latency and CPU
 
-`examples/bench`, separate processes; the xdna binary is built **without** `xrt-parity`, so it does not link
+`xdna-bench`, separate processes; the xdna binary is built **without** `xrt`, so it does not link
 libxrt at all. Each dispatch syncs the inputs to the device and the output back, as the mic does. Two repetitions
 each, alternating hosts; back to back 3000 dispatches, paced 1000 dispatches with 8 ms sleeps (the mic's hop).
 CPU = user + system time of the process per dispatch.
@@ -191,8 +247,70 @@ For scale: the live mic filter-chain (`pipewire -c filter-chain.conf`), idle wit
 `libxrt_core`, `libxrt_coreutil` and `libxrt_driver_xdna`; it showed 11 MB RSS with another 35 MB of it swapped
 out (`SwapPss`). Moving it to g14d-xdna removes those libraries from the process.
 
+### Full-ELF designs
+
+```
+cargo run --release -p g14d-npu --features xdna,xrt --example xdna-parity -- <dirs> --runs 20
+yunet (full ELF): buffers [286720, 148800, 25088, 3042816] × 20 runs: 0 of 70068480 bytes differ
+sface/0 (full ELF): buffers [200704, 15232, 200704, 1605632] × 20 runs: 0 of 40445440 bytes differ
+sface/1 (full ELF): buffers [200704, 422912, 114688, 802816] × 20 runs: 0 of 30822400 bytes differ
+sface/2 (full ELF): buffers [114688, 3422208, 57344, 229376] × 20 runs: 0 of 76472320 bytes differ
+08b271bb245a1fd1 (full ELF): ... 0 of 70068480 bytes differ
+8d32c8b32181ab5f (full ELF): ... 0 of 40445440 bytes differ
+19b0f738b1f8d5a0 (full ELF): ... 0 of 30822400 bytes differ
+4e4bf7717c5d2b41 (full ELF): ... 0 of 76472320 bytes differ
+parity: bit-exact on 8 design(s)
+```
+
+The face designs get their real `params.bin` in buffer 1; everything else gets fresh small values every run.
+After the switch to `Device::shared` all 11 installed designs (3 xclbin, 8 ELF) were run again, 10 runs each:
+bit-exact.
+
+`xdna-bench`, 1000 back-to-back dispatches, 2 repetitions, NPU free:
+
+| design | xdna p50 / p99 µs | XRT p50 / p99 µs | CPU µs/dispatch xdna | XRT |
+|---|---|---|---|---|
+| yunet | 608–621 / 669–689 | 604–629 / 664–694 | 38.2–39.6 | 37.0–38.7 |
+| sface/0 | 1144–1161 / 1192–1235 | 1155–1162 / 1243–1253 | 27.5–29.0 | 30.1–34.6 |
+| sface/1 | 1853–1855 / 1925–1932 | 1842–1858 / 1929–1940 | 31.3–32.2 | 28.9–34.4 |
+| sface/2 | 1946–1959 / 2042–2069 | 1947–1948 / 2050–2051 | 57.7–58.1 | 55.9–56.9 |
+
+The same within noise. Memory: 2.6 vs 6.6 MB before open, 72.2 vs 79.6 MB with yunet open. Face's four designs
+open at once in one process: 83.9 MB RSS and 1 thread (xdna) against 87.4 MB and 5 threads (XRT); 6.71 vs 6.65 ms
+for one frame through all four.
+
+### The mic PipeWire process
+
+The complaint: the mic filter-chain sat at 35 MB RSS idle, the speaker chain at 10 MB. Breakdown of the live
+process (`/proc/<pid>/smaps`, NPU closed, 6 s after a capture): one 19.4 MB anonymous mapping (a glibc thread
+arena: memory freed by the worker and XRT's threads, kept by malloc), the XRT libraries that stay mapped after
+the device closes (`libxrt_coreutil` 2.7 MB, `libxrt_core` 1.1 MB, `libxrt_driver_xdna` 0.6 MB), `libstdc++`
+2.0 MB, and the plugin itself 0.8 MB. Never used, the process is 12 MB.
+
+Measured with a private filter-chain (same config as g14d's, node `g14d.mictest`, priority 0, captured from the
+hardware mic with `pw-record` for 8–12 s, then 6 s idle so the worker closes the NPU), the installed plugin (XRT)
+against the new build (xdna), 2 and 5 cycles each:
+
+| stage | xdna RSS | XRT RSS |
+|---|---|---|
+| started, never used | **8.3–8.5 MB**, 2 threads | 11.8–12.2 MB, 2 threads |
+| capturing (NPU open) | 110–116 MB, 4 threads | 117–141 MB, 7 threads |
+| 6 s after each stop (NPU closed), cycles 1…5 | **10.1, 10.1, 19.7, 18.7, 40.9 MB** | 35.9, 47.9, 44.3, 42.2, 42.0 MB |
+| second run, cycles 1, 2 | 11.3, 21.4 MB | 36.1, 68.1 MB |
+
+The 73 MB of `/dev/accel/accel0` while capturing is the same with both hosts (the 64 MiB heap plus data buffers)
+and goes away when the worker closes the NPU. With xdna the idle floor is the speaker chain's (10 MB): no XRT
+libraries, no XRT threads. What still varies after a stop is anonymous memory the worker freed and glibc kept
+(2.7 to 34 MB of `Anonymous` across cycles; it was 22 to 54 MB with XRT). That is ours, in `g14d-denoise/src/rt.rs`
+(owned by the mic branch, so not changed here): `release()` closes the NPU but keeps the loaded `Dpdfnet` (~14 MB
+live while loaded, `Dpdfnet::load` takes 9 ms) and never trims. Proposed fix: on the idle release drop the model
+too (`model = None`) and call `libc::malloc_trim(0)`; standalone, that takes the freed 5.5 MB of anonymous memory
+back to 0.6 MB. The next hop reloads it (9 ms plus the ~50 ms NPU open), while the first hops pass through as
+they do today.
+
 ### Not done yet
 
-- Full-ELF designs (face, `ops::chain`), the recipe flow, command chains (see above).
+- The recipe flow, command chains, the ELF features listed above.
 - Battery power numbers.
-- Switching `g14d-npu`'s host (step 4): waits until main has the mic/NPU-sharing and face-template merges.
+- `malloc_trim` / model drop in `rt.rs` (above), and removing `xrt` from the packages' dependencies (the face
+  PKGBUILD still builds `--features xrt` and depends on `xrt`; the mic package depends on `xrt-plugin-amdxdna`).

@@ -74,12 +74,12 @@ mlir-aie / IRON (hand-written kernels). Design, CPU baseline numbers and downloa
 - ☐ Shared runtime worker in `g14d-npu` (deadline + CPU fallback), and two processes holding NPU contexts at once
   (face root service + mic user daemon): measure.
 - ◐ NPU without XRT: crate `g14d-xdna` talks to the in-kernel `amdxdna` driver with ioctls on `/dev/accel/accel0`
-  (no libxrt, no C++, only `libc`; [design + numbers](docs/npu-xdna-direct.md)). xclbin + instruction-stream designs
-  are **bit-exact against XRT** on the three DPDFNet2 designs of the mic (50 runs each, 386 MB compared); same p50,
-  lower p99 and max, up to ~25 % less CPU per paced dispatch; 2.5 MB vs 6.5 MB RSS before the NPU is opened, one
-  thread instead of two. An open NPU costs ~66 MB RSS with either host (the driver maps the whole 64 MiB device
-  heap), so the NPU should stay closed while unused. Next: `g14d-npu` host behind a feature (XRT as fallback), then
-  mic and face; full-ELF designs (face, `ops::chain`) still need XRT or repackaging as xclbin + insts.
+  (no libxrt, no C++, only `libc`; [design + numbers](docs/npu-xdna-direct.md)). Runs both packagings: xclbin +
+  instruction stream (mic) and AIE2P full ELF with control-code patching (face, `ops::chain`); **bit-exact against
+  XRT on all 11 installed designs**, same latency, same or less CPU, fewer threads. `g14d_npu::host` uses it
+  (feature `xdna`; mic and face build with it), XRT kept as fallback (`xrt` / `npu-xrt`, `G14D_NPU_HOST=xrt`). The mic
+  PipeWire process idles at 10 MB instead of 36–68 MB. Left: drop the model and `malloc_trim` on the worker's idle
+  release (`rt.rs`), then drop `xrt` from the packages' dependencies.
 - ☐ `sudo xrt-smi configure --pmode performance` (user runs it): does it remove the paced-dispatch tail?
 - ☑ Compile our own model and run it from Rust, no Python (Peano clang + aiecc native, Rust builder; 2026-12-13):
   whole DTLN in one dispatch per 8 ms hop, output vs ONNX Runtime 48.4 dB, DNSMOS identical, 32 ms latency,

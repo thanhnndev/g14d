@@ -96,7 +96,7 @@ impl Core {
 
     pub fn status(&self) -> Status {
         let npu = self.cfg.npu_dir.join("runtime.bin").is_file()
-            && cfg!(feature = "xrt")
+            && cfg!(feature = "npu")
             && std::path::Path::new("/dev/accel/accel0").exists();
         let backend = match self.busy.try_lock() {
             Ok(g) => g
@@ -156,11 +156,11 @@ impl Core {
         Ok(())
     }
 
-    #[cfg(feature = "xrt")]
+    #[cfg(feature = "npu")]
     fn load_npu(&self) -> Result<Box<dyn Recognizer>, String> {
         Ok(Box::new(runtime::Npu::load(&self.cfg.npu_dir)?))
     }
-    #[cfg(not(feature = "xrt"))]
+    #[cfg(not(feature = "npu"))]
     fn load_npu(&self) -> Result<Box<dyn Recognizer>, String> {
         Err("built without NPU support".into())
     }

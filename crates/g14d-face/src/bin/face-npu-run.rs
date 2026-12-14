@@ -1,9 +1,9 @@
 //! Runs a face NPU design built by `face-npu-design` (SFace) or `face-yunet-npu-design` (YuNet): one dispatch of
-//! <dir>/design.elf per image through `g14d_npu::xrt::Design` (buffers in, params, out, scratch), compares the output
+//! <dir>/design.elf per image through `g14d_npu::host::Design` (buffers in, params, out, scratch), compares the output
 //! buffer with the Rust integer reference (expect_<k>.bin, only bytes where mask.bin is 1), and times input sync +
 //! dispatch + output sync.
 //! Usage: face-npu-run <dir> [runs]
-use g14d_npu::xrt::Design;
+use g14d_npu::host::Design;
 use std::time::Instant;
 
 fn main() {

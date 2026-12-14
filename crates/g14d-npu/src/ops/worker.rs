@@ -1153,14 +1153,14 @@ impl Design {
 }
 
 /// A built design open on the NPU: weights synced once, then one dispatch per step.
-#[cfg(feature = "xrt")]
+#[cfg(any(feature = "xdna", feature = "xrt"))]
 pub struct Session {
-    pub design: crate::xrt::Design,
+    pub design: crate::host::Design,
     pub layout: HostLayout,
     first: bool,
 }
 
-#[cfg(feature = "xrt")]
+#[cfg(any(feature = "xdna", feature = "xrt"))]
 impl Session {
     const IN: usize = 0;
     const W: usize = 1;
@@ -1169,9 +1169,9 @@ impl Session {
         d: &Design,
         xclbin: &std::path::Path,
         insts: &std::path::Path,
-    ) -> crate::xrt::Result<Session> {
+    ) -> crate::host::Result<Session> {
         let layout = d.host_layout();
-        let mut design = crate::xrt::Design::xclbin_insts(xclbin, insts, "MLIR_AIE")?;
+        let mut design = crate::host::Design::xclbin_insts(xclbin, insts, "MLIR_AIE")?;
         design.add_buffer(layout.in_bytes)?;
         design.add_buffer(layout.w_bytes)?;
         design.add_buffer(layout.out_bytes)?;
@@ -1214,7 +1214,7 @@ impl Session {
     pub fn reset_state(&mut self) {
         self.first = true;
     }
-    pub fn run(&mut self, timeout_ms: u32) -> crate::xrt::Result<()> {
+    pub fn run(&mut self, timeout_ms: u32) -> crate::host::Result<()> {
         let to = if self.first {
             1 << Self::IN | 1 << Self::W
         } else {

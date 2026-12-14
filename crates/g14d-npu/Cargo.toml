@@ -11,8 +11,15 @@ rust-version.workspace = true
 # Link the XRT host (needs the system `xrt` headers and libxrt_coreutil). Off by default so the workspace builds on
 # machines without XRT; `mlir` and `toolchain` work without it.
 xrt = []
+# The NPU host without libxrt: g14d-xdna over the amdxdna ioctls. With both features on, `host` uses g14d-xdna
+# unless G14D_NPU_HOST=xrt.
+xdna = ["dep:g14d-xdna"]
 
 [dependencies]
+g14d-xdna = { path = "../g14d-xdna", optional = true }
+
+[dev-dependencies]
+libc = "0.2" # CPU time and memory in the xdna-bench example
 
 [[example]]
 name = "npu-dispatch"
@@ -21,3 +28,12 @@ required-features = ["xrt"]
 [[example]]
 name = "ops-check"
 required-features = ["xrt"]
+
+# g14d-xdna against XRT: bit-exact outputs, and latency / CPU / memory of one host per process.
+[[example]]
+name = "xdna-parity"
+required-features = ["xdna", "xrt"]
+
+[[example]]
+name = "xdna-bench"
+required-features = ["xdna"]

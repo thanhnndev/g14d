@@ -2,7 +2,7 @@
 //! memory as `runtime::Npu` does, against the test vectors of a whole-network build (same frames, same calibration):
 //! bit-exact check and timing per part and per frame.
 //! Usage: sface-parts-check <whole_dir> <part_dir>… [runs=300]
-use g14d_npu::xrt::Design;
+use g14d_npu::host::Design;
 use std::path::PathBuf;
 use std::time::Instant;
 

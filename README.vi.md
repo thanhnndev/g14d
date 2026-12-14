@@ -15,6 +15,21 @@ g14d làm những phần OEM mà Windows có **và asusctl không có**:
 
 Trạng thái: **alpha, mới thử trên một máy.** Kế hoạch và thứ tự làm nằm trong [ROADMAP.md](ROADMAP.md).
 
+## Ứng dụng
+
+![G14 Settings: một màn hình gồm số liệu trực tiếp, chế độ hiệu năng, âm thanh, mic, mở khoá bằng khuôn mặt, pin, GPU, bàn phím và màn hình](docs/images/g14d-settings.png)
+
+- **G14 Settings** (`g14d-gui`) chỉ có một màn hình, không có menu bên: nhiệt độ CPU, công suất chip và ba quạt theo
+  thời gian thực; chế độ hiệu năng (và chế độ dùng khi cắm sạc, khi chạy pin); preset loa; chống ồn mic; mở khoá bằng
+  khuôn mặt; giới hạn sạc, chế độ GPU, đèn bàn phím và panel overdrive. Những thứ chỉ cài một lần (fan curve, giới hạn
+  công suất, hiệu ứng đèn, thêm khuôn mặt, engine mic…) mở thành hộp thoại; bấm Esc để đóng.
+- Cửa sổ vẽ bằng iGPU Radeon (Vulkan chỉ dùng driver của nó nên GPU NVIDIA vẫn ngủ), khoảng 2 ms mỗi khung hình; nếu
+  không dùng được GPU thì vẽ bằng CPU. Đóng cửa sổ là không còn tốn gì.
+- **Panel Noctalia** (plugin `thanhnn/g14d`): các nút hay dùng ngay trên thanh bar, theo theme của shell, chỉ mục đang
+  chọn mang màu đỏ của g14d. Ở desktop khác, icon trên khay (`g14d-tray`) mở một popover nhỏ.
+- **Listen live** (nghe lại chính mình qua G14 Mic) chỉ chạy khi cắm tai nghe: phát ra loa trong máy thì mic sẽ thu lại
+  chính nó (echo).
+
 ## g14d không làm gì
 
 Điều khiển phần cứng ASUS giữ nguyên ở **[asusctl / asusd](https://gitlab.com/asus-linux/asusctl)**, g14d không viết lại.

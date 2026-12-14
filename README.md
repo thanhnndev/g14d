@@ -16,6 +16,21 @@ It covers the OEM extras that kept this laptop on Windows **and that asusctl doe
 
 Status: **alpha, tested on one laptop.** The plan and its order are in [ROADMAP.md](ROADMAP.md).
 
+## The app
+
+![G14 Settings: one screen with live readings, mode, sound, microphone, face unlock, battery, GPU, keyboard and display](docs/images/g14d-settings.png)
+
+- **G14 Settings** (`g14d-gui`) is one screen, no side menu: live CPU temperature, package power and the three fans;
+  the performance mode (and which one to use on the charger and on battery); speaker presets; noise suppression;
+  face unlock; charge limit, GPU mode, keyboard light and panel overdrive. Anything you set once (fan curves, power
+  limits, lighting effects, adding a face, mic engine…) opens as a dialog; Esc closes it.
+- It draws on the Radeon iGPU (Vulkan limited to its driver, so the NVIDIA GPU stays asleep), about 2 ms a frame;
+  the software renderer is the fallback. Nothing runs when the window is closed.
+- **Noctalia panel** (plugin `thanhnn/g14d`): the everyday controls from the bar, in the shell's own theme with g14d's
+  red for what is selected. On other desktops a tray icon (`g14d-tray`) opens a small popover instead.
+- **Listen live** (hear yourself through G14 Mic) works only with headphones: through the built-in speakers the mic
+  would pick itself up.
+
 ## What g14d does not do
 
 ASUS hardware control stays with **[asusctl / asusd](https://gitlab.com/asus-linux/asusctl)**. g14d does not reimplement it.

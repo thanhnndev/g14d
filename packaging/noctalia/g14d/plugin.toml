@@ -32,7 +32,7 @@ entry = "widget.luau"
 [[panel]]
 id = "panel"
 entry = "panel.luau"
-width = 600
+width = 760
 height = "content"
 max_height = 760
 placement = "attached"

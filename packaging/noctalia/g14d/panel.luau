@@ -220,25 +220,11 @@ local function capital(word)
 	return string.upper(string.sub(word, 1, 1)) .. string.sub(word, 2)
 end
 
--- Title left, one muted line of battery status right: "87 % · held at 80 %".
-local function header(s)
-	local status, glyph = "", "plug"
-	if s and s.battery and s.battery ~= "" then
-		local pct, limit = tonumber(s.battery) or 0, tonumber(s.charge_limit or "") or 100
-		if s.on_battery == "true" then
-			status, glyph = pct .. " % · on battery", "battery-2"
-		elseif pct >= limit - 1 then
-			status, glyph = pct .. " % · held at " .. limit .. " %", "plug"
-		else
-			status, glyph = pct .. " % · charging to " .. limit .. " %", "battery-charging"
-		end
-	end
+local function header()
 	return ui.row({ gap = 8, align = "center", paddingH = 4 }, {
 		ui.glyph({ name = "device-laptop", size = 18, color = "primary" }),
 		ui.label({ text = "Zephyrus G14", fontSize = 15, fontWeight = "semibold" }),
 		ui.spacer({}),
-		ui.glyph({ name = glyph, size = 14, color = "on_surface_variant" }),
-		muted(status),
 		ui.button({
 			glyph = "settings",
 			variant = "ghost",
@@ -253,11 +239,7 @@ local function header(s)
 end
 
 local function performance(s)
-	-- The profile applies to the power source in use; show what the other one will get.
-	local onBattery = s.on_battery == "true"
-	local other = onBattery and s.profile_ac or s.profile_battery
-	local note = other and other ~= "" and ((onBattery and "Plugged in: " or "On battery: ") .. capital(other)) or ""
-	return card("gauge", "Performance", muted(note), {
+	return card("gauge", "Performance", nil, {
 		choices(PROFILES, s.profile, function(value)
 			act(function(st)
 				st.profile = value
@@ -276,7 +258,6 @@ local function gpu(s)
 		return nil
 	end
 	local active = s.gpu_active or s.gpu_mux
-	local summary = (active == "discrete" and "Discrete") or (s.dgpu == "off" and "Hybrid · RTX off") or "Hybrid · RTX on"
 	local children = {
 		choices(GPU_MODES, s.gpu_mux, function(value)
 			act(function(st)
@@ -289,7 +270,6 @@ local function gpu(s)
 		table.insert(children, ui.row({ gap = 8, align = "center" }, {
 			ui.column({ gap = 2, flexGrow = 1 }, {
 				ui.label({ text = "NVIDIA RTX", fontSize = 13 }),
-				muted(canToggle and "Off saves the most power" or "Always on in Discrete mode"),
 			}),
 			ui.toggle({
 				checked = s.dgpu ~= "off",
@@ -310,7 +290,7 @@ local function gpu(s)
 			color = "error",
 		}))
 	end
-	return card("cpu", "GPU", muted(summary), children)
+	return card("cpu", "GPU", nil, children)
 end
 
 local CHARGE = {
@@ -429,7 +409,6 @@ local function input(s)
 	table.insert(children, ui.row({ gap = 8, align = "center" }, {
 		ui.column({ gap = 2, flexGrow = 1 }, {
 			ui.label({ text = "Noise suppression", fontSize = 13 }),
-			muted(installed and "Removes background noise for every app" or "Not installed yet"),
 		}),
 		ui.toggle({
 			checked = noise == "on",
@@ -517,7 +496,7 @@ local function lighting(s)
 				end,
 			}),
 			ui.label({ text = "Interval", fontSize = 12, color = "on_surface_variant" }),
-			ui.row({ width = 150 }, {
+			ui.row({ width = 200 }, {
 				choices(INTERVALS, s.slash_interval, function(value)
 					act(function(st)
 						st.slash_interval = value
@@ -529,12 +508,12 @@ local function lighting(s)
 	if #children == 0 then
 		return nil
 	end
-	return card("bulb", "Lighting", muted("When Slash plays on its own: in settings"), children)
+	return card("bulb", "Lighting", nil, children)
 end
 
 function render()
 	local s = state
-	local children = { header(s) }
+	local children = { header() }
 	if s == nil then
 		table.insert(children, card("hourglass", "Starting", nil, { muted("Waiting for g14d-shell…") }))
 	elseif s.asusd_error then

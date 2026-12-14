@@ -12,12 +12,12 @@ local function show(block)
 	end
 	local profile = field(block, "profile") or ""
 	barWidget.setGlyph(GLYPHS[profile] or "gauge")
-	local rows = { { "PROFILE", string.upper(profile) } }
+	local tip = "Profile: " .. profile
 	local speaker = field(block, "speaker")
 	if speaker then
-		table.insert(rows, { "SPEAKERS", speaker })
+		tip = tip .. "\nSpeakers: " .. speaker
 	end
-	barWidget.setTooltip(rows)
+	barWidget.setTooltip(tip)
 end
 
 show(noctalia.state.get("block"))

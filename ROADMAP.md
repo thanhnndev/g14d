@@ -307,7 +307,8 @@ HDR on, no ICC):
 - ☐ Measure the hold time that stops quick Alt-Tab from blanking the screen with the owner (1000 ms is a guess;
   an HDR switch blanks for ~1.2 s, an ICC-only switch is not visible as a flash).
 - ☐ The installed daemon is the old one: the new display part runs after a rebuild and `systemctl --user restart g14d`.
-- ☐ `g14 display rules` in the CLI.
+- ☑ CLI: `g14 display status | rules | rule <app> <icc> <hdr> | unrule <app> | icc | on | off` (`-` leaves a part as
+  configured; a rule for an app already listed is changed in place). Checked against the daemon on a private bus.
 - ☐ Maybe: use `content_type` (`video`, `game`) from the window list as a rule, for apps without a fixed app id.
 
 ## Phase 4 — Daemon, CLI, tray
@@ -326,7 +327,7 @@ HDR on, no ICC):
   - Display rules done (Phase 3). To do: mic backend selection; set the default sink from the daemon (today it is a one-off
     `pactl`); graph rate and quantum from PipeWire instead of 48 kHz / 60 ms waits;
     `SetPreset` blocks the bus thread for the ~120 ms of the fade.
-- ◐ CLI against the daemon: `g14 speaker get`, `g14 speaker set <preset>` done; `g14 mic status`, `g14 display rules`
+- ◐ CLI against the daemon: `g14 speaker get`, `g14 speaker set <preset>`, `g14 display …` done; `g14 mic status`
   to do.
 - ◐ Tray `g14d-tray` built (enabled by `g14 setup` when Noctalia is missing); not checked on a desktop without Noctalia.
 - ◐ Idle cost, measured over 60 s (release build, nothing playing, private bus): `g14d` 0 CPU ticks (< 0.02 %), RSS

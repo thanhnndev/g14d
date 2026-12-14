@@ -8,7 +8,10 @@
 //! Options: `--state-dir DIR`, `--npu-dir DIR`, `--socket-dir DIR`, `--no-dbus`.
 
 use g14d_face::service::{Config, Core, FrameView, Outcome};
-use g14d_face::{runtime, store::Settings};
+use g14d_face::{
+    runtime,
+    store::{Look, Settings},
+};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -315,6 +318,31 @@ impl Face {
             )))
         }
     }
+
+    async fn enroll_job(
+        &self,
+        name: String,
+        look: Look,
+        conn: &zbus::Connection,
+        hdr: Header<'_>,
+    ) -> fdo::Result<OwnedObjectPath> {
+        let uid = self.authorize(conn, &hdr, ACTION_SELF).await?;
+        self.job(conn, &hdr, uid, move |core, cancel, job| {
+            let r = core.enroll(
+                uid,
+                &name,
+                look,
+                cancel,
+                &mut |c, need, hint| job.progress(c, need, hint),
+                &mut |f| job.frame(f),
+            );
+            eprintln!("g14d-faced: enroll uid {uid}: {r:?}");
+            match r {
+                Ok(id) => (true, id, String::new()),
+                Err(e) => (false, String::new(), e),
+            }
+        })
+    }
 }
 
 #[interface(name = "dev.thanhnn.G14d1.Face")]
@@ -371,27 +399,57 @@ impl Face {
         Ok(m.into_iter().map(|m| (m.id, m.name, m.created)).collect())
     }
 
+    /// The caller's faces: (id, name, look, created unix time, samples). Look is `glasses`, `no-glasses` or `other`.
+    async fn list_faces(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<Vec<(String, String, String, u64, u32)>> {
+        let uid = self.caller(conn, &hdr).await?;
+        let m = self.core.store.models(uid).map_err(failed)?;
+        Ok(m.into_iter()
+            .map(|m| {
+                let n = m.embeddings.len() as u32;
+                (m.id, m.name, m.look.key().to_string(), m.created, n)
+            })
+            .collect())
+    }
+
+    /// Enroll a face; its look is guessed from the name ("Glasses", "No glasses"). Prefer StartEnrollLook.
     async fn start_enroll(
         &self,
         name: String,
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] hdr: Header<'_>,
     ) -> fdo::Result<OwnedObjectPath> {
+        let look = Look::from_name(&name);
+        self.enroll_job(name, look, conn, hdr).await
+    }
+
+    /// Enroll a face of one look (`glasses`, `no-glasses`, `other`); an empty name takes the look's name.
+    async fn start_enroll_look(
+        &self,
+        name: String,
+        look: String,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<OwnedObjectPath> {
+        let look = Look::parse(&look)
+            .ok_or_else(|| fdo::Error::InvalidArgs(format!("unknown look {look}")))?;
+        self.enroll_job(name, look, conn, hdr).await
+    }
+
+    async fn set_look(
+        &self,
+        id: String,
+        look: String,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Header<'_>,
+    ) -> fdo::Result<()> {
+        let look = Look::parse(&look)
+            .ok_or_else(|| fdo::Error::InvalidArgs(format!("unknown look {look}")))?;
         let uid = self.authorize(conn, &hdr, ACTION_SELF).await?;
-        self.job(conn, &hdr, uid, move |core, cancel, job| {
-            let r = core.enroll(
-                uid,
-                &name,
-                cancel,
-                &mut |c, need, hint| job.progress(c, need, hint),
-                &mut |f| job.frame(f),
-            );
-            eprintln!("g14d-faced: enroll uid {uid}: {r:?}");
-            match r {
-                Ok(id) => (true, id, String::new()),
-                Err(e) => (false, String::new(), e),
-            }
-        })
+        self.core.set_look(uid, &id, look).map_err(failed)
     }
 
     /// Stream the camera with the live match to the caller (Frame and Progress signals) without saving anything.

@@ -16,7 +16,7 @@ Last reviewed 2026-12-13.
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`), volume after the chain, installed for the owner and running | Listening test on the real speakers (in progress; `tools/listen/sweep.py` for rattles), package | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, `g14 setup`; one-command install (`install.sh`, release bundle, `g14d-git` PKGBUILD); iced GUI with the approved ROG look (every page, striped meters), tray and Noctalia plugin | First release; tray on a desktop without Noctalia; Noctalia from `/usr/share` untested | — |
-| Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI | Match scores dropped to 0.53–0.58 after the new `g14d-face-setup` (were 0.67–0.78, threshold 0.50): find why; the untested cases (password at the greeter, lid resume, spoofs, false accepts) | False-accept data: other faces or a dataset download (ask first) |
+| Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI | One face per look (glasses / no glasses, 2026-12-14): without glasses p50 0.61–0.67 → 0.84–0.92 with a no-glasses look added, with glasses 0.69–0.80 → 0.70–0.73 (template unchanged); one other person 0.37 and 0.39 against both looks (threshold 0.50). Still untested: password at the greeter, lid resume, spoofs, false accepts with more people | False-accept data: other faces or a dataset download (ask first) |
 
 Installed for the owner with `./install.sh --build` (user level, `~/.local`): the `g14d` user service with "G14 Speakers"
 as the default sink and "G14 Mic" as the default source, the GUI and the Noctalia plugin. Face unlock is installed
@@ -410,7 +410,7 @@ What this machine has (checked 2026-12-12, read-only):
   [baseline.md → Cameras](docs/baseline.md#cameras) and [docs/face-unlock.md](docs/face-unlock.md).
 - ◐ Record frame rate, exposure behaviour, and how the camera reacts to sunlight / darkness / glasses in
   `docs/baseline.md`. Done: 15 fps fixed (7.5 lit/s), no exposure control, auto exposure settles in ~0.8 s, open → first
-  frames ~260 ms. Still to do with the user: sunlight, full dark, glasses.
+  frames ~260 ms. Glasses measured 2026-12-14 (one face per look, 7c). Still to do with the user: sunlight, full dark.
 - ◐ Privacy: the camera must never stream outside an auth attempt or enrollment (design: socket-activated service that
   opens the camera per attempt only); check whether the webcam LED lights for the IR stream (needs the user to look).
 
@@ -458,7 +458,21 @@ What this machine has (checked 2026-12-12, read-only):
 
 ### 7c. Prototype and measure
 
-- ☐ Enrollment from the CLI (`g14 face enroll`, several angles, glasses on/off), later in the GUI.
+- ☑ Enrollment from the CLI and the GUI, one face per look (2026-12-14): `g14 face add-look glasses|no-glasses`, `g14 face
+  look <id> <look>`, `g14 face list` shows look and samples; the GUI asks the look and suggests the missing one. The
+  templates file is v2 (a look byte per face); v1 files load with the look taken from the name. Matching takes the
+  best score over all faces, on the NPU as before. Measured with `examples/face-score` (StartPreview, per-frame best
+  cosine, 3 × 6 s ≈ 130 frames per case) and 5 × `g14 face test`:
+
+  | Case | One look ("Glasses", 2026-12-13) | Both looks (no-glasses added 2026-12-14) |
+  |---|---|---|
+  | Without glasses | p50 0.61–0.67, min 0.555, test 0.66–0.72 | p50 0.84–0.92, min 0.774, test 0.81–0.87 |
+  | With glasses | p50 0.69–0.80, min 0.517, test 0.64–0.84 | p50 0.70–0.73, min 0.539, test 0.68–0.75 |
+  | Another person (2 polkit attempts, 2.5 s each) | — | best 0.372 and 0.390: no match |
+
+  The no-glasses look was enrolled minutes before its measure, same light: optimistic. One impostor, two attempts, is
+  not a false-accept rate; the threshold stays 0.50 (0.11 above that person's best; the owner's lowest frame, 0.539, is
+  0.15 above it). Details: [face-unlock.md](docs/face-unlock.md#one-face-per-look-glasses-on-and-off-2026-12-14).
 - ☐ Benchmark before choosing models: false-reject rate over ≥100 genuine attempts (light, dark, glasses, angles),
   false-accept against other faces and printed / on-screen photos, time from PAM call to result (p50/p99), CPU vs NPU.
   Numbers committed under `bench/face/`. Needs the downloads in [face-unlock.md §5](docs/face-unlock.md#5-downloads-needed-for-the-benchmark)

@@ -3,7 +3,7 @@
 
 use crate::camera::{self, Camera};
 use crate::runtime::{self, Recognizer};
-use crate::store::{self, Model, Settings, Store};
+use crate::store::{self, Look, Model, Settings, Store};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -285,11 +285,18 @@ impl Core {
         &self,
         uid: u32,
         name: &str,
+        look: Look,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u32, u32, &str),
         frame: &mut dyn FnMut(&FrameView),
     ) -> Result<String, String> {
         let deadline = Instant::now() + ENROLL_TIMEOUT;
+        if self.store.models(uid)?.len() >= store::MAX_MODELS {
+            return Err(format!(
+                "already {} faces enrolled: remove one first",
+                store::MAX_MODELS
+            ));
+        }
         let mut slot = self
             .lock(Instant::now() + Duration::from_secs(5))
             .ok_or("the camera is busy")?;
@@ -371,7 +378,10 @@ impl Core {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let name = if name.trim().is_empty() {
-            format!("Face {}", models.len() + 1)
+            match look {
+                Look::Other => format!("Face {}", models.len() + 1),
+                l => l.label().to_string(),
+            }
         } else {
             name.trim().chars().take(64).collect()
         };
@@ -379,6 +389,7 @@ impl Core {
             id: id.clone(),
             name,
             created,
+            look,
             embeddings: got,
         });
         self.store.save_models(uid, &models)?;
@@ -475,6 +486,17 @@ impl Core {
             .find(|m| m.id == id)
             .ok_or("no such face model")?;
         m.name = name.trim().chars().take(64).collect();
+        self.store.save_models(uid, &models)
+    }
+
+    /// Say which look a face was enrolled with (a version-1 face whose name did not tell).
+    pub fn set_look(&self, uid: u32, id: &str, look: Look) -> Result<(), String> {
+        let mut models = self.store.models(uid)?;
+        models
+            .iter_mut()
+            .find(|m| m.id == id)
+            .ok_or("no such face model")?
+            .look = look;
         self.store.save_models(uid, &models)
     }
 

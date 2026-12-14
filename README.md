@@ -68,7 +68,8 @@ crates/
   g14d-dsp/      LADSPA plugins for PipeWire filter-chain (leveler, limiter)
   g14d-mic/      LADSPA plugin: DPDFNet2 noise suppression for "G14 Mic"
   g14d-denoise/  mic noise-suppression engines behind one trait (NPU, CPU)
-  g14d-npu/      shared XDNA2 layer: XRT host, MLIR helpers, native aiecc + Peano toolchain, op library
+  g14d-npu/      shared XDNA2 layer: NPU host, MLIR helpers, native aiecc + Peano toolchain, op library
+  g14d-xdna/     NPU host straight on the amdxdna driver (ioctls, no XRT)
   g14d-face/     face unlock: g14d-faced service, YuNet + SFace on the NPU, setup
   pam-g14face/   PAM module that asks g14d-faced
 bench/           mic and NPU benchmarks: harness, method, results
@@ -117,8 +118,9 @@ cd packaging/arch && makepkg -si
 ./install.sh --build
 ```
 
-G14 Mic runs on the NPU when AMD XRT (`xrt`, `xrt-plugin-amdxdna`) is installed: run `g14d-mic-setup` once
-(about 3 min) to build the NPU designs. The DPDFNet2 model is not shipped; the installer says where to put it.
+G14 Mic runs on the NPU through the in-kernel `amdxdna` driver; AMD XRT is not needed to run it. Run
+`g14d-mic-setup` once (about 3 min) to build the NPU designs; that build needs `xclbinutil` from the `xrt` package
+(optional dependency). Without the designs the mic runs on the CPU. The DPDFNet2 model is not shipped; the installer says where to put it.
 Face unlock is a separate root package: see [packaging/face](packaging/face/README.md).
 
 Options: `--no-setup` (files only), `--tray` / `--no-tray` (the tray is enabled when Noctalia is not installed),
@@ -129,8 +131,8 @@ Remove it again: `~/.local/share/g14d/install.sh --uninstall` restores the previ
 the services and deletes the installed files (your settings in `~/.config/g14d` stay). For the package:
 `g14 setup --undo`, then `sudo pacman -R g14d-git`.
 
-Releases are built on a G14 with XRT installed (`packaging/release/publish.sh`), because the bundle links XRT and the
-GitHub runners do not have it. CI on GitHub checks formatting, lints and tests without the NPU.
+Releases are built with `packaging/release/publish.sh` (the bundle does not link XRT). CI on GitHub checks
+formatting, lints and tests with the NPU code built in; tests that need the NPU itself are skipped there.
 
 ## Support
 

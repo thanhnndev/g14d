@@ -9,9 +9,11 @@ pkgdesc="ASUS ROG Zephyrus G14 (GA403WM) companion: speaker presets on PipeWire,
 arch=(x86_64)
 url="https://github.com/thanhnndev/g14d"
 license=(MIT)
-depends=(gcc-libs glibc pipewire wireplumber libpulse wayland libxkbcommon xrt-plugin-amdxdna)
-makedepends=(cargo git xrt)
+# The NPU is driven through the in-kernel amdxdna driver (g14d-xdna): no XRT at build or run time.
+depends=(gcc-libs glibc pipewire wireplumber libpulse wayland libxkbcommon)
+makedepends=(cargo git)
 optdepends=(
+  'xrt: xclbinutil, which g14d-mic-setup needs to package the G14 Mic NPU designs (without them the mic runs on the CPU)'
   'asusctl: ASUS controls in the settings window and the panel (asusd)'
   'noctalia: the g14d bar panel'
 )

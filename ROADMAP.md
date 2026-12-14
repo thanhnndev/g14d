@@ -11,7 +11,7 @@ Last reviewed 2026-12-13.
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine, D-Bus name and config location, CI (fmt, clippy, tests without XRT) | First release `v0.1.0` (`packaging/release/publish.sh`) | — |
-| NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain, shared op library `g14d_npu::ops`); whole DTLN on the NPU in one dispatch ([Rust route](docs/npu-rust.md)); **whole DPDFNet2 on the NPU, 3 dispatches per hop, 52.4 dB vs ORT, quality = f32** ([DPDFNet2](docs/npu-dpdfnet.md)); real-time worker with deadline and CPU fallback (`g14d_denoise::rt`); designs built once at install (`g14d-mic-setup`); **mic and face share the NPU: 0 late mic hops of 15000 with face at camera pace, face 9.5 → ~14 ms per frame; no idle wakeups (49.9 → 0 /s); stale hops dropped after a stall (burst late hops 47 → 26 mean)** ([sharing](docs/npu-dpdfnet.md#mic-and-face-on-the-npu-at-the-same-time-2026-12-14)); **pure-Rust host `g14d-xdna` (amdxdna ioctls, no libxrt) used by mic and face, XRT only an optional fallback: all 11 designs bit-exact vs XRT (DPDFNet2 and full-ELF face / `ops::chain`), same p50, lower p99/max, up to ~25 % less CPU per dispatch, one device and heap per process; mic PipeWire process 8.4 MB at start, ~10 MB min after use (XRT: 36–48 MB)** ([direct](docs/npu-xdna-direct.md)) | Battery power (script ready: `bench/mic/power.sh`, needs a quiet machine on battery); drop the model and `malloc_trim` when the mic worker goes idle (RSS after use 10–41 MB → ~10 MB); drop `xrt` from the package dependencies | — |
+| NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain, shared op library `g14d_npu::ops`); whole DTLN on the NPU in one dispatch ([Rust route](docs/npu-rust.md)); **whole DPDFNet2 on the NPU, 3 dispatches per hop, 52.4 dB vs ORT, quality = f32** ([DPDFNet2](docs/npu-dpdfnet.md)); real-time worker with deadline and CPU fallback (`g14d_denoise::rt`); designs built once at install (`g14d-mic-setup`); **mic and face share the NPU: 0 late mic hops of 15000 with face at camera pace, face 9.5 → ~14 ms per frame; no idle wakeups (49.9 → 0 /s); stale hops dropped after a stall (burst late hops 47 → 26 mean)** ([sharing](docs/npu-dpdfnet.md#mic-and-face-on-the-npu-at-the-same-time-2026-12-14)); **pure-Rust host `g14d-xdna` (amdxdna ioctls, no libxrt) used by mic and face, XRT only an optional fallback: all 11 designs bit-exact vs XRT (DPDFNet2 and full-ELF face / `ops::chain`), same p50, lower p99/max, up to ~25 % less CPU per dispatch, one device and heap per process; mic PipeWire process 8.4 MB at start, ~10 MB min after use (XRT: 36–48 MB)** ([direct](docs/npu-xdna-direct.md)) | Battery power (script ready: `bench/mic/power.sh`, needs a quiet machine on battery); drop the model and `malloc_trim` when the mic worker goes idle (RSS after use 10–41 MB → ~10 MB); mic designs as full ELF too, so `g14d-mic-setup` no longer needs `xclbinutil` (the last XRT piece, now an optional dependency) | — |
 | Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN, DPDFNet2 (CPU and NPU); DNSMOS scorer; VCTK-DEMAND café quick check ([plan](docs/mic-benchmark.md)); **"G14 Mic" source in the daemon: DPDFNet2 on the NPU, CPU fallback, D-Bus `Mic` API, installed and live for the owner (4–5.5 % CPU); on battery the real-time slack is one hop (no late hops, +10 ms delay)** ([integration](docs/npu-dpdfnet.md#integration-g14-mic-2026-12-13)) | Battery power (`bench/mic/power.sh`); quality by ear (Listen live) and on the owner's recordings | Model file location on install (not shipped) |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`), volume after the chain, installed for the owner and running | Listening test on the real speakers (in progress; `tools/listen/sweep.py` for rattles), package | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
@@ -32,9 +32,10 @@ filter-chain feeding a private null sink (the daemon on a private session bus).
   interfaces `dev.thanhnn.G14d1` and `dev.thanhnn.G14d1.Speaker` (constants in `g14d_core::dbus`). Config
   `~/.config/g14d/config` and state `~/.local/state/g14d/state`, plain `key = value` (no TOML crate).
 - ☑ CI: `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` on every push
-  and PR. The runners have no AMD XRT, so the NPU code is checked without it (`g14d-mic` CPU-only; every `xrt`/`npu`
-  feature off). Releases are built on a G14 with XRT: `packaging/release/publish.sh` tags `v<version>`, builds the
-  bundle and uploads it with `gh release create`.
+  and PR. The NPU host needs no AMD XRT (`g14d-xdna`), so CI checks the default features (G14 Mic with the NPU on)
+  plus face with `npu`; hardware tests stay `#[ignore]`, the optional `xrt` fallback is not built there. Releases:
+  `packaging/release/publish.sh` tags `v<version>`, builds the bundle (no XRT needed) and uploads it with
+  `gh release create`.
 
 ## Phase 1 — Microphone: benchmark first, NPU first
 
@@ -78,8 +79,11 @@ mlir-aie / IRON (hand-written kernels). Design, CPU baseline numbers and downloa
   instruction stream (mic) and AIE2P full ELF with control-code patching (face, `ops::chain`); **bit-exact against
   XRT on all 11 installed designs**, same latency, same or less CPU, fewer threads. `g14d_npu::host` uses it
   (feature `xdna`; mic and face build with it), XRT kept as fallback (`xrt` / `npu-xrt`, `G14D_NPU_HOST=xrt`). The mic
-  PipeWire process idles at 10 MB instead of 36–68 MB. Left: drop the model and `malloc_trim` on the worker's idle
-  release (`rt.rs`), then drop `xrt` from the packages' dependencies.
+  PipeWire process idles at 10 MB instead of 36–68 MB. Packaging, install and CI no longer need XRT (2026-12-14):
+  the face package builds with `npu` and has no `xrt` dependency; `g14d-git` has neither `xrt` nor
+  `xrt-plugin-amdxdna`, only `xrt` as an optional dependency for `xclbinutil`, which aiecc calls to package the mic's
+  xclbin designs (`g14d-mic-setup`; checked: without it no `final.xclbin`; full ELF needs none). Left: drop the model
+  and `malloc_trim` on the worker's idle release (`rt.rs`); mic designs as full ELF to drop `xclbinutil`.
 - ☐ `sudo xrt-smi configure --pmode performance` (user runs it): does it remove the paced-dispatch tail?
 - ☑ Compile our own model and run it from Rust, no Python (Peano clang + aiecc native, Rust builder; 2026-12-13):
   whole DTLN in one dispatch per 8 ms hop, output vs ONNX Runtime 48.4 dB, DNSMOS identical, 32 ms latency,

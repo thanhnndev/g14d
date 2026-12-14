@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install face unlock system-wide. Run as root from the repo root, after building as the user:
-#   cargo build --release -p g14d-face --features xrt && cargo build --profile pam -p pam-g14face
+#   cargo build --release -p g14d-face --features npu && cargo build --profile pam -p pam-g14face
 #   ./target/release/g14d-face-setup
 #   sudo sh packaging/face/install.sh            (or: sudo sh packaging/face/install.sh uninstall)
 # Does not touch /etc/pam.d: add the PAM line yourself once Test works in the settings window.

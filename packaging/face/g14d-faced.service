@@ -12,8 +12,6 @@ Sockets=g14d-face-root.socket g14d-face-user.socket
 StateDirectory=g14d/face
 StateDirectoryMode=0700
 Environment=G14D_FACE_MODELS=/usr/share/g14d/face/models
-# XRT pins buffers
-LimitMEMLOCK=infinity
 # sandbox: the camera, the NPU, and nothing else of the system
 ProtectSystem=strict
 ProtectHome=yes

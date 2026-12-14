@@ -1,0 +1,18 @@
+[package]
+name = "g14d-bench-speaker"
+description = "Replays the Windows speaker test program (program2) through the Linux chain and compares every feature. Not shipped."
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Own workspace: offline measurement tool, its dependencies (FFT, JSON) stay out of the shipping crates.
+[workspace]
+
+[dependencies]
+# Both already in the local cargo cache (no fetch).
+rustfft = "6.4"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3

@@ -759,13 +759,52 @@ Everything above was run on this one machine by its one user. These cases have *
 | Lid closed → suspend → lid opened while locked | lock screen should scan on `PrepareForSleep(false)` | close the lid, open it, look; read `journalctl -u g14d-faced` |
 | Another person's face (false accept) | the threshold 0.5 is not validated; the user's own scores span 0.50–0.94 | other people at the camera, or a public IR face set (needs a download, ask first) |
 | Printed photo, photo on a phone screen | the only liveness check is lit-vs-dark IR difference; never tried against a spoof | hold each in front of the camera in `StartPreview`, record the hints and scores |
-| With and without glasses, sunlight, dark room | match scores vary (0.50 seen with one "Glasses" model) | `StartPreview` in each condition; enroll a second face if low |
+| Sunlight, dark room | match scores vary | `examples/face-score` in each condition; add a look if low (glasses on/off: done, next section) |
 | Camera busy (another app holds `/dev/video2`) | PAM must fall back to the password quickly | open the IR camera elsewhere, then `sudo -k; sudo true` |
 | g14d-faced stopped or crashed during a login | password path and keyring prompt (recovery key) | `systemctl stop g14d-faced` with the sockets stopped too, log in |
 | TPM cleared / sealed file deleted | recovery key at the keyring prompt, then `restore` | only on purpose, with the recovery key at hand |
 | `g14d-face-keyring restore` and the GUI keyring section | moves the keyring back to a password | run once on a test keyring or when stopping |
 | A second user on the machine | `user.sock` uid checks, per-uid templates and keyring | create a test user |
 | Uninstall (`install.sh uninstall`) | leaves no PAM line pointing to a missing module | after `restore`, with PAM lines removed |
+
+### One face per look: glasses on and off (2026-12-14)
+
+Cause (confirmed by the owner): the only face was enrolled with glasses and matched without them. Fix: each look is
+its own face and matching already takes the best cosine over every embedding of every face (`store::best_match`), so
+the change is in naming the look and asking for the missing one:
+
+- Templates file v2 (`G14FTPL2`): one look byte per face (0 other, 1 glasses, 2 no glasses) after `created`. v1
+  files still load; their look comes from the name (`Glasses` → glasses, `No glasses` / `Không kính` → no glasses,
+  `Sunglasses` → other) and they are written as v2 on the next change. Tested on the installed v1 file.
+- At most 5 faces per user (`store::MAX_MODELS`).
+- D-Bus (old methods kept): `ListFaces() -> a(ssstu)`: id, name, look, created, samples;
+  `StartEnrollLook(s name, s look) -> o`; `SetLook(s id, s look)`. `StartEnroll(name)` guesses the look from the name.
+- CLI: `g14 face add-look glasses|no-glasses|other [name]`, `g14 face look <id> <look>`; `g14 face list` shows look
+  and samples and suggests the missing glasses look.
+- GUI: "Add a face" asks the look (with glasses, without glasses, other) and suggests the missing one; each face card
+  shows its look and views; the Faces card says when only one glasses look is enrolled.
+
+Measured on the installed service (NPU), IR camera `/dev/video2`. `examples/face-score` runs StartPreview for 6 s and
+keeps every frame's best cosine over all faces (about 43 frames a run); 3 runs per case, plus 5 × `g14 face test`
+(first frame over the threshold, so it reads lower than the best):
+
+| Case | Faces | Runs p50 | Lowest frame | `g14 face test` | Winning face |
+|---|---|---|---|---|---|
+| With glasses | Glasses only | 0.795, 0.733, 0.685 | 0.517 | 0.64–0.84 | Glasses |
+| Without glasses | Glasses only | 0.651, 0.614, 0.670 | 0.555 | 0.66–0.72 | Glasses |
+| Without glasses | Glasses + No glasses | 0.919, 0.844, 0.865 | 0.774 | 0.81–0.87 | No glasses (105 of 105 hints) |
+| With glasses | Glasses + No glasses | 0.700, 0.726, 0.729 | 0.539 | 0.68–0.75 | Glasses 88, No glasses 22 |
+| Another person | Glasses + No glasses | 2 polkit attempts, 2.5 s each | — | best 0.372, 0.390 (no match) | — |
+
+- Without glasses the median rose by about 0.2 and the lowest frame by 0.22. The no-glasses face was enrolled minutes
+  before, in the same light, so this is the best case; re-measure in other light.
+- With glasses nothing changed beyond run-to-run spread: the Glasses face is the same, and the new face only wins
+  frames where it scores higher.
+- False accepts: one other person, scored against both looks (the max over 20 embeddings, so the added look is
+  included), reached 0.39, 0.11 below the threshold. Previews while that person sat were dropped: polkit needed the
+  owner's face first, so those frames are the owner's. One person is not a rate; the threshold stays 0.50.
+- Latency unchanged: 20 embeddings instead of 10 is 10 more 128-d dot products per frame (well under 1 µs);
+  `g14 face test` took 295–378 ms, as before.
 
 ### Login keyring with face login: what changes, and how to get back (2026-12-13)
 

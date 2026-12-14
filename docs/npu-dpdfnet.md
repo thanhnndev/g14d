@@ -328,3 +328,16 @@ the next hop and the setters wake it. Measured with `share idle` (voluntary cont
 10 s per phase, 2 runs): **asleep 49.9 → 0 /s, disabled 10 → 0 /s**. Reopening is unchanged (NPU back in 43–213 ms,
 3 hops pass through). A failed open is not retried per hop (1 attempt over 2 s of audio, test
 `failed_open_not_retried_per_hop`).
+
+**Fix: free the model when idle (2026-12-14).** On the idle release (`NPU_IDLE`, or disabled) the worker now drops the
+whole `Dpdfnet` (NPU contexts and ~14 MB of weights), not only the NPU, and calls `malloc_trim(0)`. The next hop
+reloads it (~9 ms) and opens the NPU (~50 ms); those first hops pass through as before (test
+`npu_released_when_idle_and_reopened`: reopened in 75 ms, 0 late hops). RSS of a private mic filter-chain
+(`docs/npu-xdna-direct.md` recipe: hardware mic, 8 s capture, 6 s idle, 5 cycles, 2 runs each):
+
+| stage | before | after |
+|---|---|---|
+| started, never used | 8.4–8.5 MB | 8.4–8.6 MB |
+| capturing (NPU open) | 110.6–116.1 MB | 110.7–116.1 MB |
+| 6 s after each stop, run 1 | 10.3, 20.6, 20.5, 20.6, 42.8 MB | **10.3, 10.3, 10.3, 10.7, 10.3 MB** |
+| 6 s after each stop, run 2 | 10.4, 20.7, 42.9, 21.1, 20.6 MB | **10.2, 10.6, 10.6, 10.2, 10.2 MB** |

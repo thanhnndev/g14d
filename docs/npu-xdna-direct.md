@@ -312,5 +312,5 @@ they do today.
 
 - The recipe flow, command chains, the ELF features listed above.
 - Battery power numbers.
-- `malloc_trim` / model drop in `rt.rs` (above), and removing `xrt` from the packages' dependencies (the face
+- Removing `xrt` from the packages' dependencies (the face
   PKGBUILD still builds `--features xrt` and depends on `xrt`; the mic package depends on `xrt-plugin-amdxdna`).

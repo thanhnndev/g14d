@@ -584,7 +584,7 @@ mod tests {
         assert_eq!(Key::Hdr.config_key("eDP-1"), "output.eDP-1.hdr");
     }
 
-    const EVENT: &str = r#"{"data":[{"active":true,"app_id":"mpv","border_effect":{"name":""},"focused":true,"id":"a7","output":"eDP-1","region":null,"title":"x","x":10},{"app_id":"microsoft-edge","focused":false,"id":"fe","output":"eDP-1","title":"Edge​"}],"event":"windows"}"#;
+    const EVENT: &str = r#"{"data":[{"active":true,"app_id":"mpv","border_effect":{"name":""},"focused":true,"id":"a7","output":"eDP-1","region":null,"title":"x","x":10},{"app_id":"microsoft-edge","focused":false,"id":"fe","output":"eDP-1","title":"Edge"}],"event":"windows"}"#;
 
     #[test]
     fn reads_the_focused_window_from_an_event() {

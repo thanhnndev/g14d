@@ -500,8 +500,7 @@ impl HwCtx {
             tv_nsec: 0,
         };
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-        let abs =
-            now.tv_sec as i64 * 1_000_000_000 + now.tv_nsec as i64 + timeout_ms as i64 * 1_000_000;
+        let abs = now.tv_sec * 1_000_000_000 + now.tv_nsec + timeout_ms as i64 * 1_000_000;
         let handle = self.syncobj;
         let point = seq;
         let mut w = sys::drm_syncobj_timeline_wait {
@@ -540,6 +539,46 @@ impl Drop for HwCtx {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Design
+
+/// The `ERT_START_CU` packet XRT builds for an mlir-aie DPU kernel without an ELF module: header, one CU mask,
+/// the register map laid out by the kernel's argument offsets (`opcode` = 3, `instr`, `ninstr` in bytes, then
+/// the data buffer addresses in `buf_args` order; unused buffer slots stay 0).
+pub fn start_cu_packet(
+    x: &Xclbin,
+    buf_args: &[usize],
+    instr_addr: u64,
+    instr_len: usize,
+    bufs: &[u64],
+) -> Vec<u32> {
+    let words = x.regmap_words();
+    let mut regmap = vec![0u8; words * 4];
+    let mut set = |a: &xclbin::Arg, v: u64| {
+        regmap[a.offset..a.offset + a.size].copy_from_slice(&v.to_le_bytes()[..a.size.min(8)]);
+    };
+    for a in &x.args {
+        match a.name.as_str() {
+            "opcode" => set(a, 3),
+            "instr" => set(a, instr_addr),
+            "ninstr" => set(a, instr_len as u64),
+            _ => {}
+        }
+    }
+    for (&addr, &ai) in bufs.iter().zip(buf_args) {
+        set(&x.args[ai], addr);
+    }
+    let count = 1 + words as u32; // one CU mask + register map
+    let mut p = Vec::with_capacity(2 + words);
+    p.push(ert::NEW | (count << 12) | (ert::START_CU << 23) | (ert::TYPE_CU << 28));
+    p.push(1 << x.cu_index);
+    p.extend(
+        regmap
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c)),
+    );
+    p
+}
 
 /// Size of the command buffer (one page holds the header, a CU mask and any mlir-aie register map).
 const CMD_BYTES: usize = 4096;
@@ -653,32 +692,14 @@ impl Design {
 
     /// The command packet words as they will be submitted (header with state NEW, CU mask, register map).
     pub fn packet(&self) -> Vec<u32> {
-        let x = &self.xclbin;
-        let words = x.regmap_words();
-        let mut regmap = vec![0u8; words * 4];
-        let mut put = |name: &str, v: u64| {
-            if let Some(a) = x.args.iter().find(|a| a.name == name) {
-                regmap[a.offset..a.offset + a.size].copy_from_slice(&v.to_le_bytes()[..a.size]);
-            }
-        };
-        put("opcode", 3);
-        put("instr", self.instr.xdna_addr);
-        put("ninstr", self.instr.len as u64);
-        for (b, &ai) in self.bufs.iter().zip(&self.buf_args) {
-            let a = &x.args[ai];
-            regmap[a.offset..a.offset + a.size]
-                .copy_from_slice(&b.xdna_addr.to_le_bytes()[..a.size]);
-        }
-        let count = 1 + words as u32; // one CU mask + register map
-        let mut p = Vec::with_capacity(2 + words);
-        p.push(ert::NEW | (count << 12) | (ert::START_CU << 23) | (ert::TYPE_CU << 28));
-        p.push(1 << x.cu_index);
-        p.extend(
-            regmap
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap())),
-        );
-        p
+        let bufs: Vec<u64> = self.bufs.iter().map(|b| b.xdna_addr).collect();
+        start_cu_packet(
+            &self.xclbin,
+            &self.buf_args,
+            self.instr.xdna_addr,
+            self.instr.len,
+            &bufs,
+        )
     }
 
     fn prepare(&mut self) {
@@ -739,6 +760,51 @@ impl Design {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_matches_xrt_layout() {
+        // The MLIR_AIE kernel of an mlir-aie xclbin (offsets from its EMBEDDED_METADATA).
+        let arg = |name: &str, offset, size, is_buffer| xclbin::Arg {
+            name: name.into(),
+            offset,
+            size,
+            is_buffer,
+        };
+        let mut args = vec![
+            arg("opcode", 0x00, 8, false),
+            arg("instr", 0x08, 8, true),
+            arg("ninstr", 0x10, 4, false),
+        ];
+        for i in 0..5 {
+            args.push(arg(&format!("bo{i}"), 0x14 + 8 * i, 8, true));
+        }
+        let x = Xclbin {
+            kernel: "MLIR_AIE".into(),
+            dpu_kernel_id: 0x901,
+            functional: 0,
+            cu_index: 0,
+            args,
+            pdi: vec![],
+            column_width: 7,
+            ops_per_cycle: 2048,
+        };
+        let p = start_cu_packet(
+            &x,
+            &[3, 4, 5, 6, 7],
+            0x0400_1000,
+            3160,
+            &[0x7f00_1122_3344, 0x7f00_5566_7788],
+        );
+        assert_eq!(p.len(), 2 + 15);
+        assert_eq!(p[0], 0x3001_0001); // type ERT_CU, opcode START_CU, count 16, state NEW
+        assert_eq!(p[1], 1);
+        assert_eq!(&p[2..4], &[3, 0]); // opcode
+        assert_eq!(&p[4..6], &[0x0400_1000, 0]); // instr
+        assert_eq!(p[6], 3160); // ninstr, bytes
+        assert_eq!(&p[7..9], &[0x1122_3344, 0x7f00]); // bo0 at 0x14 (unaligned)
+        assert_eq!(&p[9..11], &[0x5566_7788, 0x7f00]); // bo1 at 0x1c
+        assert!(p[11..].iter().all(|&w| w == 0)); // bo2..bo4 unused
+    }
 
     #[test]
     fn ioctl_numbers_match_the_73_header() {

@@ -11,7 +11,7 @@ Last reviewed 2026-12-13.
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
 | Repo, baseline | Workspace, README (EN/VI), baseline of this machine, D-Bus name and config location, CI (fmt, clippy, tests without XRT) | First release `v0.1.0` (`packaging/release/publish.sh`) | — |
-| NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain, shared op library `g14d_npu::ops`); whole DTLN on the NPU in one dispatch ([Rust route](docs/npu-rust.md)); **whole DPDFNet2 on the NPU, 3 dispatches per hop, 52.4 dB vs ORT, quality = f32** ([DPDFNet2](docs/npu-dpdfnet.md)); real-time worker with deadline and CPU fallback (`g14d_denoise::rt`); designs built once at install (`g14d-mic-setup`) | Battery power; check mic and face sharing the NPU at the same time (face calls are cut to ≤ 3 ms for this) | — |
+| NPU bring-up | `xrt-smi validate` passes; shared crate `g14d-npu` (one XRT host, MLIR helpers, native aiecc + Peano toolchain, shared op library `g14d_npu::ops`); whole DTLN on the NPU in one dispatch ([Rust route](docs/npu-rust.md)); **whole DPDFNet2 on the NPU, 3 dispatches per hop, 52.4 dB vs ORT, quality = f32** ([DPDFNet2](docs/npu-dpdfnet.md)); real-time worker with deadline and CPU fallback (`g14d_denoise::rt`); designs built once at install (`g14d-mic-setup`); **pure-Rust host `g14d-xdna` (amdxdna ioctls, no libxrt): bit-exact vs XRT on the 3 DPDFNet2 designs, same p50, lower p99/max, up to ~25 % less CPU per dispatch, 2.5 vs 6.5 MB RSS before open, 1 thread** ([direct](docs/npu-xdna-direct.md)) | Switch `g14d-npu` to `g14d-xdna` (feature, XRT as fallback), then mic and face; full-ELF designs; battery power; check mic and face sharing the NPU at the same time (face calls are cut to ≤ 3 ms for this) | — |
 | Mic | `Denoiser` trait; `bench/mic` harness; delay and CPU measured for RNNoise, WebRTC NS, GTCRN, DTLN, DPDFNet2 (CPU and NPU); DNSMOS scorer; VCTK-DEMAND café quick check ([plan](docs/mic-benchmark.md)); **"G14 Mic" source in the daemon: DPDFNet2 on the NPU, CPU fallback, D-Bus `Mic` API, installed and live for the owner (4–5.5 % CPU); on battery the real-time slack is one hop (no late hops, +10 ms delay)** ([integration](docs/npu-dpdfnet.md#integration-g14-mic-2026-12-13)) | Battery power; quality by ear (Listen live) and on the owner's recordings | Model file location on install (not shipped) |
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`), volume after the chain, installed for the owner and running | Listening test on the real speakers (in progress; `tools/listen/sweep.py` for rattles), package | — |
 | Display | Rules + debouncer types (`g14d-core::display`), untested at runtime | Check what Umbriel can switch at runtime | ICC files are local only |
@@ -73,6 +73,13 @@ mlir-aie / IRON (hand-written kernels). Design, CPU baseline numbers and downloa
   conv 32×32 64→64) p50 103 µs / p99 135–167 µs, bit-exact. Paced tail is what an NPU denoiser must budget for.
 - ☐ Shared runtime worker in `g14d-npu` (deadline + CPU fallback), and two processes holding NPU contexts at once
   (face root service + mic user daemon): measure.
+- ◐ NPU without XRT: crate `g14d-xdna` talks to the in-kernel `amdxdna` driver with ioctls on `/dev/accel/accel0`
+  (no libxrt, no C++, only `libc`; [design + numbers](docs/npu-xdna-direct.md)). xclbin + instruction-stream designs
+  are **bit-exact against XRT** on the three DPDFNet2 designs of the mic (50 runs each, 386 MB compared); same p50,
+  lower p99 and max, up to ~25 % less CPU per paced dispatch; 2.5 MB vs 6.5 MB RSS before the NPU is opened, one
+  thread instead of two. An open NPU costs ~66 MB RSS with either host (the driver maps the whole 64 MiB device
+  heap), so the NPU should stay closed while unused. Next: `g14d-npu` host behind a feature (XRT as fallback), then
+  mic and face; full-ELF designs (face, `ops::chain`) still need XRT or repackaging as xclbin + insts.
 - ☐ `sudo xrt-smi configure --pmode performance` (user runs it): does it remove the paced-dispatch tail?
 - ☑ Compile our own model and run it from Rust, no Python (Peano clang + aiecc native, Rust builder; 2026-12-13):
   whole DTLN in one dispatch per 8 ms hop, output vs ONNX Runtime 48.4 dB, DNSMOS identical, 32 ms latency,

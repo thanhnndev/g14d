@@ -74,7 +74,7 @@ mlir-aie / IRON (hand-written kernels). Design, CPU baseline numbers and downloa
   conv 32×32 64→64) p50 103 µs / p99 135–167 µs, bit-exact. Paced tail is what an NPU denoiser must budget for.
 - ☐ Shared runtime worker in `g14d-npu` (deadline + CPU fallback), and two processes holding NPU contexts at once
   (face root service + mic user daemon): measure.
-- ◐ NPU without XRT: crate `g14d-xdna` talks to the in-kernel `amdxdna` driver with ioctls on `/dev/accel/accel0`
+- ☑ NPU without XRT: crate `g14d-xdna` talks to the in-kernel `amdxdna` driver with ioctls on `/dev/accel/accel0`
   (no libxrt, no C++, only `libc`; [design + numbers](docs/npu-xdna-direct.md)). Runs both packagings: xclbin +
   instruction stream (mic) and AIE2P full ELF with control-code patching (face, `ops::chain`); **bit-exact against
   XRT on all 11 installed designs**, same latency, same or less CPU, fewer threads. `g14d_npu::host` uses it
@@ -319,7 +319,7 @@ HDR on, no ICC):
 - ☐ Look at each ICC on the panel with HDR off (sRGB, DCI-P3, Display P3, Monochrome) and compare with Windows.
 - ☐ Measure the hold time that stops quick Alt-Tab from blanking the screen with the owner (1000 ms is a guess;
   an HDR switch blanks for ~1.2 s, an ICC-only switch is not visible as a flash).
-- ☐ The installed daemon is the old one: the new display part runs after a rebuild and `systemctl --user restart g14d`.
+- ☑ Installed for the owner (rebuild + `systemctl --user restart g14d`, 2026-12-14): connected to Umbriel, no rules yet.
 - ☑ CLI: `g14 display status | rules | rule <app> <icc> <hdr> | unrule <app> | icc | on | off` (`-` leaves a part as
   configured; a rule for an app already listed is changed in place). Checked against the daemon on a private bus.
 - ☐ Maybe: use `content_type` (`video`, `game`) from the window list as a rule, for apps without a fixed app id.
@@ -359,11 +359,11 @@ HDR on, no ICC):
   tray unit when Noctalia is not installed.
 - ☑ `packaging/arch/PKGBUILD` (`g14d-git`): builds and passes its `check()` with `makepkg` (offline, local clone); not
   installed with pacman yet, not on the AUR.
-- ☐ First tagged release (`v0.1.0`): bump the version, then `packaging/release/publish.sh` on this machine (needs XRT).
+- ☐ First tagged release (`v0.1.0`): bump the version, then `packaging/release/publish.sh` on this machine.
 - ☐ Check that Noctalia loads plugins from `/usr/share/noctalia/plugins` (the package's location; it reads
   `XDG_DATA_DIRS`, not tested).
-- ☐ The bundle is built on CachyOS (glibc of this machine) and links XRT, so it runs only on current Arch-based
-  systems with `xrt` installed. Fine for a G14-only app; say so on the release page.
+- ☐ The bundle is built on CachyOS (glibc of this machine), so it runs only on current Arch-based systems (it no
+  longer needs XRT). Fine for a G14-only app; say so on the release page.
 
 ## Phase 5 — GUI
 

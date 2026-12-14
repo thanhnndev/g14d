@@ -307,51 +307,36 @@ local function capital(word)
 	return string.upper(string.sub(word, 1, 1)) .. string.sub(word, 2)
 end
 
--- Battery level and what the charger is doing, so the charge limit below makes sense at a glance.
--- Big number with a striped meter; the lighter segment is the charge limit.
+-- One slim line: title on the left, battery on the right (number, mini striped meter, what the charger does).
 local function header(s)
-	local status, glyph, pct, limit = "", "plug", nil, 100
+	local right = {}
 	if s and s.battery and s.battery ~= "" then
-		pct, limit = tonumber(s.battery) or 0, tonumber(s.charge_limit or "") or 100
+		local pct, limit = tonumber(s.battery) or 0, tonumber(s.charge_limit or "") or 100
+		local status, glyph
 		if s.on_battery == "true" then
 			status, glyph = "on battery", "battery-2"
 		elseif pct >= limit - 1 then
-			status, glyph = "plugged in, held at the " .. limit .. " % limit", "plug"
+			status, glyph = "held at " .. limit .. " %", "plug"
 		else
 			status, glyph = "charging to " .. limit .. " %", "battery-charging"
 		end
+		local low = s.on_battery == "true" and pct <= 15
+		right = {
+			ui.glyph({ name = glyph, size = 14, color = ACCENT_TEXT }),
+			ui.label({ text = pct .. " %", fontSize = 14, fontWeight = "heavy", color = low and BAD or TEXT }),
+			ui.row({ width = 64 }, { stripes(pct / 100, limit < 100 and limit / 100 or nil, 10) }),
+			caps(status),
+		}
 	end
-	local title = ui.row({ gap = 8, align = "center" }, {
-		tick(),
-		ui.label({ text = "ZEPHYRUS G14", fontSize = 15, fontWeight = "heavy", color = TEXT }),
-		ui.spacer({}),
-		iconButton("settings", false, "All settings", function()
-			noctalia.runAsync({ gui })
-			panel.close()
-		end),
-	})
-	if not pct then
-		return ui.column({ gap = 8, paddingH = 4 }, { title })
+	local row = { tick(), ui.label({ text = "ZEPHYRUS G14", fontSize = 14, fontWeight = "heavy", color = TEXT }), ui.spacer({}) }
+	for _, e in ipairs(right) do
+		table.insert(row, e)
 	end
-	local low = s.on_battery == "true" and pct <= 15
-	local number = ui.row({ gap = 4, align = "end" }, {
-		ui.label({ text = tostring(pct), fontSize = 30, fontWeight = "heavy", color = low and BAD or TEXT }),
-		ui.label({ text = "%", fontSize = 14, fontWeight = "bold", color = MUTED }),
-	})
-	local info = ui.row({ gap = 6, align = "center" }, {
-		ui.glyph({ name = glyph, size = 14, color = ACCENT_TEXT }),
-		caps(status),
-	})
-	return ui.column({ gap = 8, paddingH = 4 }, {
-		title,
-		ui.row({ gap = 14, align = "center" }, {
-			number,
-			ui.column({ gap = 6, flexGrow = 1, minWidth = 0 }, {
-				info,
-				stripes(pct / 100, limit < 100 and limit / 100 or nil),
-			}),
-		}),
-	})
+	table.insert(row, iconButton("settings", false, "All settings", function()
+		noctalia.runAsync({ gui })
+		panel.close()
+	end))
+	return ui.row({ gap = 8, align = "center", paddingH = 4 }, row)
 end
 
 local function performance(s)
@@ -612,7 +597,7 @@ local function lighting(s)
 				end,
 			}),
 			ui.label({ text = "Interval", fontSize = 12, color = MUTED }),
-			ui.row({ width = 200 }, {
+			ui.row({ width = 150 }, {
 				choices(INTERVALS, s.slash_interval, function(value)
 					act(function(st)
 						st.slash_interval = value

@@ -13,7 +13,7 @@ use crate::dpdf::{Dpdfnet, FRAME as HOP, LATENCY};
 use std::cell::UnsafeCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
 
@@ -112,14 +112,18 @@ pub struct Status {
     strength: AtomicU32,
     active: AtomicU8,
     late: AtomicU64,
+    opens: AtomicU64,
     npu_ok: AtomicBool,
     generation: AtomicU64,
     error: Mutex<String>,
+    /// The worker, woken by the setters (it parks with no timeout while disabled, asleep or failed).
+    worker: OnceLock<Thread>,
 }
 
 impl Status {
     pub fn set_enabled(&self, v: bool) {
         self.enabled.store(v, Ordering::Relaxed);
+        self.wake();
     }
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
@@ -128,6 +132,7 @@ impl Status {
     pub fn set_engine(&self, e: Engine) {
         if self.engine.swap(e as u8, Ordering::Relaxed) != e as u8 {
             self.generation.fetch_add(1, Ordering::Relaxed);
+            self.wake();
         }
     }
     pub fn engine(&self) -> Engine {
@@ -152,6 +157,11 @@ impl Status {
     pub fn late_hops(&self) -> u64 {
         self.late.load(Ordering::Relaxed)
     }
+    /// How many times the worker has opened the engine (model load + NPU open): at start, after each engine switch
+    /// or enable, and after each sleep. A failed open is not retried until a setting changes.
+    pub fn open_attempts(&self) -> u64 {
+        self.opens.load(Ordering::Relaxed)
+    }
     /// The NPU designs opened (last time it was tried).
     pub fn npu_available(&self) -> bool {
         self.npu_ok.load(Ordering::Relaxed)
@@ -159,6 +169,11 @@ impl Status {
     /// The last error (model load, NPU open or dispatch), empty when none.
     pub fn error(&self) -> String {
         self.error.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+    fn wake(&self) {
+        if let Some(t) = self.worker.get() {
+            t.unpark();
+        }
     }
     fn set_error(&self, e: &str) {
         if let Ok(mut s) = self.error.lock() {
@@ -248,6 +263,10 @@ struct Shared {
     status: Status,
     to_worker: Ring,
     from_worker: Ring,
+    /// The first hop the audio side can still play (sequence number): hops below it are dropped by the worker
+    /// unprocessed, so after a stall (another NPU user, a slow hop) it catches up at once instead of running every
+    /// stale hop and staying late.
+    wanted: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -292,12 +311,15 @@ impl Threaded {
                 strength: AtomicU32::new(cfg.strength.clamp(0.0, 1.0).to_bits()),
                 active: AtomicU8::new(Active::Off as u8),
                 late: AtomicU64::new(0),
+                opens: AtomicU64::new(0),
                 npu_ok: AtomicBool::new(false),
                 generation: AtomicU64::new(0),
                 error: Mutex::new(String::new()),
+                worker: OnceLock::new(),
             },
             to_worker: Ring::new(),
             from_worker: Ring::new(),
+            wanted: AtomicU64::new(0),
             stop: AtomicBool::new(false),
         });
         let s2 = sh.clone();
@@ -306,6 +328,7 @@ impl Threaded {
             .spawn(move || work(s2, cfg))
             .expect("spawn the denoise worker");
         let worker_thread = worker.thread().clone();
+        let _ = sh.status.worker.set(worker_thread.clone());
         Threaded {
             sh,
             worker: Some(worker),
@@ -425,6 +448,7 @@ impl Threaded {
                     if self.wet_seq.is_none() {
                         self.sh.status.late.fetch_add(1, Ordering::Relaxed);
                     }
+                    self.sh.wanted.store(k + 1, Ordering::Relaxed);
                 }
                 if self.wet_seq == Some(k) {
                     y = strength * self.wet[j] + (1.0 - strength) * dry;
@@ -461,6 +485,7 @@ impl Drop for Threaded {
 
 /// Open the engine the settings ask for: (model, what runs).
 fn open(cfg: &Config, want: Engine, st: &Status, base: &mut Option<Dpdfnet>) -> Active {
+    st.opens.fetch_add(1, Ordering::Relaxed);
     let m = match base.take() {
         Some(m) => Ok(m),
         None => Dpdfnet::load(&cfg.model),
@@ -506,8 +531,9 @@ fn open_npu(_: &mut Dpdfnet, _: &Config) -> crate::onnx::Result<()> {
     Err("built without NPU support".into())
 }
 
-/// No hop for this long (nothing records from the source, or it is disabled): the NPU is released so other users
-/// (face unlock) get it whole; the next hop opens it again (those first hops pass through).
+/// No hop for this long (nothing records from the source): the NPU is released so other users (face unlock) get it
+/// whole, and the worker parks with no timeout (no wakeups while idle, either engine); the next hop opens the engine
+/// again (those first hops pass through).
 pub const NPU_IDLE: Duration = Duration::from_secs(3);
 
 fn work(sh: Arc<Shared>, cfg: Config) {
@@ -538,12 +564,14 @@ fn work(sh: Arc<Shared>, cfg: Config) {
             }
             release(&mut model);
             while sh.to_worker.pop(&mut x).is_some() {}
-            thread::park_timeout(Duration::from_millis(100));
+            // no timeout: `set_enabled` wakes it
+            thread::park();
             continue;
         }
         if asleep {
             if sh.to_worker.pop(&mut x).is_none() {
-                thread::park_timeout(Duration::from_millis(20));
+                // no timeout: the next hop (`Threaded::run`) or a setter wakes it
+                thread::park();
                 continue;
             }
             asleep = false;
@@ -565,22 +593,23 @@ fn work(sh: Arc<Shared>, cfg: Config) {
             .as_mut()
             .filter(|_| matches!(active, Active::Npu | Active::Cpu))
         else {
-            // failed: wait for a new setting
+            // failed: wait for a new setting. Not retried on hops: `active` stays Failed (only Off or a new
+            // generation reopens), and `Threaded::run` feeds no hops while Failed
             while sh.to_worker.pop(&mut x).is_some() {}
-            thread::park_timeout(Duration::from_millis(200));
-            if st.generation.load(Ordering::Relaxed) == gen_seen {
-                thread::park_timeout(Duration::from_millis(800));
-            }
+            thread::park();
             continue;
         };
         let Some(seq) = sh.to_worker.pop(&mut x) else {
-            if active == Active::Npu && last_hop.elapsed() > NPU_IDLE {
+            let idle = last_hop.elapsed();
+            if idle >= NPU_IDLE {
+                // nothing records: release the NPU (the CPU engine has nothing to release) and park until a hop
                 release(&mut model);
                 asleep = true;
                 st.active.store(Active::Off as u8, Ordering::Relaxed);
                 continue;
             }
-            thread::park_timeout(Duration::from_millis(50));
+            // hops wake it (`Threaded::run` unparks); the timeout is only for going to sleep
+            thread::park_timeout(NPU_IDLE - idle);
             continue;
         };
         last_hop = std::time::Instant::now();
@@ -588,6 +617,11 @@ fn work(sh: Arc<Shared>, cfg: Config) {
             // the audio side restarted its stream: this is its first hop
             epoch = seq >> 40;
             m.reset();
+        }
+        if seq < sh.wanted.load(Ordering::Relaxed) {
+            // already played as the delayed input: skip it. The model's state misses this hop, so the first hops
+            // after a stall are slightly off; running stale hops instead kept the worker late for seconds.
+            continue;
         }
         match m.hop(&x, &mut y) {
             Ok(()) => {

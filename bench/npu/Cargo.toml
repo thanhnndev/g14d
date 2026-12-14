@@ -11,3 +11,7 @@ publish = false
 
 [dependencies]
 g14d-npu = { path = "../../crates/g14d-npu", features = ["xrt"] }
+# `share`: mic (DPDFNet2) and face on the NPU at the same time.
+g14d-denoise = { path = "../../crates/g14d-denoise", features = ["npu"] }
+g14d-face = { path = "../../crates/g14d-face", features = ["xrt"] }
+libc = "0.2"

@@ -288,3 +288,43 @@ period (21.3 ms). Three hops at ~6.8 ms left about 1 ms of margin, so one slow h
 `rt::SLACK`, one more hop (10 ms) for the worker. With it there are 0 late hops on battery in all `rt` tests, and the
 output matches the offline model exactly. Through PipeWire the recording equals the one made on AC, shifted by
 480 samples. The cost is +10 ms latency.
+
+## Mic and face on the NPU at the same time (2026-12-14)
+
+`bench/npu` `share` runs DPDFNet2 through `rt::Threaded` (1024-sample blocks every 21.3 ms from a SCHED_FIFO thread,
+worker at nice −11 like the plugin's −12) and face recognition (`g14d_face::runtime::Npu`: YuNet + 3 SFace parts on
+the NPU, one real IR frame from the camera) in the same process; `bench/mic/share-live.sh` does the same with the
+installed "G14 Mic" and `g14 face test` (g14d-faced, root). The machine was under heavy load from other processes
+(load average 3–12), so every case ran several times.
+
+| Case | Mic late hops | Face per frame (p50 / p99 / max) |
+|---|---|---|
+| Mic alone, 20 s | 0 of 2000 | — |
+| Face alone, back to back | — | 9.5 / 11.0 / 11.3 ms |
+| Face at camera pace (7.5 fps, as g14d-faced runs it), 5 × 30 s | **0 of 15000** | 13.1–16.0 / 17.3–27.8 / 18.1–39.5 ms |
+| Same, worker at nice 0, 3 × 30 s | 3, 0, 0 of 3000 | 13.9–14.9 / 16.6–27.1 / 17.1–34.0 ms |
+| Face at 7.5 fps, designs reopened every 3 s (each auth), 3 × 30 s | 0, 0 (third run overlapped another NPU test) | reopen 8–11 ms |
+| Face back to back (NPU oversubscribed), 3 × 30 s | 96–104 % (all) | 15.5–18.9 / 19.8–35.4 / 25–48 ms |
+| Live: G14 Mic recording + 8 × `g14 face test` | 0 | 287–303 ms per test (283–300 ms with the mic off) |
+
+- At the rate face really runs (one lit frame per camera pair, ~7.5/s, or ~8/s with the enrollment pacer) the mic
+  keeps every deadline. The two share the NPU by time: a face frame grows from 9.5 to ~14 ms p50 while the mic runs,
+  and a face test takes the same time end to end (camera bound).
+- The NPU is not partitioned between the two: back-to-back face work (~100 % of the NPU on its own) starves the mic
+  completely. Nothing in g14d does that; it would need a second heavy NPU user.
+- No mic hop fell back to the CPU in any run (an NPU dispatch error would switch the engine to the CPU; none happened).
+- XRT QoS: the amdxdna driver has hardware-context priorities (`AMDXDNA_QOS_*_PRIORITY`; XRT `hw_context` cfg_param
+  `priority`), but `g14d-npu` does not set them, and whether the in-tree driver of this kernel passes them to the
+  firmware is not checked. Not needed at the measured load.
+
+**Fix: drop stale hops.** After a stall the worker used to process every queued hop, all of them already played dry,
+which kept it late. Now the audio side publishes the first hop it can still play (`wanted`) and the worker skips older
+hops unprocessed. With a 1 s burst of back-to-back face work (`G14D_SHARE_BURST=1`, 3 runs each): **late hops
+46 / 49 / 47 → 22 / 39 / 18**; recovery after the burst is under 0.1 s in both. The model state misses the skipped
+hops, so the first hops after a stall are slightly off.
+
+**Fix: no wakeups while idle.** The worker parks with no timeout while asleep (after `NPU_IDLE`), disabled or failed;
+the next hop and the setters wake it. Measured with `share idle` (voluntary context switches of the worker thread,
+10 s per phase, 2 runs): **asleep 49.9 → 0 /s, disabled 10 → 0 /s**. Reopening is unchanged (NPU back in 43–213 ms,
+3 hops pass through). A failed open is not retried per hop (1 attempt over 2 s of audio, test
+`failed_open_not_retried_per_hop`).

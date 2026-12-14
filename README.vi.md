@@ -52,7 +52,7 @@ g14d chỉ thêm phần ASUS khi đã kiểm tra là asusctl không làm đượ
 
 Mọi thứ cài theo user, không cần root, vào `~/.local`. Sau đó trình cài chạy `g14 setup`: bật service `g14d` của
 user và đặt "G14 Speakers" làm đầu ra mặc định ở đúng mức âm lượng bạn đang nghe (loa lên 100 %, núm âm lượng chuyển
-ra sau phần xử lý, nên không bị to lên đột ngột).
+ra sau phần xử lý, nên không bị to lên đột ngột), và đặt mic trong máy ở 35 %, mức cao nhất mà mic chưa bị vỡ tiếng.
 
 **Từ bản release** (tải bundle mới nhất và kiểm tra SHA-256):
 

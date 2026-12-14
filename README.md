@@ -96,7 +96,8 @@ docs/            design notes and measurements
 
 Everything installs per user, without root, into `~/.local`. The installer then runs `g14 setup`: it starts the
 `g14d` user service and makes "G14 Speakers" the default sink at your current volume (the speakers go to 100 % and
-the volume control moves after the processing, so nothing gets louder).
+the volume control moves after the processing, so nothing gets louder) and sets the internal mic to 35 %, the
+highest level that does not clip it.
 
 **From a release** (downloads the latest bundle and checks its SHA-256):
 

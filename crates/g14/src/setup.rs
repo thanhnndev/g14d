@@ -6,7 +6,9 @@
 //! 3. Make it the default sink without a jump in loudness: the virtual sink takes the speakers' current volume and
 //!    the speakers go to 100 % (the volume now acts after the processing). The previous default and volume are saved in
 //!    `~/.local/state/g14d/setup` for `--undo`.
-//! 4. Without Noctalia (which has the g14d panel), enable the tray: `g14d-tray.service`.
+//! 4. The internal mic's capture level to 35 % (on the GA403WM): higher clips its ADC (measured: 45 % and 100 % clip),
+//!    and G14 Mic works on this raw level. The previous level is saved for `--undo`.
+//! 5. Without Noctalia (which has the g14d panel), enable the tray: `g14d-tray.service`.
 //!
 //! Every step prints what it does; nothing needs root.
 
@@ -20,6 +22,8 @@ use std::time::{Duration, Instant};
 
 const MODEL: &str = "GA403WM";
 const SINK_WAIT: Duration = Duration::from_secs(10);
+/// Capture level of the internal mic: the highest that does not clip the ALSA ADC on the GA403WM.
+pub const MIC_PERCENT: u32 = 35;
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
@@ -82,6 +86,24 @@ pub fn parse_volume_percent(out: &str) -> Option<u32> {
 
 fn volume(sink: &str) -> Option<u32> {
     parse_volume_percent(&run("pactl", &["get-sink-volume", sink]).ok()?)
+}
+
+/// The internal mic: the ALSA source whose active port is the internal mic, in `pactl list sources` output.
+pub fn internal_mic(list: &str) -> Option<String> {
+    let mut name = None;
+    for line in list.lines().map(str::trim) {
+        if let Some(n) = line.strip_prefix("Name: ") {
+            name = Some(n.to_string());
+        } else if let Some(port) = line.strip_prefix("Active Port: ")
+            && port.contains("internal-mic")
+            && name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("alsa_input."))
+        {
+            return name;
+        }
+    }
+    None
 }
 
 fn sink_exists(sink: &str) -> bool {
@@ -170,7 +192,7 @@ pub fn setup(force: bool, tray: Option<bool>) -> Result<(), String> {
             step("already the default sink, volumes left as they are");
         } else {
             let hw_volume = volume(&target.sink).unwrap_or(30);
-            let mut backup = BTreeMap::new();
+            let mut backup = read_kv(&backup_path());
             backup.insert("previous_default_sink".to_string(), previous.clone());
             backup.insert("speaker_volume_percent".to_string(), hw_volume.to_string());
             write_kv(
@@ -190,6 +212,10 @@ pub fn setup(force: bool, tray: Option<bool>) -> Result<(), String> {
             run("pactl", &["set-sink-volume", &target.sink, "100%"])?;
             println!("    previous default `{previous}` saved for `g14 setup --undo`");
         }
+    }
+
+    if speakers {
+        set_mic_level()?;
     }
 
     let want_tray = tray.unwrap_or_else(|| !have("noctalia"));
@@ -214,6 +240,49 @@ pub fn setup(force: bool, tray: Option<bool>) -> Result<(), String> {
         }
     }
     step("done. Try: g14 speaker list; g14 speaker set music; g14d-gui");
+    Ok(())
+}
+
+/// Internal mic to [`MIC_PERCENT`]; the level before the first `g14 setup` is kept for `--undo`.
+fn set_mic_level() -> Result<(), String> {
+    let Some(mic) = run("pactl", &["list", "sources"])
+        .ok()
+        .as_deref()
+        .and_then(internal_mic)
+    else {
+        step(
+            "internal mic not found (no ALSA source on the internal-mic port), capture level left as it is",
+        );
+        return Ok(());
+    };
+    let now = run("pactl", &["get-source-volume", &mic])
+        .ok()
+        .as_deref()
+        .and_then(parse_volume_percent);
+    let mut backup = read_kv(&backup_path());
+    if !backup.contains_key("mic_volume_percent")
+        && let Some(v) = now
+    {
+        backup.insert("mic_source".into(), mic.clone());
+        backup.insert("mic_volume_percent".into(), v.to_string());
+        write_kv(
+            &backup_path(),
+            "written by `g14 setup`, read by `g14 setup --undo`",
+            &backup,
+        )?;
+    }
+    if now == Some(MIC_PERCENT) {
+        step(&format!("internal mic already at {MIC_PERCENT} %"));
+        return Ok(());
+    }
+    step(&format!(
+        "internal mic capture level to {MIC_PERCENT} % (was {}): higher clips the mic",
+        now.map_or("unknown".to_string(), |v| format!("{v} %"))
+    ));
+    run(
+        "pactl",
+        &["set-source-volume", &mic, &format!("{MIC_PERCENT}%")],
+    )?;
     Ok(())
 }
 
@@ -245,6 +314,12 @@ pub fn undo() -> Result<(), String> {
         );
         run("pactl", &["set-default-sink", &previous])?;
     }
+    if let (Some(mic), Some(v)) = (backup.get("mic_source"), backup.get("mic_volume_percent"))
+        && have("pactl")
+    {
+        step(&format!("internal mic capture level back to {v} %"));
+        let _ = run("pactl", &["set-source-volume", mic, &format!("{v}%")]);
+    }
     if have("systemctl") {
         step("stop and disable g14d.service and g14d-tray.service");
         for unit in ["g14d-tray.service", "g14d.service"] {
@@ -269,5 +344,16 @@ mod tests {
             Some(100)
         );
         assert_eq!(parse_volume_percent("garbage"), None);
+    }
+
+    #[test]
+    fn finds_the_internal_mic() {
+        let list = "Source #49\n\tName: alsa_output.pci-0000_65_00.6.analog-stereo.monitor\n\tActive Port: analog-output-speaker\n\nSource #51\n\tName: alsa_input.pci-0000_65_00.6.analog-stereo\n\tActive Port: analog-input-internal-mic\n\nSource #90\n\tName: g14d.mic\n";
+        assert_eq!(
+            internal_mic(list).as_deref(),
+            Some("alsa_input.pci-0000_65_00.6.analog-stereo")
+        );
+        let headset = list.replace("analog-input-internal-mic", "analog-input-headset-mic");
+        assert_eq!(internal_mic(&headset), None);
     }
 }

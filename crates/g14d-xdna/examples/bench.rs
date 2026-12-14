@@ -48,11 +48,17 @@ impl Host for Xrt {
     }
 }
 
-fn open(host: &str, dir: &Path) -> R<Box<dyn Host>> {
-    let (x, i) = files(dir);
+fn open(host: &str, dir: &Dir) -> R<Box<dyn Host>> {
+    let (x, i) = files(&dir.path);
+    let e = dir.path.join("design.elf");
     match host {
+        "xdna" if dir.elf => Ok(Box::new(Xdna(g14d_xdna::Design::full_elf(&e, "main:run")?))),
         "xdna" => Ok(Box::new(Xdna(g14d_xdna::Design::xclbin_insts(
             &x, &i, "MLIR_AIE",
+        )?))),
+        #[cfg(feature = "xrt-parity")]
+        "xrt" if dir.elf => Ok(Box::new(Xrt(g14d_npu::xrt::Design::full_elf(
+            &e, "main:run",
         )?))),
         #[cfg(feature = "xrt-parity")]
         "xrt" => Ok(Box::new(Xrt(g14d_npu::xrt::Design::xclbin_insts(
@@ -68,18 +74,21 @@ fn main() -> R<()> {
         .get(1)
         .ok_or("usage: bench <xdna|xrt> <design dir> [n] [pace_us]")?
         .clone();
-    let dir = Path::new(a.get(2).ok_or("design dir")?);
+    let dir = common::dir(Path::new(a.get(2).ok_or("design dir")?))?;
     let n: usize = a.get(3).map_or(Ok(2000), |s| s.parse())?;
     let pace: u64 = a.get(4).map_or(Ok(0), |s| s.parse())?;
-    let sizes = arg_sizes(dir)?;
+    let sizes = dir.sizes.clone();
 
-    println!("host {host}, design {}, buffers {sizes:?}", dir.display());
+    println!(
+        "host {host}, design {}, buffers {sizes:?}",
+        dir.path.display()
+    );
     println!("before open:   {}", mem());
     let t = Instant::now();
-    let mut d = open(&host, dir)?;
+    let mut d = open(&host, &dir)?;
     for (b, &s) in sizes.iter().enumerate() {
         d.add(s)?;
-        fill_small(d.buf(b), b as u64 + 1);
+        dir.fill(b, d.buf(b), b as u64 + 1);
     }
     let all = (1u64 << sizes.len()) - 1;
     d.run(all, all)?;

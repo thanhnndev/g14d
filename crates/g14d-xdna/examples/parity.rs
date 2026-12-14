@@ -5,7 +5,7 @@
 //! A design dir holds `aie.mlir`, `final.xclbin` and `insts.bin` (as `~/.local/share/g14d/npu/designs/*`).
 //! Every buffer gets the same deterministic bytes in both hosts; after each dispatch every buffer is read back and
 //! compared byte for byte. The hosts run one after the other (each design wants most of the array's columns).
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 mod common;
 use common::*;
@@ -14,9 +14,14 @@ type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Run `runs` dispatches; after each, the fnv hash of every buffer. Input buffers are refilled each run with a
 /// run-dependent seed so the runs differ.
-fn run_xrt(dir: &Path, sizes: &[usize], runs: usize) -> R<Vec<Vec<u8>>> {
-    let (x, i) = files(dir);
-    let mut d = g14d_npu::xrt::Design::xclbin_insts(&x, &i, "MLIR_AIE")?;
+fn run_xrt(dir: &Dir, runs: usize) -> R<Vec<Vec<u8>>> {
+    let sizes = &dir.sizes;
+    let mut d = if dir.elf {
+        g14d_npu::xrt::Design::full_elf(&dir.path.join("design.elf"), "main:run")?
+    } else {
+        let (x, i) = files(&dir.path);
+        g14d_npu::xrt::Design::xclbin_insts(&x, &i, "MLIR_AIE")?
+    };
     for &s in sizes {
         d.add_buffer(s)?;
     }
@@ -24,7 +29,7 @@ fn run_xrt(dir: &Path, sizes: &[usize], runs: usize) -> R<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     for r in 0..runs {
         for b in 0..sizes.len() {
-            fill_small(d.buffer_mut(b), seed(r, b));
+            dir.fill(b, d.buffer_mut(b), seed(r, b));
         }
         d.dispatch(all, all, 2000)?;
         for b in 0..sizes.len() {
@@ -34,9 +39,14 @@ fn run_xrt(dir: &Path, sizes: &[usize], runs: usize) -> R<Vec<Vec<u8>>> {
     Ok(out)
 }
 
-fn run_xdna(dir: &Path, sizes: &[usize], runs: usize) -> R<Vec<Vec<u8>>> {
-    let (x, i) = files(dir);
-    let mut d = g14d_xdna::Design::xclbin_insts(&x, &i, "MLIR_AIE")?;
+fn run_xdna(dir: &Dir, runs: usize) -> R<Vec<Vec<u8>>> {
+    let sizes = &dir.sizes;
+    let mut d = if dir.elf {
+        g14d_xdna::Design::full_elf(&dir.path.join("design.elf"), "main:run")?
+    } else {
+        let (x, i) = files(&dir.path);
+        g14d_xdna::Design::xclbin_insts(&x, &i, "MLIR_AIE")?
+    };
     for &s in sizes {
         d.add_buffer(s)?;
     }
@@ -44,7 +54,7 @@ fn run_xdna(dir: &Path, sizes: &[usize], runs: usize) -> R<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     for r in 0..runs {
         for b in 0..sizes.len() {
-            fill_small(d.buffer_mut(b), seed(r, b));
+            dir.fill(b, d.buffer_mut(b), seed(r, b));
         }
         d.dispatch(all, all, 2000)?;
         for b in 0..sizes.len() {
@@ -73,13 +83,14 @@ fn main() -> R<()> {
         return Err("usage: parity <design dir>... [--runs N]".into());
     }
     let mut failed = 0;
-    for dir in &dirs {
-        let sizes = arg_sizes(dir)?;
-        let xrt = run_xrt(dir, &sizes, runs)?;
-        let xdna = run_xdna(dir, &sizes, runs)?;
+    for path in &dirs {
+        let dir = common::dir(path)?;
+        let sizes = dir.sizes.clone();
+        let xrt = run_xrt(&dir, runs)?;
+        let xdna = run_xdna(&dir, runs)?;
         if std::env::var_os("PARITY_SELF").is_some() {
-            let xrt2 = run_xrt(dir, &sizes, runs)?;
-            let xdna2 = run_xdna(dir, &sizes, runs)?;
+            let xrt2 = run_xrt(&dir, runs)?;
+            let xdna2 = run_xdna(&dir, runs)?;
             let d = |a: &[Vec<u8>], b: &[Vec<u8>]| -> Vec<usize> {
                 a.iter()
                     .zip(b)
@@ -113,8 +124,9 @@ fn main() -> R<()> {
         let last_out = &xrt[(runs - 1) * n + n - 1];
         let nonzero = last_out.iter().filter(|&&b| b != 0).count();
         println!(
-            "{}: buffers {:?} × {runs} runs: {diff} of {total} bytes differ; output fnv xrt {:016x} xdna {:016x} ({} of {} output bytes non-zero)",
-            dir.file_name().unwrap_or_default().to_string_lossy(),
+            "{}{}: buffers {:?} × {runs} runs: {diff} of {total} bytes differ; output fnv xrt {:016x} xdna {:016x} ({} of {} output bytes non-zero)",
+            dir.name(),
+            if dir.elf { " (full ELF)" } else { "" },
             sizes,
             fnv(last_out),
             fnv(&xdna[(runs - 1) * n + n - 1]),

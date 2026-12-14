@@ -3,14 +3,16 @@
 #![allow(dead_code)]
 use std::path::{Path, PathBuf};
 
-/// Byte sizes of the runtime-sequence arguments of `dir/aie.mlir` (`memref<NxT>` in `aie.runtime_sequence(…)`).
-pub fn arg_sizes(dir: &Path) -> Result<Vec<usize>, String> {
-    let mlir = std::fs::read_to_string(dir.join("aie.mlir"))
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
-    let line = mlir
-        .lines()
-        .find(|l| l.contains("aie.runtime_sequence("))
-        .ok_or("no aie.runtime_sequence in aie.mlir")?;
+/// A built design directory: `final.xclbin` + `insts.bin` (+ `aie.mlir` for sizes), or `design.elf` (+ `sizes.txt`
+/// or `design.mlir`, and optionally `params.bin` for buffer 1, as the face designs).
+pub struct Dir {
+    pub path: PathBuf,
+    pub elf: bool,
+    pub sizes: Vec<usize>,
+    pub params: Option<Vec<u8>>,
+}
+
+fn memref_sizes(line: &str) -> Result<Vec<usize>, String> {
     let mut out = Vec::new();
     for part in line.split("memref<").skip(1) {
         let ty = &part[..part.find('>').ok_or("bad memref")?];
@@ -30,6 +32,74 @@ pub fn arg_sizes(dir: &Path) -> Result<Vec<usize>, String> {
         out.push(n * bytes);
     }
     Ok(out)
+}
+
+pub fn dir(path: &Path) -> Result<Dir, String> {
+    let rd = |n: &str| {
+        std::fs::read_to_string(path.join(n)).map_err(|e| format!("{}/{n}: {e}", path.display()))
+    };
+    let elf = path.join("design.elf").is_file();
+    let sizes = if !elf {
+        let mlir = rd("aie.mlir")?;
+        let line = mlir
+            .lines()
+            .find(|l| l.contains("aie.runtime_sequence("))
+            .ok_or("no aie.runtime_sequence")?;
+        memref_sizes(line)?
+    } else if path.join("sizes.txt").is_file() {
+        rd("sizes.txt")?
+            .split_whitespace()
+            .filter_map(|s| s.parse().ok())
+            .collect()
+    } else {
+        let mlir = rd("design.mlir")?;
+        let line = mlir
+            .lines()
+            .find(|l| l.contains("aie.runtime_sequence @run("))
+            .ok_or("no @run sequence")?;
+        memref_sizes(line)?
+    };
+    let params = std::fs::read(path.join("params.bin")).ok();
+    if let Some(p) = &params
+        && sizes.get(1) != Some(&p.len())
+    {
+        return Err(format!(
+            "{}: params.bin does not match buffer 1",
+            path.display()
+        ));
+    }
+    Ok(Dir {
+        path: path.to_path_buf(),
+        elf,
+        sizes,
+        params,
+    })
+}
+
+impl Dir {
+    pub fn name(&self) -> String {
+        let p = &self.path;
+        let last = p.file_name().unwrap_or_default().to_string_lossy();
+        if last.len() <= 2 {
+            // face/npu/sface/0 → sface/0
+            format!(
+                "{}/{last}",
+                p.parent()
+                    .and_then(|q| q.file_name())
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            )
+        } else {
+            last.into_owned()
+        }
+    }
+    /// Fill buffer `b` for run `seed`: params.bin for buffer 1 when present, else small deterministic values.
+    pub fn fill(&self, b: usize, buf: &mut [u8], seed: u64) {
+        match (&self.params, b) {
+            (Some(p), 1) => buf.copy_from_slice(p),
+            _ => fill_small(buf, seed),
+        }
+    }
 }
 
 pub fn files(dir: &Path) -> (PathBuf, PathBuf) {

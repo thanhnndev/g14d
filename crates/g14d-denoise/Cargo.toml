@@ -10,8 +10,11 @@ rust-version.workspace = true
 g14d-npu = { path = "../g14d-npu", optional = true }
 
 [features]
-# DPDFNet2 on the XDNA2 NPU (needs the system XRT; the designs are built with the native mlir-aie toolchain).
-npu = ["dep:g14d-npu", "g14d-npu/xrt"]
+# DPDFNet2 on the XDNA2 NPU through g14d-xdna (amdxdna ioctls, no libxrt); the designs are built with the native
+# mlir-aie toolchain.
+npu = ["dep:g14d-npu", "g14d-npu/xdna"]
+# Also link the XRT host as a fallback, picked at run time with G14D_NPU_HOST=xrt.
+npu-xrt = ["npu", "g14d-npu/xrt"]
 
 [[example]]
 name = "npu-pace"

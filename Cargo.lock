@@ -990,12 +990,15 @@ dependencies = [
 [[package]]
 name = "g14d-npu"
 version = "0.0.1"
+dependencies = [
+ "g14d-xdna",
+ "libc",
+]
 
 [[package]]
 name = "g14d-xdna"
 version = "0.0.1"
 dependencies = [
- "g14d-npu",
  "libc",
 ]
 

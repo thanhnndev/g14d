@@ -110,7 +110,25 @@ fn gem_close(fd: RawFd, handle: u32) {
 #[derive(Clone)]
 pub struct Device(Arc<DevInner>);
 
+/// The device every [`Design`] of the process shares while one is alive (as XRT shares its device): one fd and one
+/// 64 MiB heap, however many designs are loaded.
+static SHARED: std::sync::Mutex<std::sync::Weak<DevInner>> =
+    std::sync::Mutex::new(std::sync::Weak::new());
+
 impl Device {
+    /// The process-wide device, with its heap: the one already open if any design or buffer still holds it, else a
+    /// fresh [`Device::open`]. It closes (heap unmapped, fd closed) when the last holder drops.
+    pub fn shared() -> Result<Device> {
+        let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = g.upgrade() {
+            return Ok(Device(d));
+        }
+        let mut d = Device::open()?;
+        d.ensure_heap()?;
+        *g = Arc::downgrade(&d.0);
+        Ok(d)
+    }
+
     /// Open [`DEVICE_PATH`], check the driver is amdxdna (`amdxdna_accel_driver` on 7.3), read the AIE geometry. The device heap is made on the first
     /// DEV buffer.
     pub fn open() -> Result<Device> {
@@ -656,16 +674,17 @@ impl Design {
                 ins.len()
             )));
         }
-        Design::load(Device::open()?, x, &ins)
+        Design::load(Device::shared()?, x, &ins)
     }
 
     /// Open the NPU and load an AIE2P full ELF (`aiecc --get-full-elf`); `kernel` is `"<device>:<sequence>"`,
     /// e.g. `main:run`.
     pub fn full_elf(elf: &Path, kernel: &str) -> Result<Design> {
-        Design::load_elf(Device::open()?, FullElf::read(elf, kernel)?)
+        Design::load_elf(Device::shared()?, FullElf::read(elf, kernel)?)
     }
 
-    /// Load a parsed xclbin and instruction stream on `dev` (which must not be shared yet: the heap is made here).
+    /// Load a parsed xclbin and instruction stream on `dev` (which must have its heap, as [`Device::shared`] gives,
+    /// or not be shared yet: the heap is made here).
     pub fn load(mut dev: Device, x: Xclbin, insts: &[u8]) -> Result<Design> {
         for want in ["opcode", "instr", "ninstr"] {
             if !x.args.iter().any(|a| a.name == want) {
@@ -701,7 +720,7 @@ impl Design {
         )
     }
 
-    /// Load a parsed full ELF on `dev` (not shared yet).
+    /// Load a parsed full ELF on `dev` (with its heap, or not shared yet).
     pub fn load_elf(mut dev: Device, elf: FullElf) -> Result<Design> {
         dev.ensure_heap()?;
         let ctx = HwCtx::partition(&dev, elf.partition_columns, 0)?;

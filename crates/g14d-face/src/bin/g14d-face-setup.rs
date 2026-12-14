@@ -51,7 +51,7 @@ fn main() {
     check(&models, &out, &lit);
 }
 
-#[cfg(feature = "xrt")]
+#[cfg(feature = "npu")]
 fn check(models: &std::path::Path, out: &std::path::Path, lit: &[Vec<u8>]) {
     use runtime::Recognizer;
     let mut cpu = runtime::Cpu::load(models).unwrap();
@@ -86,7 +86,7 @@ fn check(models: &std::path::Path, out: &std::path::Path, lit: &[Vec<u8>]) {
     }
 }
 
-#[cfg(not(feature = "xrt"))]
+#[cfg(not(feature = "npu"))]
 fn check(_: &std::path::Path, _: &std::path::Path, _: &[Vec<u8>]) {
-    eprintln!("built without the xrt feature: NPU check skipped");
+    eprintln!("built without the npu feature: NPU check skipped");
 }

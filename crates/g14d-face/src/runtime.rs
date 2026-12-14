@@ -10,7 +10,7 @@
 //! The int8 scales come from calibration on IR frames of this camera, taken during setup and not stored.
 
 use crate::camera::{H, W};
-#[cfg(feature = "xrt")]
+#[cfg(feature = "npu")]
 use crate::qyunet::im2col as y_im2col;
 use crate::qyunet::{NGraph, QYuNet};
 use crate::yunet::{self, Face, YuNet};
@@ -347,13 +347,13 @@ impl Recognizer for Cpu {
     }
 }
 
-#[cfg(feature = "xrt")]
+#[cfg(feature = "npu")]
 pub use npu_engine::Npu;
 
-#[cfg(feature = "xrt")]
+#[cfg(feature = "npu")]
 mod npu_engine {
     use super::*;
-    use g14d_npu::xrt::Design;
+    use g14d_npu::host::Design;
 
     fn open(dir: &Path) -> Result<Design, String> {
         let sizes = std::fs::read_to_string(dir.join("sizes.txt"))

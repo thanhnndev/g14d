@@ -1,16 +1,17 @@
 //! Dispatch latency, CPU and memory of one host on one design, in its own process.
 //!
-//! cargo run --release -p g14d-xdna --example bench -- xdna <design dir> [n] [pace_us]
-//! cargo run --release -p g14d-xdna --features xrt-parity --example bench -- xrt <design dir> [n] [pace_us]
+//! cargo run --release -p g14d-npu --features xdna --example xdna-bench -- xdna <design dir> [n] [pace_us]
+//! cargo run --release -p g14d-npu --features xdna,xrt --example xdna-bench -- xrt <design dir> [n] [pace_us]
 //!
-//! Build without `xrt-parity` for the xdna numbers: then the binary does not link libxrt at all, as a consumer of
+//! Build without `xrt` for the xdna numbers: then the binary does not link libxrt at all, as a consumer of
 //! g14d-xdna would. `pace_us` > 0 sleeps between dispatches (8000 = one DPDFNet2 hop interval of the mic).
 //! Each dispatch syncs the input buffers (all but the last) to the device and the last buffer back, as the mic does.
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-mod common;
+mod xdna_common;
 use common::*;
+use xdna_common as common;
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -33,9 +34,9 @@ impl Host for Xdna {
     }
 }
 
-#[cfg(feature = "xrt-parity")]
+#[cfg(feature = "xrt")]
 struct Xrt(g14d_npu::xrt::Design);
-#[cfg(feature = "xrt-parity")]
+#[cfg(feature = "xrt")]
 impl Host for Xrt {
     fn add(&mut self, len: usize) -> R<usize> {
         Ok(self.0.add_buffer(len)?)
@@ -56,15 +57,15 @@ fn open(host: &str, dir: &Dir) -> R<Box<dyn Host>> {
         "xdna" => Ok(Box::new(Xdna(g14d_xdna::Design::xclbin_insts(
             &x, &i, "MLIR_AIE",
         )?))),
-        #[cfg(feature = "xrt-parity")]
+        #[cfg(feature = "xrt")]
         "xrt" if dir.elf => Ok(Box::new(Xrt(g14d_npu::xrt::Design::full_elf(
             &e, "main:run",
         )?))),
-        #[cfg(feature = "xrt-parity")]
+        #[cfg(feature = "xrt")]
         "xrt" => Ok(Box::new(Xrt(g14d_npu::xrt::Design::xclbin_insts(
             &x, &i, "MLIR_AIE",
         )?))),
-        h => Err(format!("host {h}: xdna, or xrt (built with --features xrt-parity)").into()),
+        h => Err(format!("host {h}: xdna, or xrt (built with --features xrt)").into()),
     }
 }
 

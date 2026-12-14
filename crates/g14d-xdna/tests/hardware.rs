@@ -3,7 +3,7 @@
 //! Loads every built design under `$G14D_NPU_DESIGNS` (default `~/.local/share/g14d/npu/designs`): xclbin +
 //! insts (`aie.mlir` for the sizes) and full ELF (`design.mlir`, the `ops::chain` layout in, params, out, scratch).
 //! Runs each on two fresh loads with the same input and checks: the dispatch completes, the output buffer (the last
-//! one; `out` for a chain) was written, and both loads give the same bytes. Bit-exact parity against XRT is `examples/parity` (needs libxrt).
+//! one; `out` for a chain) was written, and both loads give the same bytes. Bit-exact parity against XRT is the `xdna-parity` example of g14d-npu (needs libxrt).
 use std::path::PathBuf;
 
 fn designs() -> Vec<PathBuf> {

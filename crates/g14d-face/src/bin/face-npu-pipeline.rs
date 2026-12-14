@@ -8,7 +8,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 use g14d_face::qyunet::{NGraph, QYuNet, im2col};
 use g14d_face::{npu, onnx, png, quant, sface, yunet};
-use g14d_npu::xrt::Design;
+use g14d_npu::host::Design;
 use std::path::Path;
 use std::time::Instant;
 

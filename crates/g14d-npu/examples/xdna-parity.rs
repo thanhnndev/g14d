@@ -1,14 +1,15 @@
 //! Bit-exact parity of g14d-xdna against the XRT host (`g14d_npu::xrt`) on built mlir-aie designs.
 //!
-//! cargo run --release -p g14d-xdna --features xrt-parity --example parity -- <design dir>... [--runs N]
+//! cargo run --release -p g14d-npu --features xdna,xrt --example xdna-parity -- <design dir>... [--runs N]
 //!
 //! A design dir holds `aie.mlir`, `final.xclbin` and `insts.bin` (as `~/.local/share/g14d/npu/designs/*`).
 //! Every buffer gets the same deterministic bytes in both hosts; after each dispatch every buffer is read back and
 //! compared byte for byte. The hosts run one after the other (each design wants most of the array's columns).
 use std::path::PathBuf;
 
-mod common;
+mod xdna_common;
 use common::*;
+use xdna_common as common;
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 

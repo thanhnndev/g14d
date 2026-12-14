@@ -12,10 +12,12 @@ name = "g14d_mic"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# Run on the XDNA2 NPU (links the system XRT). g14d is built for the G14's Ryzen AI NPU, so it is on by default;
-# `--no-default-features` gives a CPU-only plugin.
+# Run on the XDNA2 NPU (straight to the amdxdna driver, no libxrt). g14d is built for the G14's Ryzen AI NPU, so it
+# is on by default; `--no-default-features` gives a CPU-only plugin.
 default = ["npu"]
 npu = ["g14d-denoise/npu"]
+# Also link the XRT host as a fallback (G14D_NPU_HOST=xrt in the PipeWire environment picks it).
+npu-xrt = ["npu", "g14d-denoise/npu-xrt"]
 
 [dependencies]
 g14d-denoise = { path = "../g14d-denoise" }

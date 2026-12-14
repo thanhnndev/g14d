@@ -8,8 +8,10 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-# Run the design on the NPU (links the XRT host of g14d-npu).
-xrt = ["g14d-npu/xrt"]
+# Run the designs on the NPU through g14d-xdna (amdxdna ioctls, no libxrt).
+npu = ["g14d-npu/xdna"]
+# Also link the XRT host as a fallback, picked at run time with G14D_NPU_HOST=xrt.
+xrt = ["npu", "g14d-npu/xrt"]
 
 [dependencies]
 g14d-npu = { path = "../g14d-npu" }
@@ -21,16 +23,16 @@ serde = "1"
 
 [[bin]]
 name = "face-npu-run"
-required-features = ["xrt"]
+required-features = ["npu"]
 
 [[bin]]
 name = "face-npu-pipeline"
-required-features = ["xrt"]
+required-features = ["npu"]
 
 [[example]]
 name = "setup-from-frames"
-required-features = ["xrt"]
+required-features = ["npu"]
 
 [[example]]
 name = "sface-parts-check"
-required-features = ["xrt"]
+required-features = ["npu"]

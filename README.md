@@ -11,8 +11,8 @@ It covers the OEM extras that kept this laptop on Windows **and that asusctl doe
 |---|---|---|
 | Speakers | Rebuilds the measured Dolby Atmos speaker response (EQ, virtualizer, dialog enhancer, leveler, limiter) as a PipeWire filter chain, 19 measured presets | Working: offline checks pass, running on the owner's laptop, listening test in progress |
 | Microphone | Real-time noise suppression on the NPU (DPDFNet2, chosen by benchmark), CPU fallback; "G14 Mic" source | Working on the owner's laptop; quality by ear not checked yet |
-| Face unlock | IR-camera face login for greetd, lock screen, sudo and polkit; detection and recognition on the NPU; password stays as fallback | Working for the owner; separate root package `g14d-face` |
-| Display | Per-app colour profiles: switch the factory GameVisual ICC and HDR mode when a matching app is focused | Research |
+| Face unlock | IR-camera face login for greetd, lock screen, sudo and polkit; detection and recognition on the NPU; password stays as fallback | Working for the owner, one face per look (glasses / no glasses); separate root package `g14d-face` |
+| Display | Per-app colour profiles: switch the factory GameVisual ICC and HDR mode when a matching app is focused | Working on the owner's laptop through Umbriel's IPC (ICC needs HDR off; an HDR switch blanks ~1.2 s); ICCs not yet compared with Windows by eye |
 
 Status: **alpha, tested on one laptop.** The plan and its order are in [ROADMAP.md](ROADMAP.md).
 

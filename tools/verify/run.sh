@@ -79,9 +79,11 @@ sleep 0.5
 pw-record --raw --format f32 --channels 2 --rate 48000 --target "$NULL" -P '{ stream.capture.sink=true }' "$OUT" &
 REC_PID=$!
 sleep 1
-LINKS=$(pw-link -l)
-if ! grep -A2 "^$NULL:monitor_FL" <<<"$LINKS" | grep -q pw-record \
-   || grep -B3 pw-record <<<"$LINKS" | grep -q alsa_input; then
+# Every source linked into the recorder's input ports must be this null sink's monitor (FL and FR), nothing else.
+# (Reading only the recorder's own ports: other nodes' links, such as the mic chain on alsa_input, are not ours.)
+SOURCES=$(pw-link -l | awk '/^[^ \t]/ {port = $0} /^[ \t]*\|<-/ && port ~ /^pw-record:input_/ {print $2}' | sort)
+if [ "$SOURCES" != "$(printf '%s\n' "$NULL:monitor_FL" "$NULL:monitor_FR")" ]; then
+  echo "recorder sources: ${SOURCES:-none}" >&2
   echo "recorder is not on the null sink monitor: stopped, recording deleted" >&2
   kill "$REC_PID"; wait "$REC_PID" 2>/dev/null || true; REC_PID=; rm -f "$OUT"; exit 1
 fi

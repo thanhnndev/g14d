@@ -310,3 +310,40 @@ fn setters_wake_the_parked_worker() {
     let off = wait_for(&mut t, Active::Off);
     eprintln!("enabled → running {on:?}, engine switch {sw:?}, disabled → off {off:?}");
 }
+
+/// A failed open (bad model path) is not retried on every hop while audio flows: only a setting change retries it.
+#[test]
+fn failed_open_not_retried_per_hop() {
+    let mut t = Threaded::new(Config {
+        model: PathBuf::from("/nonexistent/model.onnx"),
+        npu_cache: PathBuf::from("/nonexistent"),
+        engine: Engine::Auto,
+        enabled: true,
+        strength: 1.0,
+    });
+    let x = vec![0.01f32; 1024];
+    let mut y = vec![0f32; 1024];
+    let start = Instant::now();
+    let mut k = 0u64;
+    while start.elapsed() < Duration::from_secs(2) {
+        t.run(&x, &mut y);
+        k += 1;
+        let due = start + Duration::from_secs_f64(k as f64 * 1024.0 / 48_000.0);
+        if let Some(d) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(d);
+        }
+    }
+    let n = t.status().open_attempts();
+    eprintln!(
+        "open attempts over 2 s of hops: {n}, active {:?}",
+        t.status().active()
+    );
+    assert_eq!(t.status().active(), Active::Failed);
+    assert!(n <= 3, "{n}");
+    // output is the delayed input meanwhile
+    assert!(y.iter().any(|v| *v != 0.0));
+    // a setting change retries once
+    t.status().set_engine(Engine::Cpu);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(t.status().open_attempts(), n + 1);
+}

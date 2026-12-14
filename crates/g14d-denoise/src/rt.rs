@@ -112,6 +112,7 @@ pub struct Status {
     strength: AtomicU32,
     active: AtomicU8,
     late: AtomicU64,
+    opens: AtomicU64,
     npu_ok: AtomicBool,
     generation: AtomicU64,
     error: Mutex<String>,
@@ -155,6 +156,11 @@ impl Status {
     /// Hops that came back too late and were replaced by the input.
     pub fn late_hops(&self) -> u64 {
         self.late.load(Ordering::Relaxed)
+    }
+    /// How many times the worker has opened the engine (model load + NPU open): at start, after each engine switch
+    /// or enable, and after each sleep. A failed open is not retried until a setting changes.
+    pub fn open_attempts(&self) -> u64 {
+        self.opens.load(Ordering::Relaxed)
     }
     /// The NPU designs opened (last time it was tried).
     pub fn npu_available(&self) -> bool {
@@ -305,6 +311,7 @@ impl Threaded {
                 strength: AtomicU32::new(cfg.strength.clamp(0.0, 1.0).to_bits()),
                 active: AtomicU8::new(Active::Off as u8),
                 late: AtomicU64::new(0),
+                opens: AtomicU64::new(0),
                 npu_ok: AtomicBool::new(false),
                 generation: AtomicU64::new(0),
                 error: Mutex::new(String::new()),
@@ -478,6 +485,7 @@ impl Drop for Threaded {
 
 /// Open the engine the settings ask for: (model, what runs).
 fn open(cfg: &Config, want: Engine, st: &Status, base: &mut Option<Dpdfnet>) -> Active {
+    st.opens.fetch_add(1, Ordering::Relaxed);
     let m = match base.take() {
         Some(m) => Ok(m),
         None => Dpdfnet::load(&cfg.model),
@@ -585,7 +593,8 @@ fn work(sh: Arc<Shared>, cfg: Config) {
             .as_mut()
             .filter(|_| matches!(active, Active::Npu | Active::Cpu))
         else {
-            // failed: wait for a new setting
+            // failed: wait for a new setting. Not retried on hops: `active` stays Failed (only Off or a new
+            // generation reopens), and `Threaded::run` feeds no hops while Failed
             while sh.to_worker.pop(&mut x).is_some() {}
             thread::park();
             continue;

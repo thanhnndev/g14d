@@ -116,7 +116,7 @@ local function card(glyph, title, right, children, grow)
 	for _, c in ipairs(children) do
 		table.insert(body, c)
 	end
-	return ui.column({ fill = "surface_container", radius = 14, padding = 12, gap = 10, flexGrow = grow and 1 or 0 }, body)
+	return ui.column({ fill = "surface_container", radius = 12, padding = 8, gap = 6, flexGrow = grow and 1 or 0 }, body)
 end
 
 -- Device picker, volume slider with a mute button.
@@ -186,7 +186,7 @@ local function deviceControls(s, kind)
 					end, { isOut and "volume" or "mic-volume", tostring(value) })
 				end,
 			}),
-			ui.label({ text = string.format("%d %%", volume), fontSize = 12, color = "on_surface_variant", minWidth = 40, textAlign = "end" }),
+			ui.label({ text = string.format("%d %%", volume), fontSize = 12, color = "on_surface_variant", width = 40, textAlign = "end" }),
 		}))
 	end
 	return out
@@ -201,7 +201,7 @@ local function choices(options, selected, onPick, grow)
 			text = o.label,
 			glyph = o.glyph,
 			variant = on and "primary" or "ghost",
-			controlSize = "md",
+			controlSize = "sm",
 			-- Room in proportion to the text, so "Performance" is not cut while "Quiet" stays small.
 			flexGrow = #o.label + 6 + (o.glyph and 3 or 0),
 			onClick = function()
@@ -220,25 +220,11 @@ local function capital(word)
 	return string.upper(string.sub(word, 1, 1)) .. string.sub(word, 2)
 end
 
--- Battery level and what the charger is doing, so the charge limit below makes sense at a glance.
-local function header(s)
-	local status, glyph = "", "plug"
-	if s and s.battery and s.battery ~= "" then
-		local pct, limit = tonumber(s.battery) or 0, tonumber(s.charge_limit or "") or 100
-		if s.on_battery == "true" then
-			status, glyph = s.battery .. " % · on battery", "battery-2"
-		elseif pct >= limit - 1 then
-			status, glyph = s.battery .. " % · plugged in, held at the " .. limit .. " % limit", "plug"
-		else
-			status, glyph = s.battery .. " % · charging to " .. limit .. " %", "battery-charging"
-		end
-	end
+local function header()
 	return ui.row({ gap = 8, align = "center", paddingH = 4 }, {
 		ui.glyph({ name = "device-laptop", size = 18, color = "primary" }),
 		ui.label({ text = "Zephyrus G14", fontSize = 15, fontWeight = "semibold" }),
 		ui.spacer({}),
-		ui.glyph({ name = glyph, size = 14, color = "on_surface_variant" }),
-		muted(status),
 		ui.button({
 			glyph = "settings",
 			variant = "ghost",
@@ -253,11 +239,7 @@ local function header(s)
 end
 
 local function performance(s)
-	-- The profile applies to the power source in use; show what the other one will get.
-	local onBattery = s.on_battery == "true"
-	local other = onBattery and s.profile_ac or s.profile_battery
-	local note = other and other ~= "" and ((onBattery and "Plugged in: " or "On battery: ") .. capital(other)) or ""
-	return card("gauge", "Performance", muted(note), {
+	return card("gauge", "Performance", nil, {
 		choices(PROFILES, s.profile, function(value)
 			act(function(st)
 				st.profile = value
@@ -276,7 +258,6 @@ local function gpu(s)
 		return nil
 	end
 	local active = s.gpu_active or s.gpu_mux
-	local summary = (active == "discrete" and "Discrete") or (s.dgpu == "off" and "Hybrid · RTX off") or "Hybrid · RTX on"
 	local children = {
 		choices(GPU_MODES, s.gpu_mux, function(value)
 			act(function(st)
@@ -289,7 +270,6 @@ local function gpu(s)
 		table.insert(children, ui.row({ gap = 8, align = "center" }, {
 			ui.column({ gap = 2, flexGrow = 1 }, {
 				ui.label({ text = "NVIDIA RTX", fontSize = 13 }),
-				muted(canToggle and "Off saves the most power" or "Always on in Discrete mode"),
 			}),
 			ui.toggle({
 				checked = s.dgpu ~= "off",
@@ -310,7 +290,7 @@ local function gpu(s)
 			color = "error",
 		}))
 	end
-	return card("cpu", "GPU", muted(summary), children)
+	return card("cpu", "GPU", nil, children)
 end
 
 local CHARGE = {
@@ -429,7 +409,6 @@ local function input(s)
 	table.insert(children, ui.row({ gap = 8, align = "center" }, {
 		ui.column({ gap = 2, flexGrow = 1 }, {
 			ui.label({ text = "Noise suppression", fontSize = 13 }),
-			muted(installed and "Removes background noise for every app" or "Not installed yet"),
 		}),
 		ui.toggle({
 			checked = noise == "on",
@@ -446,7 +425,7 @@ local function input(s)
 end
 
 local function rowLabel(text)
-	return ui.label({ text = text, fontSize = 13, minWidth = 72 })
+	return ui.label({ text = text, fontSize = 13, width = 72 })
 end
 
 -- Keyboard brightness and the Slash bar. When Slash plays on its own (boot, sleep…) is in the settings window.
@@ -496,7 +475,6 @@ local function lighting(s)
 					end
 				end,
 			}),
-			ui.glyph({ name = "sun-low", size = 14, color = "on_surface_variant" }),
 			ui.slider({
 				min = 0,
 				max = 100,
@@ -516,25 +494,25 @@ local function lighting(s)
 					end, { "slash-brightness", value })
 				end,
 			}),
-			ui.label({ text = "Interval", fontSize = 12, color = "on_surface_variant", tooltip = "Pause between repeats" }),
-			ui.row({ width = 200 }, {
-				choices(INTERVALS, s.slash_interval, function(value)
-					act(function(st)
-						st.slash_interval = value
-					end, { "slash-interval", value })
-				end),
-			}),
+		}))
+		table.insert(children, ui.row({ gap = 10, align = "center" }, {
+			rowLabel("Interval"),
+			choices(INTERVALS, s.slash_interval, function(value)
+				act(function(st)
+					st.slash_interval = value
+				end, { "slash-interval", value })
+			end, true),
 		}))
 	end
 	if #children == 0 then
 		return nil
 	end
-	return card("bulb", "Lighting", muted("When Slash plays on its own: in settings"), children)
+	return card("bulb", "Lighting", nil, children)
 end
 
 function render()
 	local s = state
-	local children = { header(s) }
+	local children = { header() }
 	if s == nil then
 		table.insert(children, card("hourglass", "Starting", nil, { muted("Waiting for g14d-shell…") }))
 	elseif s.asusd_error then
@@ -547,9 +525,9 @@ function render()
 			table.insert(left, g)
 		end
 		table.insert(left, chargeLimit(s))
-		table.insert(children, ui.row({ gap = 10, align = "stretch" }, {
-			ui.column({ gap = 10, flexGrow = 1, minWidth = 0, align = "stretch" }, left),
-			ui.column({ gap = 10, flexGrow = 1, minWidth = 0, align = "stretch" }, { output(s), input(s) }),
+		table.insert(children, ui.row({ gap = 6, align = "stretch" }, {
+			ui.column({ gap = 6, flexGrow = 1, minWidth = 0, align = "stretch" }, left),
+			ui.column({ gap = 6, flexGrow = 1, minWidth = 0, align = "stretch" }, { output(s), input(s) }),
 		}))
 		local light = lighting(s)
 		if light then
@@ -559,7 +537,7 @@ function render()
 	if lastError then
 		table.insert(children, ui.label({ text = lastError, fontSize = 12, color = "error" }))
 	end
-	panel.render(ui.column({ padding = 6, gap = 10, align = "stretch" }, children))
+	panel.render(ui.column({ padding = 4, gap = 6, align = "stretch" }, children))
 end
 
 noctalia.state.watch("block", function(block)

@@ -7,7 +7,7 @@
 //!
 //! Development aids (environment): `G14D_GUI_PAGE=<page name>` opens that page, `G14D_GUI_SCREENSHOT=<file.ppm>` saves
 //! the window as rendered once, 2 s after start (`G14D_GUI_SHOT_DELAY=<s>` for later), `G14D_GUI_DEMO=1` (or
-//! `name`, `enroll`, `check`, `keyring`, `keyring-lost`, `keyring-off`) shows sample microphone and face unlock state, `G14D_GUI_FACE_CHECK=1` starts a camera
+//! `name`, `one-look`, `enroll`, `check`, `keyring`, `keyring-lost`, `keyring-off`) shows sample microphone and face unlock state, `G14D_GUI_FACE_CHECK=1` starts a camera
 //! check against the real face service, `G14D_GUI_BENCH_HZ=<n>` redraws n times a second (to measure a frame).
 
 use g14d_gui::dbus;
@@ -194,6 +194,9 @@ enum Message {
     FaceReplied(Result<FaceReply, Unavailable>),
     FaceJob(JobEvent),
     EnrollOpen,
+    /// Open the enrollment set to one look (the page suggests the missing glasses look).
+    EnrollOpenLook(face::Look),
+    EnrollLook(face::Look),
     /// Open a camera check (live picture and match, nothing saved).
     FacePreview,
     /// Once a second while a face job runs, to move the clock.
@@ -297,7 +300,14 @@ impl App {
                 mic: demo.is_some().then(|| Ok(mic::demo())),
                 mic_strength: None,
                 mic_levels: demo.is_some().then_some((-18.0, -24.0)),
-                face: demo.is_some().then(|| Ok(face::demo())),
+                face: demo.as_deref().map(|d| {
+                    let mut f = face::demo();
+                    if d == "one-look" {
+                        // only the glasses look enrolled: the page suggests the other
+                        f.models.retain(|m| m.look == face::Look::Glasses);
+                    }
+                    Ok(f)
+                }),
                 face_testing: false,
                 face_test: demo.is_some().then(|| {
                     Ok(TestResult {
@@ -346,10 +356,7 @@ impl App {
                         hint: "Matches \u{201c}Glasses\u{201d}".into(),
                         ..Default::default()
                     }),
-                    Some("name") => Some(face_page::Enroll {
-                        name: face_page::first_free_name(Some(&face::demo())),
-                        ..Default::default()
-                    }),
+                    Some("name") => Some(face_page::new_enroll(Some(&face::demo()))),
                     _ => None,
                 },
                 face_rename: None,
@@ -719,12 +726,19 @@ impl App {
                 }
             },
             Message::EnrollOpen => {
-                self.enroll = Some(face_page::Enroll {
-                    name: face_page::first_free_name(
-                        self.face.as_ref().and_then(|f| f.as_ref().ok()),
-                    ),
-                    ..Default::default()
-                });
+                self.enroll = Some(face_page::new_enroll(
+                    self.face.as_ref().and_then(|f| f.as_ref().ok()),
+                ));
+            }
+            Message::EnrollOpenLook(l) => self.enroll = Some(face_page::Enroll::for_look(l)),
+            Message::EnrollLook(l) => {
+                if let Some(e) = &mut self.enroll {
+                    // a look's default name follows the look; a typed name stays
+                    if e.name.is_empty() || e.name == e.look.name() {
+                        e.name = l.name().to_string();
+                    }
+                    e.look = l;
+                }
             }
             Message::FacePreview => {
                 self.enroll = Some(face_page::Enroll {
@@ -737,6 +751,10 @@ impl App {
             Message::FaceTick => {}
             Message::EnrollName(n) => {
                 if let Some(e) = &mut self.enroll {
+                    let l = face::Look::from_name(&n);
+                    if l != face::Look::Other {
+                        e.look = l;
+                    }
                     e.name = n;
                 }
             }

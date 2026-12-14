@@ -12,8 +12,11 @@ const IFACE: &str = "dev.thanhnn.G14d1.Face";
 
 pub const USAGE: &str = "
   g14 face status                face unlock state: camera, NPU, faces, keyring
-  g14 face list                  your enrolled faces: id, name, added
+  g14 face list                  your enrolled faces: id, look, samples, added, name
   g14 face enroll [name]         add a face (10 s at the camera; polkit asks first)
+  g14 face add-look <look> [name]  add a face of one look: glasses, no-glasses or other;
+                                 enroll both glasses and no-glasses if you wear glasses only sometimes
+  g14 face look <id> <look>      say which look an enrolled face has
   g14 face test [ms]             look for your face once and print the score
   g14 face rename <id> <name>    rename a face
   g14 face remove <id>           remove a face";
@@ -98,17 +101,30 @@ pub fn run(args: &[&str]) -> Result<(), String> {
                 }
             }
             ["list"] => {
-                let m: Vec<(String, String, u64)> = call(&c, "ListModels", &()).await?;
+                let m: Vec<(String, String, String, u64, u32)> =
+                    call(&c, "ListFaces", &()).await?;
                 if m.is_empty() {
-                    println!("no faces enrolled: g14 face enroll");
+                    println!("no faces enrolled: g14 face add-look glasses (or no-glasses)");
                 }
-                for (id, name, created) in m {
-                    println!("{id}  {}  {name}", date(created));
+                for (id, name, look, created, n) in &m {
+                    println!("{id}  {look:<10}  {n:>2} samples  {}  {name}", date(*created));
+                }
+                if let Some(missing) = missing_look(m.iter().map(|f| f.2.as_str())) {
+                    println!("tip: only one look is enrolled; to match well the other way too: g14 face add-look {missing}");
                 }
             }
-            ["enroll", rest @ ..] => {
-                let name = rest.join(" ");
-                let job: OwnedObjectPath = call(&c, "StartEnroll", &(name.as_str(),)).await?;
+            ["look", id, look] => call::<_, ()>(&c, "SetLook", &(*id, *look)).await?,
+            ["enroll" | "add-look", ..] => {
+                let (look, name) = match args {
+                    ["add-look", look, rest @ ..] => (*look, rest.join(" ")),
+                    ["enroll", rest @ ..] => ("", rest.join(" ")),
+                    _ => return Err(zbus::Error::Failure(format!("usage:{USAGE}"))),
+                };
+                let job: OwnedObjectPath = if look.is_empty() {
+                    call(&c, "StartEnroll", &(name.as_str(),)).await?
+                } else {
+                    call(&c, "StartEnrollLook", &(name.as_str(), look)).await?
+                };
                 let rule = MatchRule::builder()
                     .msg_type(Type::Signal)
                     .path(job.as_str())
@@ -164,4 +180,30 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         zbus::Error::Failure(m) => m,
         e => format!("g14d-faced is not reachable: {e}"),
     })
+}
+
+/// With exactly one of the two glasses looks enrolled, the other one.
+fn missing_look<'a>(looks: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+    let (mut g, mut n) = (false, false);
+    for l in looks {
+        g |= l == "glasses";
+        n |= l == "no-glasses";
+    }
+    match (g, n) {
+        (true, false) => Some("no-glasses"),
+        (false, true) => Some("glasses"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn missing_look() {
+        use super::missing_look as m;
+        assert_eq!(m(["glasses"].into_iter()), Some("no-glasses"));
+        assert_eq!(m(["no-glasses", "other"].into_iter()), Some("glasses"));
+        assert_eq!(m(["glasses", "no-glasses"].into_iter()), None);
+        assert_eq!(m(["other"].into_iter()), None);
+    }
 }

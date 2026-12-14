@@ -5,14 +5,96 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 10] = b"G14FTPL1\n\0";
+/// Version 1: no look. Still read; every save writes version 2.
+const MAGIC_V1: &[u8; 10] = b"G14FTPL1\n\0";
+/// Version 2: one look byte per face after `created`.
+const MAGIC: &[u8; 10] = b"G14FTPL2\n\0";
 pub const DIM: usize = 128;
+/// Faces one user may enroll (each look is one face).
+pub const MAX_MODELS: usize = 5;
+
+/// How the face looked while it was enrolled. A face enrolled with glasses matches a face without them worse
+/// (measured 2026-12-14: p50 0.61–0.67 against 0.69–0.80), so each look is enrolled as its own face and matching
+/// takes the best score over all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Look {
+    #[default]
+    Other,
+    Glasses,
+    NoGlasses,
+}
+
+impl Look {
+    pub fn code(self) -> u8 {
+        match self {
+            Look::Other => 0,
+            Look::Glasses => 1,
+            Look::NoGlasses => 2,
+        }
+    }
+
+    pub fn from_code(c: u8) -> Look {
+        match c {
+            1 => Look::Glasses,
+            2 => Look::NoGlasses,
+            _ => Look::Other,
+        }
+    }
+
+    /// The word used on D-Bus and the command line: `glasses`, `no-glasses` or `other`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Look::Other => "other",
+            Look::Glasses => "glasses",
+            Look::NoGlasses => "no-glasses",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Look> {
+        match s.trim().to_lowercase().replace([' ', '_'], "-").as_str() {
+            "" | "other" => Some(Look::Other),
+            "glasses" | "kinh" | "kính" => Some(Look::Glasses),
+            "no-glasses" | "noglasses" | "without-glasses" | "khong-kinh" | "không-kính" => {
+                Some(Look::NoGlasses)
+            }
+            _ => None,
+        }
+    }
+
+    /// Default name of a face of this look.
+    pub fn label(self) -> &'static str {
+        match self {
+            Look::Other => "Face",
+            Look::Glasses => "Glasses",
+            Look::NoGlasses => "No glasses",
+        }
+    }
+
+    /// A version-1 face has no look: guess it from its name ("Glasses", "No glasses", "Không kính", …).
+    pub fn from_name(name: &str) -> Look {
+        let n = name.to_lowercase();
+        // sunglasses change the face differently: their own look
+        if n.contains("sunglass") || n.contains("kính râm") {
+            return Look::Other;
+        }
+        let glasses = n.contains("glasses") || n.contains("kính") || n.contains("kinh");
+        let without = ["no ", "no-", "without", "không", "khong", "w/o"]
+            .iter()
+            .any(|w| n.contains(w));
+        match (glasses, without) {
+            (true, true) => Look::NoGlasses,
+            (true, false) => Look::Glasses,
+            _ => Look::Other,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     pub id: String,
     pub name: String,
     pub created: u64,
+    pub look: Look,
     pub embeddings: Vec<Vec<f32>>,
 }
 
@@ -170,6 +252,7 @@ fn encode(models: &[Model]) -> Vec<u8> {
         put_str(&mut v, &m.id);
         put_str(&mut v, &m.name);
         v.extend(m.created.to_le_bytes());
+        v.push(m.look.code());
         v.extend((m.embeddings.len() as u32).to_le_bytes());
         for e in &m.embeddings {
             for x in e {
@@ -181,7 +264,10 @@ fn encode(models: &[Model]) -> Vec<u8> {
 }
 
 fn decode(b: &[u8]) -> Option<Vec<Model>> {
-    let mut r = b.strip_prefix(MAGIC.as_slice())?;
+    let (v2, mut r) = match b.strip_prefix(MAGIC.as_slice()) {
+        Some(r) => (true, r),
+        None => (false, b.strip_prefix(MAGIC_V1.as_slice())?),
+    };
     let mut take = |n: usize| -> Option<&[u8]> {
         let (a, rest) = r.split_at_checked(n)?;
         r = rest;
@@ -196,6 +282,11 @@ fn decode(b: &[u8]) -> Option<Vec<Model>> {
         let l = u32_(take(4)?);
         let name = String::from_utf8(take(l)?.to_vec()).ok()?;
         let created = u64::from_le_bytes(take(8)?.try_into().unwrap());
+        let look = if v2 {
+            Look::from_code(take(1)?[0])
+        } else {
+            Look::from_name(&name)
+        };
         let k = u32_(take(4)?);
         let mut embeddings = Vec::new();
         for _ in 0..k {
@@ -212,6 +303,7 @@ fn decode(b: &[u8]) -> Option<Vec<Model>> {
             id,
             name,
             created,
+            look,
             embeddings,
         });
     }
@@ -231,6 +323,7 @@ mod tests {
             id: "a1".into(),
             name: "Kính".into(),
             created: 7,
+            look: Look::Glasses,
             embeddings: vec![vec![0.5; DIM], vec![-1.0; DIM]],
         }];
         s.save_models(1000, &m).unwrap();
@@ -264,5 +357,56 @@ mod tests {
         s.save_models(1000, &[]).unwrap();
         assert!(s.models(1000).unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn version_1_files_still_load() {
+        // a version-1 file as g14d-face 0.0.1 wrote it: no look byte, the look comes from the name
+        let mut v = MAGIC_V1.to_vec();
+        v.extend(2u32.to_le_bytes());
+        for (id, name) in [("a1", "Glasses"), ("b2", "Không kính")] {
+            put_str(&mut v, id);
+            put_str(&mut v, name);
+            v.extend(9u64.to_le_bytes());
+            v.extend(1u32.to_le_bytes());
+            v.extend([0u8; DIM * 4]);
+        }
+        let m = decode(&v).unwrap();
+        assert_eq!(m[0].look, Look::Glasses);
+        assert_eq!(m[1].look, Look::NoGlasses);
+        assert_eq!(m[1].embeddings, vec![vec![0.0; DIM]]);
+        // saved again as version 2, unchanged
+        let e = encode(&m);
+        assert!(e.starts_with(MAGIC));
+        assert_eq!(decode(&e).unwrap(), m);
+        // damaged: a truncated file or a stray byte is refused
+        assert!(decode(&v[..v.len() - 1]).is_none());
+        let mut extra = v.clone();
+        extra.push(0);
+        assert!(decode(&extra).is_none());
+    }
+
+    #[test]
+    fn looks() {
+        assert_eq!(Look::from_name("No glasses"), Look::NoGlasses);
+        assert_eq!(Look::from_name("Face 1"), Look::Other);
+        assert_eq!(Look::from_name("Sunglasses"), Look::Other);
+        assert_eq!(Look::parse("no glasses"), Some(Look::NoGlasses));
+        assert_eq!(Look::parse("bogus"), None);
+        for l in [Look::Other, Look::Glasses, Look::NoGlasses] {
+            assert_eq!(Look::from_code(l.code()), l);
+            assert_eq!(Look::parse(l.key()), Some(l));
+        }
+        // the best score over both looks wins
+        let mk = |id: &str, look, x: f32| Model {
+            id: id.into(),
+            name: String::new(),
+            created: 0,
+            look,
+            embeddings: vec![(0..DIM).map(|i| if i == 0 { 1.0 } else { x }).collect()],
+        };
+        let m = vec![mk("g", Look::Glasses, 0.0), mk("n", Look::NoGlasses, 0.2)];
+        let probe: Vec<f32> = (0..DIM).map(|i| if i == 0 { 1.0 } else { 0.2 }).collect();
+        assert_eq!(best_match(&m, &probe).unwrap().1, "n");
     }
 }

@@ -18,7 +18,7 @@ use iced::{
 use super::{App, Message, Page};
 use crate::ui;
 use g14d_gui::dbus::Unavailable;
-use g14d_gui::face::{self as face, FaceCall, FaceState, Frame, Settings, Target};
+use g14d_gui::face::{self as face, FaceCall, FaceState, Frame, Look, Settings, Target};
 use g14d_gui::keyring::{self, DisableError};
 use iced::Task;
 
@@ -53,6 +53,8 @@ const PICTURE: Size = Size::new(400.0, 250.0);
 #[derive(Debug, Clone, Default)]
 pub struct Enroll {
     pub name: String,
+    /// Glasses on, off, or another look: each look is its own face.
+    pub look: Look,
     /// A camera check: shows the picture and the live match, saves nothing.
     pub preview: bool,
     /// Job object path once the service started capturing.
@@ -100,13 +102,31 @@ impl Shown {
     }
 }
 
-/// The first name preset no face uses yet.
-pub fn first_free_name(s: Option<&FaceState>) -> String {
-    NAME_PRESETS
+/// A new enrollment: the glasses look not enrolled yet when only one is, else the first name preset no face uses.
+pub fn new_enroll(s: Option<&FaceState>) -> Enroll {
+    if let Some(l) = s.and_then(|s| face::missing_look(&s.models)) {
+        return Enroll::for_look(l);
+    }
+    let name = NAME_PRESETS
         .iter()
         .find(|p| s.is_none_or(|s| !s.models.iter().any(|m| m.name.eq_ignore_ascii_case(p))))
         .unwrap_or(&NAME_PRESETS[0])
-        .to_string()
+        .to_string();
+    Enroll {
+        look: Look::from_name(&name),
+        name,
+        ..Default::default()
+    }
+}
+
+impl Enroll {
+    pub fn for_look(look: Look) -> Enroll {
+        Enroll {
+            name: look.name().to_string(),
+            look,
+            ..Default::default()
+        }
+    }
 }
 
 impl App {
@@ -434,6 +454,11 @@ impl App {
                     column![
                         icon_box(Icon::Person, false),
                         text(m.name.as_str()).size(15).font(ui::BOLD),
+                        ui::note(if m.samples > 0 {
+                            format!("{} · {} views", m.look.title(), m.samples)
+                        } else {
+                            m.look.title().to_string()
+                        }),
                         ui::note(format!("Added {}", short_date(m.created))),
                         ui::note(last.map_or("No match yet".into(), |a| format!(
                             "Last match {:.2}",
@@ -451,6 +476,25 @@ impl App {
             };
             cards = cards.push(container(ui::tile(body, false)).width(Fill));
         }
+        // only one of glasses on / off enrolled: matching the other way drops (measured p50 0.61–0.67 against 0.69–0.80)
+        let missing = face::missing_look(&s.models)
+            .filter(|_| s.models.len() < MAX_FACES)
+            .map(|l| -> Element<'_, Message> {
+                let (now, add) = match l {
+                    Look::NoGlasses => ("with glasses", "Add the look without glasses"),
+                    _ => ("without glasses", "Add the look with glasses"),
+                };
+                row![
+                    ui::note(format!(
+                        "Your face is enrolled only {now}. If you also unlock the other way, add that look: it matches more surely."
+                    ))
+                    .width(Fill),
+                    ui::link(add, Message::EnrollOpenLook(l)),
+                ]
+                .spacing(14)
+                .align_y(iced::Center)
+                .into()
+            });
         if s.models.len() < MAX_FACES {
             cards = cards.push(
                 button(
@@ -479,17 +523,19 @@ impl App {
                 }),
             );
         }
-        ui::card(
-            column![
-                row![
-                    ui::label("Faces"),
-                    space::horizontal(),
-                    ui::label(format!("{} of {MAX_FACES}", s.models.len()))
-                ],
-                cards.align_y(iced::Top),
-            ]
-            .spacing(14),
-        )
+        let mut body = column![
+            row![
+                ui::label("Faces"),
+                space::horizontal(),
+                ui::label(format!("{} of {MAX_FACES}", s.models.len()))
+            ],
+            cards.align_y(iced::Top),
+        ]
+        .spacing(14);
+        if let Some(m) = missing {
+            body = body.push(m);
+        }
+        ui::card(body)
     }
 
     /// Strictness, how long to look, unlock on sight; "More" opens the sliders.
@@ -1152,7 +1198,15 @@ fn enrolling<'a>(e: &'a Enroll, s: &'a FaceState) -> Element<'a, Message> {
 /// Before an enrollment: the name (presets or typed) and what is about to happen.
 fn naming<'a>(e: &'a Enroll, s: &'a FaceState) -> Element<'a, Message> {
     let start = (!e.name.trim().is_empty())
-        .then(|| Message::FaceCall(FaceCall::StartEnroll(e.name.trim().to_string())));
+        .then(|| Message::FaceCall(FaceCall::StartEnroll(e.name.trim().to_string(), e.look)));
+    let looks = row([Look::Glasses, Look::NoGlasses, Look::Other]
+        .map(|l| ui::chip(l.title().to_string(), e.look == l, Message::EnrollLook(l))))
+    .spacing(8);
+    let enrolled: Vec<&str> = [Look::Glasses, Look::NoGlasses]
+        .into_iter()
+        .filter(|l| s.models.iter().any(|m| m.look == *l))
+        .map(|l| l.title())
+        .collect();
     let mut start_button = button(text("Start").size(13)).padding([6, 14]);
     if let Some(m) = start {
         start_button = start_button.on_press(m);
@@ -1169,6 +1223,13 @@ fn naming<'a>(e: &'a Enroll, s: &'a FaceState) -> Element<'a, Message> {
     .wrap();
     let taken: Vec<&str> = s.models.iter().map(|m| m.name.as_str()).collect();
     let mut body = column![
+        ui::label("Look"),
+        looks,
+        ui::note(match (e.look, enrolled.is_empty()) {
+            (Look::Other, _) => "Something else that changes your face, for example a hat or headphones.".to_string(),
+            (_, true) => "If you wear glasses only sometimes, add one face with them and one without: a face enrolled one way matches the other way worse.".to_string(),
+            (_, false) => format!("Enrolled: {}. Recognition takes the best match of all your faces.", enrolled.join(", ")),
+        }),
         ui::label("Name"),
         presets,
         text_input("Or type a name", &e.name)
@@ -1186,7 +1247,11 @@ fn naming<'a>(e: &'a Enroll, s: &'a FaceState) -> Element<'a, Message> {
             "3. Look at the screen and turn your head a little. It keeps 10 different views: about 5 s, at most {ENROLL_SECS} s."
         )),
         ui::note("4. Only numbers describing your face are saved, never pictures. Then the camera turns off."),
-        ui::note("Sit as you usually do. Add one face for each look that changes your face, for example glasses."),
+        ui::note(match e.look {
+            Look::Glasses => "Put your glasses on now and sit as you usually do.",
+            Look::NoGlasses => "Take your glasses off now and sit as you usually do.",
+            Look::Other => "Sit as you usually do. Add one face for each look that changes your face.",
+        }),
         row![start_button, ui::link("Cancel", Message::EnrollCancel)]
             .spacing(16)
             .align_y(iced::Center),

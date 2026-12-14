@@ -35,8 +35,14 @@ pub trait Face {
     fn status(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
     /// (id, name, created unix time).
     fn list_models(&self) -> zbus::Result<Vec<(String, String, u64)>>;
+    /// (id, name, look, created unix time, samples); look is `glasses`, `no-glasses` or `other`. Missing from
+    /// services before 2026-12-14 (UnknownMethod): then [`Self::list_models`].
+    fn list_faces(&self) -> zbus::Result<Vec<(String, String, String, u64, u32)>>;
     #[zbus(allow_interactive_auth)]
     fn start_enroll(&self, name: &str) -> zbus::Result<zbus::OwnedObjectPath>;
+    /// Enroll a face of one look; an empty name takes the look's name.
+    #[zbus(allow_interactive_auth)]
+    fn start_enroll_look(&self, name: &str, look: &str) -> zbus::Result<zbus::OwnedObjectPath>;
     fn cancel_enroll(&self, job: &zbus::ObjectPath<'_>) -> zbus::Result<()>;
     /// A job that only shows the camera and the live match, saving nothing (asked of the face session, may be
     /// missing: UnknownMethod).
@@ -70,6 +76,79 @@ pub struct Model {
     pub id: String,
     pub name: String,
     pub created: u64,
+    pub look: Look,
+    /// Embeddings kept (0 from an older service that does not say).
+    pub samples: u32,
+}
+
+/// How a face looked while it was enrolled. Glasses on and off match each other worse (measured p50 0.61–0.67
+/// against 0.69–0.80), so each look is its own face; matching takes the best of all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Look {
+    Glasses,
+    NoGlasses,
+    #[default]
+    Other,
+}
+
+impl Look {
+    pub fn key(self) -> &'static str {
+        match self {
+            Look::Glasses => "glasses",
+            Look::NoGlasses => "no-glasses",
+            Look::Other => "other",
+        }
+    }
+    pub fn from_key(k: &str) -> Look {
+        match k {
+            "glasses" => Look::Glasses,
+            "no-glasses" => Look::NoGlasses,
+            _ => Look::Other,
+        }
+    }
+    /// What the page calls it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Look::Glasses => "With glasses",
+            Look::NoGlasses => "Without glasses",
+            Look::Other => "Other look",
+        }
+    }
+    /// Default face name of the look.
+    pub fn name(self) -> &'static str {
+        match self {
+            Look::Glasses => "Glasses",
+            Look::NoGlasses => "No glasses",
+            Look::Other => "",
+        }
+    }
+    /// An older service has no looks: guess from the name, as the service does for its old files.
+    pub fn from_name(name: &str) -> Look {
+        let n = name.to_lowercase();
+        // sunglasses change the face differently: their own look
+        if n.contains("sunglass") || n.contains("kính râm") {
+            return Look::Other;
+        }
+        let glasses = n.contains("glasses") || n.contains("kính") || n.contains("kinh");
+        let without = ["no ", "no-", "without", "không", "khong", "w/o"]
+            .iter()
+            .any(|w| n.contains(w));
+        match (glasses, without) {
+            (true, true) => Look::NoGlasses,
+            (true, false) => Look::Glasses,
+            _ => Look::Other,
+        }
+    }
+}
+
+/// With exactly one of the two glasses looks enrolled, the other one: the face to suggest adding.
+pub fn missing_look(models: &[Model]) -> Option<Look> {
+    let has = |l| models.iter().any(|m| m.look == l);
+    match (has(Look::Glasses), has(Look::NoGlasses)) {
+        (true, false) => Some(Look::NoGlasses),
+        (false, true) => Some(Look::Glasses),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,12 +215,31 @@ where
 pub async fn load(conn: Connection) -> Result<FaceState, Unavailable> {
     let f = FaceProxy::new(&conn).await?;
     let status = f.status().await?;
-    let models = f
-        .list_models()
-        .await?
-        .into_iter()
-        .map(|(id, name, created)| Model { id, name, created })
-        .collect();
+    let models = match f.list_faces().await {
+        Ok(v) => v
+            .into_iter()
+            .map(|(id, name, look, created, samples)| Model {
+                id,
+                name,
+                created,
+                look: Look::from_key(&look),
+                samples,
+            })
+            .collect(),
+        Err(e) if Unavailable::from(e.clone()) == Unavailable::NotInstalled => f
+            .list_models()
+            .await?
+            .into_iter()
+            .map(|(id, name, created)| Model {
+                look: Look::from_name(&name),
+                id,
+                name,
+                created,
+                samples: 0,
+            })
+            .collect(),
+        Err(e) => return Err(e.into()),
+    };
     let settings = f.get_settings().await.ok().map(|s| Settings {
         threshold: get(&s, "threshold").unwrap_or(0.5),
         timeout_ms: get(&s, "timeout_ms").unwrap_or(2500),
@@ -187,7 +285,8 @@ pub struct TestResult {
 
 #[derive(Debug, Clone)]
 pub enum FaceCall {
-    StartEnroll(String),
+    /// Name and look.
+    StartEnroll(String, Look),
     Preview(u32),
     Cancel(String),
     Rename(String, String),
@@ -206,7 +305,17 @@ pub enum FaceReply {
 pub async fn call(conn: Connection, c: FaceCall) -> Result<FaceReply, Unavailable> {
     let f = FaceProxy::new(&conn).await?;
     Ok(match c {
-        FaceCall::StartEnroll(name) => FaceReply::Job(f.start_enroll(&name).await?.to_string()),
+        FaceCall::StartEnroll(name, look) => FaceReply::Job(
+            match f.start_enroll_look(&name, look.key()).await {
+                Err(e) if Unavailable::from(e.clone()) == Unavailable::NotInstalled => {
+                    // an older service: the look goes by the name
+                    let name = if name.is_empty() { look.name() } else { &name };
+                    f.start_enroll(name).await?
+                }
+                r => r?,
+            }
+            .to_string(),
+        ),
         FaceCall::Preview(ms) => FaceReply::Job(f.start_preview(ms).await?.to_string()),
         FaceCall::Cancel(job) => {
             let path = zbus::ObjectPath::try_from(job.as_str())
@@ -449,11 +558,15 @@ pub fn demo() -> FaceState {
                 id: "a1".into(),
                 name: "No glasses".into(),
                 created: 1_797_000_000,
+                look: Look::NoGlasses,
+                samples: 10,
             },
             Model {
                 id: "b2".into(),
                 name: "Glasses".into(),
                 created: 1_797_100_000,
+                look: Look::Glasses,
+                samples: 10,
             },
         ],
         settings: Some(Settings {

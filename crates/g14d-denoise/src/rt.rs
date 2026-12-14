@@ -531,9 +531,9 @@ fn open_npu(_: &mut Dpdfnet, _: &Config) -> crate::onnx::Result<()> {
     Err("built without NPU support".into())
 }
 
-/// No hop for this long (nothing records from the source): the NPU is released so other users (face unlock) get it
-/// whole, and the worker parks with no timeout (no wakeups while idle, either engine); the next hop opens the engine
-/// again (those first hops pass through).
+/// No hop for this long (nothing records from the source): the model is dropped with its NPU contexts (so other users,
+/// face unlock, get the NPU whole), the freed heap is trimmed, and the worker parks with no timeout (no wakeups while
+/// idle, either engine); the next hop loads the model and opens the engine again (those first hops pass through).
 pub const NPU_IDLE: Duration = Duration::from_secs(3);
 
 fn work(sh: Arc<Shared>, cfg: Config) {
@@ -546,13 +546,14 @@ fn work(sh: Arc<Shared>, cfg: Config) {
     // NPU released while idle; reopened on the next hop
     let mut asleep = false;
     let mut last_hop = std::time::Instant::now();
+    // idle: drop the whole model (NPU contexts and the ~14 MB of weights) and give the freed heap back, so the
+    // PipeWire process returns to its never-used size; the next hop reloads it (~9 ms + the NPU open)
     let release = |model: &mut Option<Dpdfnet>| {
-        if let Some(m) = model.as_mut()
-            && m.on_npu()
-        {
-            m.close_npu();
+        if let Some(m) = model.take() {
+            drop(m);
+            trim_heap();
             if crate::dpdf::verbose() {
-                eprintln!("g14d-denoise: idle, NPU released");
+                eprintln!("g14d-denoise: idle, model and NPU released");
             }
         }
     };
@@ -636,5 +637,14 @@ fn work(sh: Arc<Shared>, cfg: Config) {
                 st.active.store(Active::Cpu as u8, Ordering::Relaxed);
             }
         }
+    }
+}
+
+/// Return freed heap pages to the system (glibc keeps them in its arenas otherwise).
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim has no preconditions.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }

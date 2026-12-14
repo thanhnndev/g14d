@@ -312,7 +312,6 @@ they do today.
 
 - The recipe flow, command chains, the ELF features listed above.
 - Battery power numbers.
-- `malloc_trim` / model drop in `rt.rs` (above).
 - Packaging no longer depends on XRT (face builds with `npu`, its service no longer raises `LimitMEMLOCK`: the
   direct host runs with a 64 KiB memlock limit). The one XRT piece left is `xclbinutil`, which aiecc calls to package
   the mic's xclbin designs at `g14d-mic-setup`; moving the mic designs to full ELF would remove it.

@@ -205,6 +205,63 @@ impl MicSettings {
     }
 }
 
+/// Per-app display profile settings from the config file (the rules themselves are in the state file, set over D-Bus).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplaySettings {
+    /// Follow focus at all (`display.enabled`, default true). Off: g14d never talks to the compositor.
+    pub run: bool,
+    /// The compositor output the profiles apply to (`display.output`, default `eDP-1`, the GA403WM panel).
+    pub output: String,
+    /// How long an app must keep focus before its profile applies (`display.hold_ms`, default 1000): an HDR switch
+    /// blanks the OLED for about 1.2 s, so a quick Alt-Tab must not cause one.
+    pub hold: std::time::Duration,
+    /// Folder of the factory `.icm` files (`display.icc_dir`); default the first of `$XDG_DATA_HOME/g14d/icc` and
+    /// `$XDG_DATA_HOME/g14d/backup/linux-migration-backup/icc` that exists. They stay on this machine only.
+    pub icc_dir: Option<PathBuf>,
+}
+
+impl DisplaySettings {
+    pub fn from_map(m: &BTreeMap<String, String>) -> Result<Self, String> {
+        let get = |k: &str| m.get(k).cloned();
+        let run = match get("display.enabled").as_deref() {
+            None | Some("true") => true,
+            Some("false") => false,
+            Some(v) => {
+                return Err(format!(
+                    "display.enabled: expected true or false, got `{v}`"
+                ));
+            }
+        };
+        let hold_ms = match get("display.hold_ms") {
+            None => 1000,
+            Some(v) => v
+                .parse::<u64>()
+                .ok()
+                .filter(|ms| *ms <= 60_000)
+                .ok_or_else(|| format!("display.hold_ms: expected 0 to 60000, got `{v}`"))?,
+        };
+        let icc_dir = get("display.icc_dir").map(PathBuf::from).or_else(|| {
+            let data = env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/share")
+                });
+            [
+                data.join("g14d/icc"),
+                data.join("g14d/backup/linux-migration-backup/icc"),
+            ]
+            .into_iter()
+            .find(|d| d.is_dir())
+        });
+        Ok(Self {
+            run,
+            output: get("display.output").unwrap_or_else(|| "eDP-1".into()),
+            hold: std::time::Duration::from_millis(hold_ms),
+            icc_dir,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +310,21 @@ mod tests {
         let m = parse("mic.enabled = false\nmic.plugin = /x/p.so").unwrap();
         let s = MicSettings::from_map(&m).unwrap();
         assert_eq!((s.run, s.plugin), (false, PathBuf::from("/x/p.so")));
+    }
+
+    #[test]
+    fn display_defaults_and_overrides() {
+        let d = DisplaySettings::from_map(&BTreeMap::new()).unwrap();
+        assert!(d.run);
+        assert_eq!((d.output.as_str(), d.hold.as_millis()), ("eDP-1", 1000));
+        let m =
+            parse("display.enabled = false\ndisplay.hold_ms = 250\ndisplay.icc_dir = /x").unwrap();
+        let s = DisplaySettings::from_map(&m).unwrap();
+        assert_eq!(
+            (s.run, s.hold.as_millis(), s.icc_dir),
+            (false, 250, Some(PathBuf::from("/x")))
+        );
+        assert!(DisplaySettings::from_map(&parse("display.hold_ms = soon").unwrap()).is_err());
     }
 
     #[test]

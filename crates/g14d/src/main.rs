@@ -1,11 +1,13 @@
 //! g14d: user-session daemon (no root). Runs the speaker filter-chain and serves presets on the session bus as
-//! `dev.thanhnn.G14d` (see `g14d_core::dbus`). Per-app display profiles and the tray come later (ROADMAP.md).
+//! `dev.thanhnn.G14d` (see `g14d_core::dbus`): speaker presets, mic noise suppression, and per-app display profiles
+//! through the Umbriel compositor (ROADMAP.md).
 
 mod config;
+mod display;
 mod mic;
 mod speaker;
 
-use config::{MicSettings, SpeakerSettings};
+use config::{DisplaySettings, MicSettings, SpeakerSettings};
 use g14d_core::{SpeakerPreset, dbus};
 use speaker::FilterChain;
 use std::collections::BTreeMap;
@@ -189,6 +191,59 @@ fn load_mic() -> Result<mic::Mic, String> {
     ))
 }
 
+fn load_display() -> Result<Option<display::Display>, String> {
+    let config_path = config::config_dir().join("config");
+    let settings_map = config::read(&config_path).map_err(|e| e.to_string())?;
+    let settings = DisplaySettings::from_map(&settings_map)
+        .map_err(|e| format!("{}: {e}", config_path.display()))?;
+    let state_path = config::state_dir().join("state");
+    let state = config::read(&state_path).unwrap_or_default();
+    Ok(display::Display::start(settings, &state, state_path))
+}
+
+/// On SIGTERM, SIGINT or SIGHUP run `then`, then exit. The handler only writes a byte to a pipe; a thread does the
+/// work. Before this the signals killed the daemon outright; children still get their PR_SET_PDEATHSIG.
+fn on_quit_signal(then: impl FnOnce() + Send + 'static) {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static PIPE_W: AtomicI32 = AtomicI32::new(-1);
+    unsafe extern "C" {
+        fn pipe2(fds: *mut i32, flags: i32) -> i32;
+        fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
+        fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    extern "C" fn on_signal(_: i32) {
+        let b = 1u8;
+        // SAFETY: write(2) is async-signal-safe; the fd stays open for the life of the process.
+        unsafe { write(PIPE_W.load(Ordering::Relaxed), (&raw const b).cast(), 1) };
+    }
+    const O_CLOEXEC: i32 = 0o2_000_000;
+    let mut fds = [-1i32; 2];
+    // SAFETY: fds has room for the two descriptors.
+    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+        eprintln!("g14d: no pipe for signals; the display is not restored on exit");
+        return;
+    }
+    PIPE_W.store(fds[1], Ordering::Relaxed);
+    let read_fd = fds[0];
+    let spawned = thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            let mut b = 0u8;
+            // SAFETY: reads one byte into a local.
+            while unsafe { read(read_fd, (&raw mut b).cast(), 1) } < 0 {}
+            then();
+            std::process::exit(0);
+        });
+    if spawned.is_ok() {
+        for sig in [1, 2, 15] {
+            // SAFETY: installs a handler that only calls write(2); handlers reset to default across exec.
+            unsafe { signal(sig, on_signal as extern "C" fn(i32) as usize) };
+        }
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).is_some_and(|a| a == "--version") {
         println!("g14d {}", env!("CARGO_PKG_VERSION"));
@@ -212,6 +267,16 @@ fn main() {
     };
     mic.ensure_running();
     let mic = Arc::new(Mutex::new(mic));
+    let display = match load_display() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("g14d: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(d) = display.clone() {
+        on_quit_signal(move || d.restore(Duration::from_secs(4)));
+    }
 
     // Restart the filter-chain if it stops (PipeWire restart, crash). The lock is held only between checks.
     let watched = Arc::clone(&speaker);
@@ -231,13 +296,15 @@ fn main() {
     });
 
     let served = zbus::block_on(async {
-        let _connection = zbus::connection::Builder::session()
+        let mut builder = zbus::connection::Builder::session()
             .name(dbus::NAME)
             .serve_at(dbus::PATH, Daemon)
             .serve_at(dbus::PATH, SpeakerIface(speaker))
-            .serve_at(dbus::PATH, mic::MicIface(mic))
-            .build()
-            .await?;
+            .serve_at(dbus::PATH, mic::MicIface(mic));
+        if let Some(d) = display {
+            builder = builder.serve_at(dbus::PATH, display::DisplayIface(d));
+        }
+        let _connection = builder.build().await?;
         eprintln!("g14d: serving {} on the session bus", dbus::NAME);
         std::future::pending::<()>().await;
         Ok::<(), zbus::Error>(())

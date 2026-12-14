@@ -9,3 +9,5 @@ pub const PATH: &str = "/dev/thanhnn/G14d";
 pub const DAEMON_INTERFACE: &str = "dev.thanhnn.G14d1";
 /// Speaker interface: presets and the filter-chain state.
 pub const SPEAKER_INTERFACE: &str = "dev.thanhnn.G14d1.Speaker";
+/// Display interface: per-app ICC and HDR rules applied through the compositor.
+pub const DISPLAY_INTERFACE: &str = "dev.thanhnn.G14d1.Display";

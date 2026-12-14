@@ -264,13 +264,52 @@ and **Game + Performance**.
 Needs the factory ICC files from the Windows backup (`GA403WM_1002_834C419C*.icm`, `ASUS_DCIP3`, `ASUS_DisplayP3`,
 `ASUS_sRGB`); they stay outside the repo (`~/.local/share/g14d/backup/`).
 
-- ◐ `g14d-core::display`: factory ICC list, HDR modes, app-id rules with a default (case-insensitive, trailing `*` =
-  prefix), and a debouncer with a hold time. Unit-tested only; nothing talks to Umbriel yet.
-- ☐ Check what Umbriel 1.0 allows at runtime. Known so far: `umbriel msg subscribe windows,outputs` streams JSON events,
-  so focus changes can be followed. Not yet known: whether ICC and HDR can change without a config reload (`config-replace`).
-- ☐ Try switching ICC and HDR on the OLED and check the result (visible change, blanking time, HDR ↔ ICC limits).
-- ☐ Rules in config: app id → ICC + HDR mode, with a default. Example: `mpv` → DCI-P3 + HDR auto, `darktable` → sRGB.
-- ☐ Measure the debounce hold time that stops quick Alt-Tab from flashing the screen.
+What Umbriel 1.0.0 can do at runtime on the OLED (`eDP-1`, Samsung ATNA40CU05-0), checked 2026-12-14 with commands
+that only set runtime overrides, each undone with `config unset` (afterwards `umbriel color` matched the state before:
+HDR on, no ICC):
+
+| What | How | Measured |
+|---|---|---|
+| ICC per output | `umbriel config set output.eDP-1.color_profile '"<path>"'` (a TOML string: the quotes are needed) | ~40 ms, no blank |
+| ICC actually used | only with HDR **off** and `sdr_gamut = "srgb"`; `umbriel color` then says `mapping staged: yes`. With HDR on the profile is read (its primaries show) and ignored | — |
+| HDR on / off | `config set output.eDP-1.hdr '"on"'` / `'"off"'`: a modeset | 1.18–1.22 s, panel blank |
+| HDR `auto` | from SDR it stays SDR until an HDR surface asks | 30 ms |
+| Undo | `config unset <key>`: the config file value applies again; `config-get` says whether a value is an override | — |
+| Focus | `subscribe` to `windows`: the whole window list (app id, output, `focused`, `content_type`) at once, then on every change | — |
+
+- The IPC socket is `$UMBRIEL_SOCKET` (`/run/user/1000/umbriel-wayland-0.sock`): one JSON line per request,
+  `{"cmd":"config-set","args":["output.eDP-1.hdr","\"off\""]}`, `{"cmd":"subscribe","events":["windows"]}`; replies
+  `{"ok":…}` / `{"err":"…"}`. Read from what the `umbriel` CLI sends (a fake socket), not documented: it may change
+  with Umbriel releases. g14d talks to it directly; a resident `umbriel subscribe` child would cost 18.5 MB RSS.
+- The per-panel ICC (`GA403WM_1002_834C419C.icm`) loads but Umbriel reports `resolved edid` for it: it falls back to
+  the EDID primaries (probably no tags it can use). sRGB, DCI-P3 and Display P3 resolve to their own primaries.
+- Umbriel maps sRGB content to the primaries the ICC describes. That is not the same as Windows GameVisual, which
+  switches the whole look; whether the result matches by eye is still to check on the panel.
+
+- ☑ `g14d-core::display`: factory ICC list with ids, HDR modes, app-id rules where each part may stay as configured
+  (case-insensitive, trailing `*` = prefix), rules as one state-file line, the overrides a profile needs and the
+  `config-set`/`config-unset` calls between two states, window-list parsing and a focus tracker (a launcher, the
+  lock screen or a notification taking focus does not flip the profile; closing the app does). `g14d-core::json`:
+  a small JSON reader (no serde in the workspace). Unit-tested.
+- ☑ Daemon (`crates/g14d/src/display.rs`): follows focus, applies after `display.hold_ms` (default 1000), switches
+  back by unsetting, or by putting back an override that was there before g14d. Its own overrides are recorded in
+  `$XDG_RUNTIME_DIR/g14d/display-overrides`, so after a crash the next start restores them; SIGTERM/SIGINT/SIGHUP
+  restore before exit. Config keys `display.enabled`, `display.output` (`eDP-1`), `display.hold_ms`,
+  `display.icc_dir` (default `~/.local/share/g14d/icc`, then `~/.local/share/g14d/backup/linux-migration-backup/icc`).
+  D-Bus `dev.thanhnn.G14d1.Display`: `Rules`, `Enabled`, `IccProfiles()`, `FocusedApp`, `OpenApps`, `ActiveRule`,
+  `Applied`, `Connected`, `LastError`, `Output`, `HoldMs`, `IccDir`.
+  Checked against the running Umbriel on a private bus (ICC-only rule, so nothing blanked): Edge focused → applied
+  after the 500 ms hold set for the test (80–172 ms for the calls), a 150 ms Alt-Tab changed nothing, focus back →
+  restored, SIGTERM → restored, `kill -9` then a restart → restored from the record.
+- ☑ GUI: the Display tile says what applies now; its dialog edits the rules (ICC and HDR per app id, picked from
+  open apps or typed), the switch, and explains ICC-needs-HDR-off and the blank.
+- ☐ Look at each ICC on the panel with HDR off (sRGB, DCI-P3, Display P3, Monochrome) and compare with Windows.
+- ☐ Measure the hold time that stops quick Alt-Tab from blanking the screen with the owner (1000 ms is a guess;
+  an HDR switch blanks for ~1.2 s, an ICC-only switch is not visible as a flash).
+- ☐ The installed daemon is the old one: the new display part runs after a rebuild and `systemctl --user restart g14d`.
+- ☑ CLI: `g14 display status | rules | rule <app> <icc> <hdr> | unrule <app> | icc | on | off` (`-` leaves a part as
+  configured; a rule for an app already listed is changed in place). Checked against the daemon on a private bus.
+- ☐ Maybe: use `content_type` (`video`, `game`) from the window list as a rule, for apps without a fixed app id.
 
 ## Phase 4 — Daemon, CLI, tray
 
@@ -285,10 +324,10 @@ Needs the factory ICC files from the Windows backup (`GA403WM_1002_834C419C*.icm
   - remembers the preset in the state file, starts with Dynamic when there is none;
   - config keys `speaker.enabled`, `speaker.sink`, `speaker.node_prefix`, `speaker.description`, `speaker.ladspa_path`;
   - `packaging/systemd/g14d.service` (`Type=dbus`), installed as a user unit on the owner's machine and running.
-  - To do: display rules and mic backend selection; set the default sink from the daemon (today it is a one-off
+  - Display rules done (Phase 3). To do: mic backend selection; set the default sink from the daemon (today it is a one-off
     `pactl`); graph rate and quantum from PipeWire instead of 48 kHz / 60 ms waits;
     `SetPreset` blocks the bus thread for the ~120 ms of the fade.
-- ◐ CLI against the daemon: `g14 speaker get`, `g14 speaker set <preset>` done; `g14 mic status`, `g14 display rules`
+- ◐ CLI against the daemon: `g14 speaker get`, `g14 speaker set <preset>`, `g14 display …` done; `g14 mic status`
   to do.
 - ◐ Tray `g14d-tray` built (enabled by `g14 setup` when Noctalia is missing); not checked on a desktop without Noctalia.
 - ◐ Idle cost, measured over 60 s (release build, nothing playing, private bus): `g14d` 0 CPU ticks (< 0.02 %), RSS

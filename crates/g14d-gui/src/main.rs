@@ -1,5 +1,5 @@
 //! g14d settings window: the one app for the G14. ASUS controls go through asusd's D-Bus API (asusctl's daemon,
-//! never reimplemented), speakers through the g14d daemon.
+//! never reimplemented), speakers, the mic, face unlock and per-app colour through the g14d daemon.
 //!
 //! Renderer: wgpu on the Radeon iGPU (Vulkan limited to its driver, so the NVIDIA GPU is never woken), tiny-skia
 //! (software) as the fallback. Measured 2026-12-14 with `G14D_GUI_BENCH_HZ=15` at 2840×1760: software 13–65 ms a
@@ -12,6 +12,7 @@
 
 use g14d_gui::dbus;
 mod dashboard;
+mod display_page;
 mod face_page;
 mod fan;
 mod mic_page;
@@ -20,6 +21,7 @@ mod ui;
 
 use std::collections::HashMap;
 
+use g14d_gui::colour::{self, ColourState, ColourWrite};
 use g14d_gui::dbus::Unavailable;
 use g14d_gui::face::{
     self, FaceCall, FaceReply, FaceState, JobEvent, Settings, Target, TestResult,
@@ -152,6 +154,7 @@ enum Reload {
     Speaker,
     Mic,
     Face,
+    Colour,
 }
 
 #[derive(Debug, Clone)]
@@ -189,6 +192,11 @@ enum Message {
     MicStrengthRelease,
     MicLevelsTick,
     MicLevels(Option<(f64, f64)>),
+    ColourLoaded(Result<ColourState, Unavailable>),
+    ColourWrite(ColourWrite),
+    ColourWritten(Result<(), String>),
+    /// The app id typed (or picked) for a new rule.
+    ColourNew(String),
     FaceLoaded(Result<FaceState, Unavailable>),
     FaceCall(FaceCall),
     FaceReplied(Result<FaceReply, Unavailable>),
@@ -241,6 +249,8 @@ struct App {
     mic: Option<Result<MicState, Unavailable>>,
     mic_strength: Option<f64>,
     mic_levels: Option<(f64, f64)>,
+    colour: Option<Result<ColourState, Unavailable>>,
+    colour_new: String,
     face: Option<Result<FaceState, Unavailable>>,
     face_testing: bool,
     face_test: Option<Result<TestResult, String>>,
@@ -300,6 +310,8 @@ impl App {
                 mic: demo.is_some().then(|| Ok(mic::demo())),
                 mic_strength: None,
                 mic_levels: demo.is_some().then_some((-18.0, -24.0)),
+                colour: demo.is_some().then(|| Ok(colour::demo())),
+                colour_new: String::new(),
                 face: demo.as_deref().map(|d| {
                     let mut f = face::demo();
                     if d == "one-look" {
@@ -479,7 +491,10 @@ impl App {
             Reload::Face if !self.demo => {
                 Task::perform(face::load(face::bus(b)), Message::FaceLoaded)
             }
-            Reload::Mic | Reload::Face => Task::none(),
+            Reload::Colour if !self.demo => {
+                Task::perform(colour::load(b.session.clone()), Message::ColourLoaded)
+            }
+            Reload::Mic | Reload::Face | Reload::Colour => Task::none(),
         }
     }
 
@@ -506,6 +521,7 @@ impl App {
                     self.reload(Reload::Speaker),
                     self.reload(Reload::Mic),
                     self.reload(Reload::Face),
+                    self.reload(Reload::Colour),
                     check,
                 ]);
             }
@@ -542,6 +558,7 @@ impl App {
                 match p {
                     Page::Audio => return self.reload(Reload::Speaker),
                     Page::Microphone => return self.reload(Reload::Mic),
+                    Page::Display => return self.reload(Reload::Colour),
                     Page::FaceUnlock => {
                         self.pam = read_pam();
                         return self.reload(Reload::Face);
@@ -630,6 +647,30 @@ impl App {
                 }
             }
             Message::MicLevels(l) => self.mic_levels = l,
+            Message::ColourLoaded(r) => self.colour = Some(r),
+            Message::ColourWrite(w) => {
+                if let ColourWrite::Rules(r) = &w
+                    && r.iter()
+                        .any(|x| x.0.eq_ignore_ascii_case(self.colour_new.trim()))
+                {
+                    self.colour_new.clear();
+                }
+                if let Some(b) = &self.buses
+                    && !self.demo
+                {
+                    return Task::perform(
+                        colour::apply(b.session.clone(), w),
+                        Message::ColourWritten,
+                    );
+                }
+            }
+            Message::ColourWritten(r) => {
+                if let Err(e) = r {
+                    self.error = Some(e);
+                }
+                return self.reload(Reload::Colour);
+            }
+            Message::ColourNew(v) => self.colour_new = v,
             Message::FaceLoaded(r) => self.face = Some(r),
             Message::FaceCall(c) => return self.face_call(c),
             Message::FaceReplied(r) => {
@@ -1306,36 +1347,6 @@ fn gpu(a: &Asus) -> Element<'_, Message> {
             .align_y(iced::Center),
         ));
     }
-    page.into()
-}
-
-fn display(a: &Asus) -> Element<'_, Message> {
-    let mut page = Column::new().spacing(12);
-    if let Some(o) = a.attr("panel_overdrive") {
-        page = page.push(ui::section(
-            "Panel",
-            None,
-            row![
-                toggler(o.value == 1)
-                    .label("Overdrive")
-                    .text_size(13)
-                    .on_toggle(|on| Message::Write(
-                        Write::Attr("panel_overdrive".into(), i32::from(on)),
-                        Reload::Asus
-                    )),
-                space::horizontal(),
-                ui::note("Faster pixel response, less blur in motion."),
-            ]
-            .align_y(iced::Center),
-        ));
-    }
-    page = page.push(ui::section(
-        "Colour profile per app",
-        None,
-        ui::note(
-            "Factory ICC and HDR per focused app arrive with the display part of the g14d daemon.",
-        ),
-    ));
     page.into()
 }
 

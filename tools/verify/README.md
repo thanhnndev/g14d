@@ -19,6 +19,7 @@ Measurements default to `../zephyrus-g14-linux-migration/dolby-capture/data2` ne
 | `run.sh` | Plays one signal through one preset in an isolated filter-chain and records it; `--linear` sets the leveler to 0 dB; `--switch` / `--switch-hard` switch presets while it plays |
 | `analyze.py` | Compares a recording with the Windows data and prints a `RESULT` line |
 | `verify.sh` | Runs all of the above for every preset |
+| `perf.sh` | Added latency and CPU of one preset at one quantum (4-channel null sink: processed and direct on one clock) |
 
 What each check compares:
 
@@ -28,6 +29,9 @@ What each check compares:
 - **Levels**: 1 kHz output gain per input level, full chain, against `g14 speaker measured <preset>`.
 
 Only the Python standard library and the PipeWire command-line tools are used.
+
+The whole Windows test program (`program2`) replayed through a preset, compared feature by feature, and the latency and
+CPU numbers: [docs/speaker-linux-measurements.md](../../docs/speaker-linux-measurements.md) (`bench/speaker`, `perf.sh`).
 
 Preset switching on a running filter (no reload):
 

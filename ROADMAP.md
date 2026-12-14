@@ -199,16 +199,40 @@ and **Game + Performance**.
 
 ### To do
 
-- ☐ Check the kernel speaker fix (CS35L56 woofers on DAC1): both woofers play, `AMP speaker` control level.
+- ◐ Check the kernel speaker fix (CS35L56 woofers on DAC1), read only on 7.3.8-1-cachyos: the bass speaker pin 0x17 is
+  on DAC 0x02 only (in-driver connection), so the remap is active; `AMP1 Speaker` / `AMP2 Speaker` 400/448 = 0.00 dB,
+  `Speaker` 0 dB, `Bass Speaker` on. Still to do: a short tone at safe volume to hear both woofers (needs the owner's
+  yes). Details in [docs/speaker-linux-measurements.md](docs/speaker-linux-measurements.md).
 - ◐ **Listen on the real speakers** (Dynamic and Game + Performance first) at safe volume: installed and running
   since 2026-12-12, owner listening. Checklist: A/B Off vs Dynamic (level-matched), bass at 30/50/70 %, 2–5 kHz
   harshness (`music`, `voice`), film dialogue vs explosions (pumping), quiet passages at 10–20 % (noise lifted by the
   leveler), clicks while switching, rattles with `python3 -I tools/listen/sweep.py` (90 s log sweep and 1/3-octave
   steps at −20 dBFS, written to `~/.local/share/g14d/listen/`, time→frequency table printed).
   Watch for limiter pumping, harshness from +24 dB leveler boost, and the amps' own protection kicking in.
-- ☐ Measure the Linux speaker path with the same loopback method as on Windows (PipeWire monitor), so curves compare directly.
-- ☐ Replay the full Windows test program (`program2.json`) through the Linux chain and compare every feature, not only
-  tones: sweeps per level, speech vs noise, correlation, settle times. Targets ±2 dB (EQ) and ±1 dB (leveler).
+- ☑ Measure the Linux speaker path with the same loopback method as on Windows (null-sink monitor = the APO's digital
+  output) and replay the full Windows test program (`program2`) through it: `bench/speaker` (Rust port of
+  `analyze2.py`, same `features.json` keys). Dynamic, Game · Performance, Game · Balanced, Music, Voice. Linux − Windows
+  (RMS / max, dB) — full tables and the reading per feature in
+  [docs/speaker-linux-measurements.md](docs/speaker-linux-measurements.md):
+
+  | Feature | Dynamic | Game · Perf | Game · Bal | Music | Voice |
+  |---|---|---|---|---|---|
+  | EQ shape, sweep −20 dBFS | 0.36 / 1.1 | 1.86 / 4.6 | 1.78 / 5.1 | 0.66 / 1.7 | 0.76 / 1.8 |
+  | Leveler, 1 kHz sweep −60…−1 dBFS | 0.40 / 0.9 | 1.33 / 3.6 | 1.03 / 2.7 | 0.15 / 0.3 | 0.44 / 0.8 |
+  | Leveler on steady pink noise | 1.48 / 2.6 | 3.18 / 6.4 | 2.20 / 4.7 | 1.89 / 2.3 | 1.16 / 1.7 |
+  | Pink-noise spectrum at −24 dBFS (adaptive EQ) | 2.66 / 3.9 | 2.44 / 6.1 | 2.47 / 4.1 | 2.49 / 4.3 | 1.49 / 1.9 |
+  | Pink −40 dBFS RMS, steady gain W / L | +7.1 / +4.8 | +8.1 / +21.8 | +10.1 / +22.1 | +4.9 / +2.2 | +0.6 / +3.0 |
+  | Dialog: speech − SSN at 4 kHz, W / L | +1.4 / −0.1 | −0.7 / −3.1 | −1.1 / −3.0 | +0.1 / −0.4 | +3.1 / −0.6 |
+  | Virtualizer: side − mid, ρ = 0 | 0.55 / 1.1 | 0.61 / 1.4 | 0.58 / 1.3 | off | off |
+  | Anti-phase input: level W / L | −0.3 / +9.1 | +2.7 / +10.1 | +5.8 / +10.8 | off | off |
+  | Limiter: −1 dBFS at 1 kHz / 10 kHz | +0.1 / −3.8 | +0.2 / −1.1 | +0.8 / +1.4 | +0.1 / −3.7 | +0.0 / −7.1 |
+
+  On the sine sweeps the chain is within target (Dynamic, Music, Voice). What a static chain does not reproduce:
+  Windows' EQ adapts to the signal (Music: +8 to +9 dB at 63–125 Hz on pink noise, +3 to +4 on the sweep); its leveler
+  gives broadband noise much less than its sine curve on Game (+8 / +10 instead of +22 at −40 dBFS RMS: on Linux quiet
+  hiss is lifted ~12 dB more); the speech-aware dialog lift (up to 3.7 dB at 4 kHz on Voice) is missing; Windows folds
+  anti-phase content to in-phase and keeps a hard-panned source in its speaker (Dynamic crosstalk −28 dB vs −4.4 dB on
+  Linux); at loud levels Windows keeps the highs (up to 7 dB more at 10 kHz). Listen for these first.
 - ◐ Install path: the daemon loads the chain itself (no file in `~/.config/pipewire`), `LADSPA_PATH` from
   `speaker.ladspa_path`. User-level install done by hand for listening; a package (`/usr/bin`, `/usr/lib/ladspa`,
   `/usr/lib/systemd/user`) is still to do. Default sink set once with `pactl set-default-sink g14d.speaker.input`
@@ -218,7 +242,8 @@ and **Game + Performance**.
   Checked with a −40 dBFS tone: 100 % → 50 % is −18.0 dB (cubic), Dynamic adds +4.5 dB at 50 % as measured on
   Windows. The hardware sink stays at 100 %. Whether Dolby's leveler on Windows saw the volume (volume-aware
   levelling) is not known; check by listening at low volume.
-- ☐ Generate one filter-chain preset per profile into `presets/speaker/` (directory is still empty).
+- ☑ One filter-chain config per preset in `presets/speaker/` (20 files, `tools/speaker-presets.sh`, `--check` compares
+  with the current build; all pass `spa-json-dump`). The daemon does not read them.
 - ☑ Preset switching on the running filter, no reload. The graph is the same for every preset (10 `bq_raw` EQ slots
   per channel, 6 on the widener's side signal, widener always present, unused slots identity; Off is a flat set of
   values). Click-free sequence (`g14 speaker switch <preset>`, what the daemon will send): set the limiter's
@@ -232,7 +257,11 @@ and **Game + Performance**.
   | Gap | none | 115–155 ms of silence |
 
   Off passes the tone unchanged (−40 → −40 dBFS); after the switch the level settles where Windows measured it.
-- ☐ Measure the chain's latency and CPU cost at the default quantum.
+- ☑ Latency and CPU (`tools/verify/perf.sh`, isolated chain, 30 s pink noise; `clock.quantum` here is 1024): the chain
+  adds **72 samples = 1.50 ms** at 256, 1024 and 2048 in all six presets measured (the limiter's look-ahead; no extra
+  quantum). CPU of the filter-chain process 0.7–1.3 % of one core while playing, DSP 0.4–1.2 % of each cycle, RSS
+  ~12 MB; **0 % idle** (PipeWire suspends it; the installed chain: 0 ticks in 10 s, 9.4 MB). At quantum 256 pw-top
+  counted 1–8 xruns on the isolated chain in 4 of 6 runs, none at 1024 / 2048: check the installed chain at 256.
 
 ### Features measured on Windows but not offered yet
 

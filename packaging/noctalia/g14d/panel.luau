@@ -454,7 +454,6 @@ local function lighting(s)
 		local bright = (dragging and dragging.kind == "slash") and dragging.value or math.floor(raw * 100 / 255 + 0.5)
 		table.insert(children, ui.row({ gap = 10, align = "center" }, {
 			rowLabel("Slash"),
-			ui.spacer({}),
 			ui.toggle({
 				checked = on,
 				onChange = function(v)
@@ -476,9 +475,6 @@ local function lighting(s)
 					end
 				end,
 			}),
-		}))
-		table.insert(children, ui.row({ gap = 10, align = "center" }, {
-			rowLabel("Brightness"),
 			ui.slider({
 				min = 0,
 				max = 100,
@@ -522,15 +518,17 @@ function render()
 	elseif s.asusd_error then
 		table.insert(children, card("alert-triangle", "asusd", nil, { muted(s.asusd_error) }))
 	else
-		-- One narrow column: power first, then sound, then lighting.
-		table.insert(children, performance(s))
+		-- Power on the left, sound on the right; both columns end level, lighting runs underneath.
+		local left = { performance(s) }
 		local g = gpu(s)
 		if g then
-			table.insert(children, g)
+			table.insert(left, g)
 		end
-		table.insert(children, chargeLimit(s))
-		table.insert(children, output(s))
-		table.insert(children, input(s))
+		table.insert(left, chargeLimit(s))
+		table.insert(children, ui.row({ gap = 6, align = "stretch" }, {
+			ui.column({ gap = 6, flexGrow = 1, minWidth = 0, align = "stretch" }, left),
+			ui.column({ gap = 6, flexGrow = 1, minWidth = 0, align = "stretch" }, { output(s), input(s) }),
+		}))
 		local light = lighting(s)
 		if light then
 			table.insert(children, light)

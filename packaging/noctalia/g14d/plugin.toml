@@ -1,0 +1,40 @@
+id = "thanhnn/g14d"
+name = "g14d"
+version = "0.1.0"
+plugin_api = 60
+author = "thanhnn"
+license = "MIT"
+icon = "gauge"
+description = "Quick settings for the ASUS G14: performance profile, speakers, GPU, charge limit, keyboard light."
+tags = ["hardware", "asus"]
+
+[[setting]]
+key = "shell_path"
+type = "string"
+default = "g14d-shell"
+label_key = "settings.shell_path"
+
+[[setting]]
+key = "gui_path"
+type = "string"
+default = "g14d-gui"
+label_key = "settings.gui_path"
+
+# Runs `g14d-shell watch` once and shares its state with the widget and the panel.
+[[service]]
+id = "state"
+entry = "service.luau"
+
+[[widget]]
+id = "button"
+entry = "widget.luau"
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 760
+height = "content"
+max_height = 760
+placement = "attached"
+open_near_click = true
+keyboard_focus = "on_demand"

@@ -5,8 +5,9 @@ on:
     branches: [main]
   pull_request:
 
-# The runners have no AMD XRT, so the NPU code is checked without it: g14d-mic (NPU by default) is built CPU-only,
-# everything else with default features (their `xrt` feature is off by default).
+# The NPU host is g14d-xdna (ioctls on /dev/accel/accel0, only libc), so the NPU code builds on the runners with no
+# AMD XRT: the workspace is checked with its default features (G14 Mic with the NPU on), plus face with `npu`.
+# Tests that need the NPU itself are #[ignore]. The optional XRT fallback (`xrt` features) is not checked here.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -19,9 +20,10 @@ jobs:
       - name: System libraries (PAM for pam-g14face)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpam0g-dev
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked --workspace --exclude g14d-mic --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p g14d-face --features npu --all-targets -- -D warnings
       - run: cargo clippy --locked -p g14d-mic --no-default-features --all-targets -- -D warnings
-      - run: cargo test --locked --workspace --exclude g14d-mic
-      - run: cargo test --locked -p g14d-mic --no-default-features
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked -p g14d-face --features npu
       - name: Shell scripts parse
         run: bash -n install.sh packaging/release/build-bundle.sh packaging/release/publish.sh tools/verify/*.sh

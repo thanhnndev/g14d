@@ -4,16 +4,17 @@
 #
 # Replaces install.sh for the files it installs. Not included: the NPU designs (built per machine from your own
 # face by `g14d-face-setup`; see g14d-face.install), and any PAM line (yours to add, never edited by the package).
-# Needs the NPU stack (xrt + xrt-plugin-amdxdna) at build time for the NPU path; without it the service uses the CPU.
+# The NPU path talks to the in-kernel amdxdna driver directly (g14d-xdna): no XRT at build or run time. The NPU designs
+# are full ELFs built by g14d-face-setup with aiecc + Peano (no xclbinutil). Without them the service uses the CPU.
 
 pkgname=g14d-face
 pkgver=0.0.1
-pkgrel=3
+pkgrel=4
 pkgdesc='Face unlock for the ROG Zephyrus G14 (IR camera, NPU): service, PAM module, GNOME keyring tool'
 arch=('x86_64')
 url='https://github.com/thanhnndev/g14d'
 license=('MIT' 'Apache-2.0')
-depends=('glibc' 'gcc-libs' 'pam' 'systemd' 'polkit' 'dbus' 'xrt')
+depends=('glibc' 'gcc-libs' 'pam' 'systemd' 'polkit' 'dbus')
 optdepends=('gnome-keyring: face login that also opens the login keyring'
             'greetd: face login at the greeter')
 makedepends=('cargo')
@@ -31,7 +32,7 @@ _root() { realpath "$startdir/../.."; }
 build() {
   cd "$(_root)"
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo build --frozen --release -p g14d-face --features xrt \
+  cargo build --frozen --release -p g14d-face --features npu \
     --bin g14d-faced --bin g14d-face-keyring --bin g14d-face-setup
   cargo build --frozen --profile pam -p pam-g14face
 }

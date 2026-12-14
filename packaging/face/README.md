@@ -7,7 +7,7 @@ Nothing here is installed by g14d itself. Build as the user first (the PAM modul
 unwinds panics instead of aborting the program that called PAM):
 
 ```sh
-cargo build --release -p g14d-face --features xrt
+cargo build --release -p g14d-face --features npu
 cargo build --profile pam -p pam-g14face
 ./target/release/g14d-face-setup     # 10 s in front of the camera; builds the NPU designs into ~/.local/share/g14d/face/npu
 ```

@@ -5,14 +5,6 @@ local gui = noctalia.getConfig("gui_path") or "g14d-gui"
 
 local G14D_SINK = "g14d.speaker.input"
 
--- Surfaces and text follow the Noctalia theme, so the panel sits in the shell like its own panels do. What is
--- g14d's own: the fixed ROG red (ui.rs ACCENT) for selection and state, caps labels, the red tick, striped meters.
--- (Slider and select keep the theme colours; the API has no colour prop for them.)
-local CARD, RAISED, LINE = "surface_container", "surface_container_high", "outline_variant"
-local TEXT, MUTED, BAD = "on_surface", "on_surface_variant", "error"
-local ACCENT, ACCENT_DEEP, ACCENT_TEXT = "#e0383e", "#e0383e33", "#ff6a6f"
-local CLEAR = "#00000000"
-
 -- Options for `choices`: a label, the value sent to g14d-shell, an optional glyph.
 local PROFILES = {
 	{ label = "Quiet", value = "quiet" },
@@ -108,28 +100,15 @@ end
 -- Building blocks -----------------------------------------------------------------------------------------
 
 local function muted(text)
-	return ui.label({ text = text, fontSize = 12, color = MUTED })
+	return ui.label({ text = text, fontSize = 12, color = "on_surface_variant" })
 end
 
-local function caps(text, color)
-	return ui.label({ text = string.upper(text), fontSize = 11, fontWeight = "bold", color = color or MUTED })
-end
-
-local function bad(text)
-	return ui.label({ text = text, fontSize = 12, color = BAD })
-end
-
--- Small red tick before a caps heading: stands in for the chamfered corner, which the API cannot draw.
-local function tick()
-	return ui.box({ fill = ACCENT, width = 3, height = 12, radius = 2 })
-end
-
--- A panel: red tick, caps title, optional right-hand element, then the body. `grow` lets the last card of a
--- column take the leftover height, so both columns end on one line.
+-- A card: icon, title, optional right-hand element, then the body. `grow` lets the last card of a column take
+-- the leftover height, so both columns end on one line.
 local function card(glyph, title, right, children, grow)
 	local head = ui.row({ gap = 8, align = "center" }, {
-		tick(),
-		caps(title, TEXT),
+		ui.glyph({ name = glyph, size = 16, color = "primary" }),
+		ui.label({ text = title, fontSize = 13, fontWeight = "medium" }),
 		ui.spacer({}),
 		right or ui.spacer({}),
 	})
@@ -137,69 +116,7 @@ local function card(glyph, title, right, children, grow)
 	for _, c in ipairs(children) do
 		table.insert(body, c)
 	end
-	return ui.column({
-		fill = CARD,
-		radius = 14,
-		padding = 12,
-		gap = 10,
-		flexGrow = grow and 1 or 0,
-	}, body)
-end
-
--- Striped meter: `n` slanted-look segments, `value` 0..1 filled in red. `mark` (0..1) tints the first empty
--- segment at that point, so the charge limit shows on the battery.
-local function stripes(value, mark, n)
-	n = n or 22
-	local filled = math.floor(math.max(0, math.min(1, value)) * n + 0.5)
-	local markAt = mark and math.min(n, math.max(1, math.floor(mark * n + 0.5))) or nil
-	local segs = {}
-	for i = 1, n do
-		local fill = LINE
-		if i <= filled then
-			fill = ACCENT
-		elseif i == markAt then
-			fill = "on_surface_variant/0.5"
-		end
-		table.insert(segs, ui.box({ fill = fill, radius = 2, height = 10, flexGrow = 1 }))
-	end
-	return ui.row({ gap = 3, align = "center" }, segs)
-end
-
--- ON / OFF badge that is also the switch: red when on.
-local function switch(on, enabled, onChange)
-	return ui.row({
-		fill = on and ACCENT or RAISED,
-		radius = 10,
-		paddingH = 12,
-		paddingV = 5,
-		minWidth = 52,
-		justify = "center",
-		align = "center",
-		opacity = enabled and 1 or 0.4,
-		onClick = function()
-			if enabled then
-				onChange(not on)
-			end
-		end,
-	}, {
-		ui.label({ text = on and "ON" or "OFF", fontSize = 11, fontWeight = "bold", color = on and "#ffffff" or MUTED }),
-	})
-end
-
--- Square icon button; `on` paints it red.
-local function iconButton(glyph, on, tooltip, onClick)
-	return ui.row({
-		fill = on and ACCENT or RAISED,
-		radius = 10,
-		width = 30,
-		height = 30,
-		justify = "center",
-		align = "center",
-		tooltip = tooltip,
-		onClick = onClick,
-	}, {
-		ui.glyph({ name = glyph, size = 16, color = on and "#ffffff" or MUTED }),
-	})
+	return ui.column({ fill = "surface_container", radius = 14, padding = 12, gap = 10, flexGrow = grow and 1 or 0 }, body)
 end
 
 -- Device picker, volume slider with a mute button.
@@ -228,7 +145,7 @@ local function deviceControls(s, kind)
 			end,
 		}))
 	elseif current then
-		table.insert(out, ui.label({ text = current.label, fontSize = 13, color = TEXT }))
+		table.insert(out, ui.label({ text = current.label, fontSize = 13 }))
 	end
 	if current then
 		local isOut = kind == "output"
@@ -240,11 +157,17 @@ local function deviceControls(s, kind)
 			glyph = current.mute and "microphone-off" or "microphone"
 		end
 		table.insert(out, ui.row({ gap = 8, align = "center" }, {
-			iconButton(glyph, current.mute, current.mute and "Unmute" or "Mute", function()
-				act(function()
-					current.mute = not current.mute
-				end, { isOut and "mute" or "mic-mute", current.mute and "off" or "on" })
-			end),
+			ui.button({
+				glyph = glyph,
+				variant = current.mute and "primary" or "ghost",
+				controlSize = "sm",
+				tooltip = current.mute and "Unmute" or "Mute",
+				onClick = function()
+					act(function()
+						current.mute = not current.mute
+					end, { isOut and "mute" or "mic-mute", current.mute and "off" or "on" })
+				end,
+			}),
 			ui.slider({
 				min = 0,
 				max = 100,
@@ -263,7 +186,7 @@ local function deviceControls(s, kind)
 					end, { isOut and "volume" or "mic-volume", tostring(value) })
 				end,
 			}),
-			ui.label({ text = string.format("%d %%", volume), fontSize = 13, fontWeight = "bold", color = TEXT, width = 44, textAlign = "end" }),
+			ui.label({ text = string.format("%d %%", volume), fontSize = 12, color = "on_surface_variant", width = 40, textAlign = "end" }),
 		}))
 	end
 	return out
@@ -274,31 +197,21 @@ local function choices(options, selected, onPick, grow)
 	local buttons = {}
 	for _, o in ipairs(options) do
 		local on = o.value == selected
-		table.insert(buttons, ui.row({
-			fill = on and ACCENT or CLEAR,
-			radius = 9,
-			paddingV = 8,
-			paddingH = 6,
-			justify = "center",
-			align = "center",
+		table.insert(buttons, ui.button({
+			text = o.label,
+			glyph = o.glyph,
+			variant = on and "primary" or "ghost",
+			controlSize = "md",
 			-- Room in proportion to the text, so "Performance" is not cut while "Quiet" stays small.
-			flexGrow = #o.label + 6,
+			flexGrow = #o.label + 6 + (o.glyph and 3 or 0),
 			onClick = function()
 				if not on then
 					onPick(o.value)
 				end
 			end,
-		}, {
-			ui.label({
-				text = string.upper(o.label),
-				fontSize = 11,
-				fontWeight = "bold",
-				color = on and "#ffffff" or MUTED,
-				textAlign = "center",
-			}),
 		}))
 	end
-	return ui.row({ gap = 3, padding = 3, radius = 12, fill = RAISED, flexGrow = grow and 1 or 0 }, buttons)
+	return ui.row({ gap = 2, padding = 3, radius = 12, fill = "surface_container_high", flexGrow = grow and 1 or 0 }, buttons)
 end
 
 -- Sections ------------------------------------------------------------------------------------------------
@@ -307,9 +220,13 @@ local function capital(word)
 	return string.upper(string.sub(word, 1, 1)) .. string.sub(word, 2)
 end
 
--- One slim line: title on the left, battery on the right (number, mini striped meter, what the charger does).
+-- One slim line: title left, battery right. The mini meter marks the charge limit.
 local function header(s)
-	local right = {}
+	local row = {
+		ui.glyph({ name = "device-laptop", size = 18, color = "primary" }),
+		ui.label({ text = "Zephyrus G14", fontSize = 15, fontWeight = "semibold" }),
+		ui.spacer({}),
+	}
 	if s and s.battery and s.battery ~= "" then
 		local pct, limit = tonumber(s.battery) or 0, tonumber(s.charge_limit or "") or 100
 		local status, glyph
@@ -320,22 +237,29 @@ local function header(s)
 		else
 			status, glyph = "charging to " .. limit .. " %", "battery-charging"
 		end
-		local low = s.on_battery == "true" and pct <= 15
-		right = {
-			ui.glyph({ name = glyph, size = 14, color = ACCENT_TEXT }),
-			ui.label({ text = pct .. " %", fontSize = 14, fontWeight = "heavy", color = low and BAD or TEXT }),
-			ui.row({ width = 64 }, { stripes(pct / 100, limit < 100 and limit / 100 or nil, 10) }),
-			caps(status),
-		}
+		table.insert(row, ui.glyph({ name = glyph, size = 14, color = "on_surface_variant" }))
+		table.insert(row, ui.label({ text = pct .. " %", fontSize = 13, fontWeight = "semibold" }))
+		table.insert(row, ui.progress({
+			progress = pct / 100,
+			marker = limit < 100 and limit / 100 or nil,
+			fill = (s.on_battery == "true" and pct <= 15) and "error" or "primary",
+			track = "surface_container_high",
+			radius = 3,
+			width = 64,
+			height = 6,
+		}))
+		table.insert(row, muted(status))
 	end
-	local row = { tick(), ui.label({ text = "ZEPHYRUS G14", fontSize = 14, fontWeight = "heavy", color = TEXT }), ui.spacer({}) }
-	for _, e in ipairs(right) do
-		table.insert(row, e)
-	end
-	table.insert(row, iconButton("settings", false, "All settings", function()
-		noctalia.runAsync({ gui })
-		panel.close()
-	end))
+	table.insert(row, ui.button({
+		glyph = "settings",
+		variant = "ghost",
+		controlSize = "sm",
+		tooltip = "All settings",
+		onClick = function()
+			noctalia.runAsync({ gui })
+			panel.close()
+		end,
+	}))
 	return ui.row({ gap = 8, align = "center", paddingH = 4 }, row)
 end
 
@@ -375,21 +299,26 @@ local function gpu(s)
 		local canToggle = active == "hybrid" and s.gpu_mux == "hybrid"
 		table.insert(children, ui.row({ gap = 8, align = "center" }, {
 			ui.column({ gap = 2, flexGrow = 1 }, {
-				ui.label({ text = "NVIDIA RTX", fontSize = 13, color = TEXT }),
+				ui.label({ text = "NVIDIA RTX", fontSize = 13 }),
 				muted(canToggle and "Off saves the most power" or "Always on in Discrete mode"),
 			}),
-			switch(s.dgpu ~= "off", canToggle, function(on)
-				act(function(st)
-					st.dgpu = on and "on" or "off"
-				end, { "rtx", on and "on" or "off" })
-			end),
+			ui.toggle({
+				checked = s.dgpu ~= "off",
+				enabled = canToggle,
+				onChange = function(v)
+					local on = v == "true"
+					act(function(st)
+						st.dgpu = on and "on" or "off"
+					end, { "rtx", on and "on" or "off" })
+				end,
+			}),
 		}))
 	end
 	if s.gpu_mux ~= active then
 		table.insert(children, ui.label({
 			text = "Restart to switch to " .. capital(s.gpu_mux),
 			fontSize = 12,
-			color = BAD,
+			color = "error",
 		}))
 	end
 	return card("cpu", "GPU", muted(summary), children)
@@ -415,20 +344,14 @@ local function chargeLimit(s)
 	end) then
 		table.insert(children, muted("Now " .. limit .. " %, set in the settings window"))
 	end
-	local once = ui.row({
-		fill = ACCENT_DEEP,
-		border = ACCENT,
-		borderWidth = 1,
-		radius = 10,
-		paddingH = 10,
-		paddingV = 4,
-		align = "center",
+	local once = ui.button({
+		text = "Full charge once",
+		variant = "ghost",
+		controlSize = "sm",
 		tooltip = "Charge to 100 % this time, then back to the limit",
 		onClick = function()
 			run({ "charge-once" })
 		end,
-	}, {
-		ui.label({ text = "FULL CHARGE ONCE", fontSize = 10, fontWeight = "bold", color = ACCENT_TEXT }),
 	})
 	return card("battery-charging", "Charge limit", once, children, true)
 end
@@ -454,7 +377,7 @@ local function soundModes(s, enabled)
 	end)
 	local out = {
 		ui.row({ gap = 8, align = "center" }, {
-			ui.label({ text = "SOUND MODE", fontSize = 11, fontWeight = "bold", color = MUTED, flexGrow = 1 }),
+			ui.label({ text = "Sound mode", fontSize = 13, flexGrow = 1 }),
 			ui.select({
 				enabled = enabled,
 				options = profiles,
@@ -489,10 +412,10 @@ local function soundModes(s, enabled)
 		end
 	end
 	if s.speaker_running ~= "true" then
-		table.insert(out, ui.label({ text = "Processing is stopped.", fontSize = 12, color = BAD }))
+		table.insert(out, ui.label({ text = "Processing is stopped.", fontSize = 12, color = "error" }))
 	end
 	if s.speaker_error and s.speaker_error ~= "" then
-		table.insert(out, ui.label({ text = s.speaker_error, fontSize = 12, color = BAD }))
+		table.insert(out, ui.label({ text = s.speaker_error, fontSize = 12, color = "error" }))
 	end
 	return out
 end
@@ -516,20 +439,25 @@ local function input(s)
 	local installed = noise == "on" or noise == "off"
 	table.insert(children, ui.row({ gap = 8, align = "center" }, {
 		ui.column({ gap = 2, flexGrow = 1 }, {
-			ui.label({ text = "Noise suppression", fontSize = 13, color = TEXT }),
+			ui.label({ text = "Noise suppression", fontSize = 13 }),
 			muted(installed and "Removes background noise for every app" or "Not installed yet"),
 		}),
-		switch(noise == "on", installed, function(on)
-			act(function(st)
-				st.noise = on and "on" or "off"
-			end, { "noise", on and "on" or "off" })
-		end),
+		ui.toggle({
+			checked = noise == "on",
+			enabled = installed,
+			onChange = function(v)
+				local on = v == "true"
+				act(function(st)
+					st.noise = on and "on" or "off"
+				end, { "noise", on and "on" or "off" })
+			end,
+		}),
 	}))
 	return card("microphone", "Input", nil, children, true)
 end
 
 local function rowLabel(text)
-	return ui.label({ text = string.upper(text), fontSize = 11, fontWeight = "bold", color = MUTED, width = 72 })
+	return ui.label({ text = text, fontSize = 13, width = 72 })
 end
 
 -- Keyboard brightness and the Slash bar. When Slash plays on its own (boot, sleep…) is in the settings window.
@@ -558,12 +486,15 @@ local function lighting(s)
 		local bright = (dragging and dragging.kind == "slash") and dragging.value or math.floor(raw * 100 / 255 + 0.5)
 		table.insert(children, ui.row({ gap = 10, align = "center" }, {
 			rowLabel("Slash"),
-			switch(on, true, function(v)
-				local value = v and "on" or "off"
-				act(function(st)
-					st.slash = value
-				end, { "slash", value })
-			end),
+			ui.toggle({
+				checked = on,
+				onChange = function(v)
+					local value = v == "true" and "on" or "off"
+					act(function(st)
+						st.slash = value
+					end, { "slash", value })
+				end,
+			}),
 			ui.select({
 				options = modes,
 				selectedIndex = (modeIndex or 1) - 1,
@@ -576,7 +507,7 @@ local function lighting(s)
 					end
 				end,
 			}),
-			ui.glyph({ name = "sun-low", size = 14, color = MUTED }),
+			ui.glyph({ name = "sun-low", size = 14, color = "on_surface_variant" }),
 			ui.slider({
 				min = 0,
 				max = 100,
@@ -596,7 +527,7 @@ local function lighting(s)
 					end, { "slash-brightness", value })
 				end,
 			}),
-			ui.label({ text = "Interval", fontSize = 12, color = MUTED }),
+			ui.label({ text = "Interval", fontSize = 12, color = "on_surface_variant" }),
 			ui.row({ width = 150 }, {
 				choices(INTERVALS, s.slash_interval, function(value)
 					act(function(st)
@@ -637,7 +568,7 @@ function render()
 		end
 	end
 	if lastError then
-		table.insert(children, ui.label({ text = lastError, fontSize = 12, color = BAD }))
+		table.insert(children, ui.label({ text = lastError, fontSize = 12, color = "error" }))
 	end
 	panel.render(ui.column({ padding = 6, gap = 10, align = "stretch" }, children))
 end

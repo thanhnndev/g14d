@@ -220,47 +220,36 @@ local function capital(word)
 	return string.upper(string.sub(word, 1, 1)) .. string.sub(word, 2)
 end
 
--- One slim line: title left, battery right. The mini meter marks the charge limit.
+-- Title left, one muted line of battery status right: "87 % · held at 80 %".
 local function header(s)
-	local row = {
+	local status, glyph = "", "plug"
+	if s and s.battery and s.battery ~= "" then
+		local pct, limit = tonumber(s.battery) or 0, tonumber(s.charge_limit or "") or 100
+		if s.on_battery == "true" then
+			status, glyph = pct .. " % · on battery", "battery-2"
+		elseif pct >= limit - 1 then
+			status, glyph = pct .. " % · held at " .. limit .. " %", "plug"
+		else
+			status, glyph = pct .. " % · charging to " .. limit .. " %", "battery-charging"
+		end
+	end
+	return ui.row({ gap = 8, align = "center", paddingH = 4 }, {
 		ui.glyph({ name = "device-laptop", size = 18, color = "primary" }),
 		ui.label({ text = "Zephyrus G14", fontSize = 15, fontWeight = "semibold" }),
 		ui.spacer({}),
-	}
-	if s and s.battery and s.battery ~= "" then
-		local pct, limit = tonumber(s.battery) or 0, tonumber(s.charge_limit or "") or 100
-		local status, glyph
-		if s.on_battery == "true" then
-			status, glyph = "on battery", "battery-2"
-		elseif pct >= limit - 1 then
-			status, glyph = "held at " .. limit .. " %", "plug"
-		else
-			status, glyph = "charging to " .. limit .. " %", "battery-charging"
-		end
-		table.insert(row, ui.glyph({ name = glyph, size = 14, color = "on_surface_variant" }))
-		table.insert(row, ui.label({ text = pct .. " %", fontSize = 13, fontWeight = "semibold" }))
-		table.insert(row, ui.progress({
-			progress = pct / 100,
-			marker = limit < 100 and limit / 100 or nil,
-			fill = (s.on_battery == "true" and pct <= 15) and "error" or "primary",
-			track = "surface_container_high",
-			radius = 3,
-			width = 64,
-			height = 6,
-		}))
-		table.insert(row, muted(status))
-	end
-	table.insert(row, ui.button({
-		glyph = "settings",
-		variant = "ghost",
-		controlSize = "sm",
-		tooltip = "All settings",
-		onClick = function()
-			noctalia.runAsync({ gui })
-			panel.close()
-		end,
-	}))
-	return ui.row({ gap = 8, align = "center", paddingH = 4 }, row)
+		ui.glyph({ name = glyph, size = 14, color = "on_surface_variant" }),
+		muted(status),
+		ui.button({
+			glyph = "settings",
+			variant = "ghost",
+			controlSize = "sm",
+			tooltip = "All settings",
+			onClick = function()
+				noctalia.runAsync({ gui })
+				panel.close()
+			end,
+		}),
+	})
 end
 
 local function performance(s)

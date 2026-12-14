@@ -18,7 +18,7 @@ type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn run_xrt(dir: &Dir, runs: usize) -> R<Vec<Vec<u8>>> {
     let sizes = &dir.sizes;
     let mut d = if dir.elf {
-        g14d_npu::xrt::Design::full_elf(&dir.path.join("design.elf"), "main:run")?
+        g14d_npu::xrt::Design::full_elf(&dir.path.join("design.elf"), dir.kernel)?
     } else {
         let (x, i) = files(&dir.path);
         g14d_npu::xrt::Design::xclbin_insts(&x, &i, "MLIR_AIE")?
@@ -43,7 +43,7 @@ fn run_xrt(dir: &Dir, runs: usize) -> R<Vec<Vec<u8>>> {
 fn run_xdna(dir: &Dir, runs: usize) -> R<Vec<Vec<u8>>> {
     let sizes = &dir.sizes;
     let mut d = if dir.elf {
-        g14d_xdna::Design::full_elf(&dir.path.join("design.elf"), "main:run")?
+        g14d_xdna::Design::full_elf(&dir.path.join("design.elf"), dir.kernel)?
     } else {
         let (x, i) = files(&dir.path);
         g14d_xdna::Design::xclbin_insts(&x, &i, "MLIR_AIE")?

@@ -161,7 +161,8 @@ impl Toolchain {
         }
     }
 
-    /// A command with the toolchain bins first on PATH (then the system, for `xclbinutil` from `xrt`) and no Python
+    /// A command with the toolchain bins first on PATH (then the system: `xclbinutil` from `xrt`, only for the
+    /// legacy [`Self::build_xclbin`]) and no Python
     /// environment. aiecc and Peano do not call Python (checked on the face branch with a trapping `python3`).
     fn guarded(&self, prog: &Path) -> Command {
         let mut c = Command::new(prog);

@@ -119,8 +119,8 @@ fn check(name: &str, ops: Vec<Op>, n_in: usize, steps: usize) -> R<()> {
     let d = one_core(&ops, n_in);
     let tc = Toolchain::discover()?;
     let dir = std::env::temp_dir().join(format!("g14d-ops-{name}"));
-    let (xclbin, insts) = d.build(&dir, &tc)?;
-    let mut s = Session::open(&d, &xclbin, &insts)?;
+    let built = d.build(&dir, &tc)?;
+    let mut s = Session::open(&d, &built)?;
     println!(
         "{name}: arena {} B, {} weight chunks ({} KB per step)",
         d.arena,
@@ -240,11 +240,11 @@ fn gbatch(w: usize, steps: usize) -> R<()> {
         max_columns: 0,
     };
     let tc = Toolchain::discover()?;
-    let (xclbin, insts) = d.build(
+    let built = d.build(
         &std::env::temp_dir().join(format!("g14d-ops-gbatch-{w}")),
         &tc,
     )?;
-    let mut s = Session::open(&d, &xclbin, &insts)?;
+    let mut s = Session::open(&d, &built)?;
     println!(
         "gbatch w {w}: arena {} B, {} KB weights per dispatch",
         d.arena,
@@ -364,11 +364,11 @@ fn gseq(len: usize, tile: usize, reverse: bool, steps: usize) -> R<()> {
         max_columns: 0,
     };
     let tc = Toolchain::discover()?;
-    let (xclbin, insts) = d.build(
+    let built = d.build(
         &std::env::temp_dir().join(format!("g14d-ops-gseq-{len}-{tile}-{reverse}")),
         &tc,
     )?;
-    let mut s = Session::open(&d, &xclbin, &insts)?;
+    let mut s = Session::open(&d, &built)?;
     println!(
         "gseq len {len} tile {tile} reverse {reverse}: arena {} B, {} KB weights per dispatch",
         d.arena,

@@ -83,7 +83,6 @@ fi
 
 # Installing from a bundle ($HERE/bin, $HERE/lib, $HERE/share).
 [ -e /dev/accel/accel0 ] || echo "note: no NPU (/dev/accel/accel0, amdxdna driver); G14 Mic will run on the CPU"
-command -v xclbinutil >/dev/null || echo "note: xclbinutil (package xrt) not found; g14d-mic-setup needs it to build the G14 Mic NPU designs"
 for cmd in pipewire wpctl pactl systemctl; do
   command -v $cmd >/dev/null || die "$cmd not found: install pipewire, wireplumber and pipewire-pulse first"
 done

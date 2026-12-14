@@ -37,3 +37,7 @@ required-features = ["xdna", "xrt"]
 [[example]]
 name = "xdna-bench"
 required-features = ["xdna"]
+
+[[example]]
+name = "mic-elf-parity"
+required-features = ["xdna"]

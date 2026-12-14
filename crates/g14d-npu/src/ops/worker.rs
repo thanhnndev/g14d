@@ -1118,38 +1118,131 @@ impl Design {
         super::cache::key(&self.mlir(), &objects, super::KERNEL_SOURCES, &[])
     }
 
-    /// The built design under `root/<build key>/` ([`super::cache::get`]): reused when it is there, else built with
-    /// `tc` (`None`: an error saying it is not built).
+    /// The built design under `root/<build key>/`: `design.elf` when it is there; else, with `tc`, built now (the
+    /// legacy `final.xclbin` + `insts.bin` of the same key are then removed); else, without `tc`, a legacy xclbin
+    /// build of the same key if there is one (made before designs became full ELFs; the MLIR, and so the key, did
+    /// not change); else an error saying it is not built.
     pub fn cached_build(
         &self,
         root: &std::path::Path,
         tc: Option<&crate::toolchain::Toolchain>,
-    ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    ) -> Result<Built, String> {
+        let key = self.build_key();
+        let dir = root.join(&key);
+        let (elf, xclbin, insts) = (
+            dir.join(ELF_FILE),
+            dir.join("final.xclbin"),
+            dir.join("insts.bin"),
+        );
+        if elf.is_file() {
+            return Ok(Built::Elf(elf));
+        }
+        if tc.is_none() && xclbin.is_file() && insts.is_file() {
+            return Ok(Built::Xclbin { xclbin, insts });
+        }
         let build = |d: &std::path::Path| tc.map(|tc| self.build(d, tc).map(|_| ())).unwrap();
         let dir = super::cache::get(
             root,
-            &self.build_key(),
-            &["final.xclbin", "insts.bin", "aie.mlir"],
+            &key,
+            &[ELF_FILE, "design.mlir", "aie.mlir"],
             tc.is_some().then_some(&build as super::cache::BuildFn),
         )?;
-        Ok((dir.join("final.xclbin"), dir.join("insts.bin")))
+        let _ = std::fs::remove_file(&xclbin);
+        let _ = std::fs::remove_file(&insts);
+        Ok(Built::Elf(dir.join(ELF_FILE)))
     }
 
-    /// Compile the kernels and the design into `dir` (xclbin + instruction stream).
+    /// Compile the kernels and the design into `dir` as a full ELF (`design.elf`, kernel [`ELF_KERNEL`], from
+    /// [`Self::elf_mlir`] in `design.mlir`; `aie.mlir` is kept too). Needs only aiecc and Peano (no `xclbinutil`).
     pub fn build(
         &self,
         dir: &std::path::Path,
         tc: &crate::toolchain::Toolchain,
-    ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    ) -> Result<Built, String> {
+        self.compile(dir, tc)?;
+        std::fs::write(dir.join("design.mlir"), self.elf_mlir()).map_err(|e| e.to_string())?;
+        tc.build_full_elf_with(dir, "design.mlir", ELF_FILE, ELF_FLAGS)
+            .map(Built::Elf)
+    }
+
+    /// [`Self::mlir`] as the one stage of a [`crate::mlir::Chain`]: the device becomes `@w` with sequence `@s`, run by
+    /// an entry device `@main` whose sequence `@run` configures it. A plain device in a full ELF has no PDI load in
+    /// its control code (the run never starts, with XRT too); `aiex.configure` puts the load there, as for chains.
+    pub fn elf_mlir(&self) -> String {
+        let m = self.mlir();
+        let head = format!("module {{\n  aie.device({}) {{\n", self.device());
+        let body = m
+            .strip_prefix(&head)
+            .and_then(|b| b.trim_end().strip_suffix('}'))
+            .expect("worker MLIR shape");
+        let device = format!(
+            "  aie.device({}) @w {{\n{}",
+            self.device(),
+            body.replacen("aie.runtime_sequence(", "aie.runtime_sequence @s(", 1)
+        );
+        let lay = self.host_layout();
+        let t = [
+            crate::mlir::memref(lay.in_bytes, "i8"),
+            crate::mlir::memref(lay.w_bytes, "i8"),
+            crate::mlir::memref(lay.out_bytes, "i8"),
+        ];
+        let mut c = crate::mlir::Chain::new();
+        c.stage("w", "s", &device, &["%in", "%wts", "%out"], &t);
+        c.module(
+            "main",
+            &self.device(),
+            &[
+                ("%in", t[0].clone()),
+                ("%wts", t[1].clone()),
+                ("%out", t[2].clone()),
+            ],
+        )
+    }
+
+    /// [`Self::build`] as xclbin + instruction stream (the packaging before full ELFs; aiecc needs `xclbinutil`
+    /// from XRT for it). Kept for comparisons.
+    pub fn build_xclbin(
+        &self,
+        dir: &std::path::Path,
+        tc: &crate::toolchain::Toolchain,
+    ) -> Result<Built, String> {
+        self.compile(dir, tc)?;
+        let (xclbin, insts) = tc.build_xclbin(dir, "aie.mlir")?;
+        Ok(Built::Xclbin { xclbin, insts })
+    }
+
+    fn compile(
+        &self,
+        dir: &std::path::Path,
+        tc: &crate::toolchain::Toolchain,
+    ) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let src_dir = dir.join("src");
         super::write_kernel_sources(&src_dir).map_err(|e| e.to_string())?;
         for (src, obj, defs) in self.kernels() {
             tc.compile_kernel(&src_dir.join(src), &dir.join(obj), &defs)?;
         }
-        std::fs::write(dir.join("aie.mlir"), self.mlir()).map_err(|e| e.to_string())?;
-        tc.build_xclbin(dir, "aie.mlir")
+        std::fs::write(dir.join("aie.mlir"), self.mlir()).map_err(|e| e.to_string())
     }
+}
+
+/// File name of a built design's full ELF in its cache directory.
+pub const ELF_FILE: &str = "design.elf";
+/// Kernel of a worker design's full ELF ([`Design::elf_mlir`]).
+pub const ELF_KERNEL: &str = "main:run";
+/// aiecc flags for a worker design's full ELF.
+pub const ELF_FLAGS: &[&str] = &[];
+
+/// A built worker design, as [`Design::cached_build`] / [`Design::build`] give it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Built {
+    /// AIE2P full ELF (kernel [`ELF_KERNEL`]): what is built now.
+    Elf(std::path::PathBuf),
+    /// xclbin + instruction stream (kernel `MLIR_AIE`): legacy caches and comparisons.
+    Xclbin {
+        xclbin: std::path::PathBuf,
+        insts: std::path::PathBuf,
+    },
 }
 
 /// A built design open on the NPU: weights synced once, then one dispatch per step.
@@ -1165,13 +1258,14 @@ impl Session {
     const IN: usize = 0;
     const W: usize = 1;
     const OUT: usize = 2;
-    pub fn open(
-        d: &Design,
-        xclbin: &std::path::Path,
-        insts: &std::path::Path,
-    ) -> crate::host::Result<Session> {
+    pub fn open(d: &Design, built: &Built) -> crate::host::Result<Session> {
         let layout = d.host_layout();
-        let mut design = crate::host::Design::xclbin_insts(xclbin, insts, "MLIR_AIE")?;
+        let mut design = match built {
+            Built::Elf(elf) => crate::host::Design::full_elf(elf, ELF_KERNEL)?,
+            Built::Xclbin { xclbin, insts } => {
+                crate::host::Design::xclbin_insts(xclbin, insts, "MLIR_AIE")?
+            }
+        };
         design.add_buffer(layout.in_bytes)?;
         design.add_buffer(layout.w_bytes)?;
         design.add_buffer(layout.out_bytes)?;

@@ -131,8 +131,8 @@ pub struct NpuMid {
 impl NpuMid {
     pub fn open(m: &Model, b: &Builds) -> Result<NpuMid, String> {
         let d = design(m);
-        let (x, i) = b.get(&d)?;
-        let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
+        let built = b.get(&d)?;
+        let s = Session::open(&d, &built).map_err(|e| format!("NPU open: {}", e.0))?;
         let kb = d.workers.iter().map(|w| w.stream.len()).sum::<usize>() / 512;
         eprintln!(
             "dpdf-npu mid: arena {} B, {kb} KB of weights per hop",
@@ -427,8 +427,8 @@ pub struct NpuRnn {
 impl NpuRnn {
     pub fn open(blocks: &[Dprnn; 2], w: usize, b: &Builds) -> Result<NpuRnn, String> {
         let d = rnn_design(blocks, w);
-        let (x, i) = b.get(&d)?;
-        let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
+        let built = b.get(&d)?;
+        let s = Session::open(&d, &built).map_err(|e| format!("NPU open: {}", e.0))?;
         Ok(NpuRnn {
             d,
             s,
@@ -851,8 +851,8 @@ pub struct NpuEnc {
 impl NpuEnc {
     pub fn open(m: &Model, b: &Builds) -> Result<NpuEnc, String> {
         let d = enc_design(m);
-        let (x, i) = b.get(&d)?;
-        let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
+        let built = b.get(&d)?;
+        let s = Session::open(&d, &built).map_err(|e| format!("NPU open: {}", e.0))?;
         Ok(NpuEnc {
             d,
             s,
@@ -1405,8 +1405,8 @@ pub struct NpuDec {
 impl NpuDec {
     pub fn open(m: &Model, b: &Builds) -> Result<NpuDec, String> {
         let d = dec_design(m);
-        let (x, i) = b.get(&d)?;
-        let s = Session::open(&d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))?;
+        let built = b.get(&d)?;
+        let s = Session::open(&d, &built).map_err(|e| format!("NPU open: {}", e.0))?;
         Ok(NpuDec {
             d,
             s,
@@ -1505,8 +1505,8 @@ impl Drop for NpuDec {
 use super::model::{MidDec, Rnns};
 
 fn open_session(d: &Design, b: &Builds) -> Result<Session, String> {
-    let (x, i) = b.get(d)?;
-    Session::open(d, &x, &i).map_err(|e| format!("NPU open: {}", e.0))
+    let built = b.get(d)?;
+    Session::open(d, &built).map_err(|e| format!("NPU open: {}", e.0))
 }
 
 fn put_bf16(s: &mut Session, d: &Design, fifo: usize, k: usize, v: &[f32], reset: bool) {

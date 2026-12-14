@@ -53,13 +53,13 @@ fn open(host: &str, dir: &Dir) -> R<Box<dyn Host>> {
     let (x, i) = files(&dir.path);
     let e = dir.path.join("design.elf");
     match host {
-        "xdna" if dir.elf => Ok(Box::new(Xdna(g14d_xdna::Design::full_elf(&e, "main:run")?))),
+        "xdna" if dir.elf => Ok(Box::new(Xdna(g14d_xdna::Design::full_elf(&e, dir.kernel)?))),
         "xdna" => Ok(Box::new(Xdna(g14d_xdna::Design::xclbin_insts(
             &x, &i, "MLIR_AIE",
         )?))),
         #[cfg(feature = "xrt")]
         "xrt" if dir.elf => Ok(Box::new(Xrt(g14d_npu::xrt::Design::full_elf(
-            &e, "main:run",
+            &e, dir.kernel,
         )?))),
         #[cfg(feature = "xrt")]
         "xrt" => Ok(Box::new(Xrt(g14d_npu::xrt::Design::xclbin_insts(

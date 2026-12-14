@@ -1,7 +1,8 @@
 //! On the NPU itself (ignored by default): `cargo test -p g14d-xdna -- --ignored`.
 //!
 //! Loads every built design under `$G14D_NPU_DESIGNS` (default `~/.local/share/g14d/npu/designs`): xclbin +
-//! insts (`aie.mlir` for the sizes) and full ELF (`design.mlir`, the `ops::chain` layout in, params, out, scratch).
+//! insts (`aie.mlir` for the sizes), worker full ELF (`design.elf` + `aie.mlir` for the sizes, the mic) and
+//! chain full ELF (`design.mlir`, the `ops::chain` layout in, params, out, scratch).
 //! Runs each on two fresh loads with the same input and checks: the dispatch completes, the output buffer (the last
 //! one; `out` for a chain) was written, and both loads give the same bytes. Bit-exact parity against XRT is the `xdna-parity` example of g14d-npu (needs libxrt).
 use std::path::PathBuf;
@@ -19,7 +20,8 @@ fn designs() -> Vec<PathBuf> {
         (d.join("final.xclbin").exists()
             && d.join("insts.bin").exists()
             && d.join("aie.mlir").exists())
-            || (d.join("design.elf").exists() && d.join("design.mlir").exists())
+            || (d.join("design.elf").exists()
+                && (d.join("design.mlir").exists() || d.join("aie.mlir").exists()))
     });
     v.sort();
     v
@@ -29,8 +31,13 @@ fn is_elf(dir: &std::path::Path) -> bool {
     dir.join("design.elf").exists()
 }
 
+/// A worker design (mic): one unnamed device and sequence, `aie.mlir` next to the ELF or the xclbin.
+fn is_worker(dir: &std::path::Path) -> bool {
+    dir.join("aie.mlir").exists()
+}
+
 fn sizes(dir: &std::path::Path) -> Vec<usize> {
-    let (file, seq) = if is_elf(dir) {
+    let (file, seq) = if is_elf(dir) && !is_worker(dir) {
         ("design.mlir", "aie.runtime_sequence @run(")
     } else {
         ("aie.mlir", "aie.runtime_sequence(")
@@ -64,7 +71,11 @@ fn designs_run_and_are_deterministic() {
         let sz = sizes(&dir);
         let n = sz.len();
         let all = (1u64 << n) - 1;
-        let out = if is_elf(&dir) { 2 } else { n - 1 };
+        let out = if is_elf(&dir) && !is_worker(&dir) {
+            2
+        } else {
+            n - 1
+        };
         // Some designs keep state (GRU) between dispatches, so compare the first run of two fresh loads.
         let mut outs = Vec::new();
         for _ in 0..2 {

@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 pub struct Dir {
     pub path: PathBuf,
     pub elf: bool,
+    /// Kernel of a full ELF (`main:run` for every g14d design).
+    pub kernel: &'static str,
     pub sizes: Vec<usize>,
     pub params: Option<Vec<u8>>,
 }
@@ -39,7 +41,10 @@ pub fn dir(path: &Path) -> Result<Dir, String> {
         std::fs::read_to_string(path.join(n)).map_err(|e| format!("{}/{n}: {e}", path.display()))
     };
     let elf = path.join("design.elf").is_file();
-    let sizes = if !elf {
+    // A worker design (mic) keeps its aie.mlir (the sizes) next to design.elf.
+    let worker = path.join("aie.mlir").is_file();
+    let kernel = "main:run";
+    let sizes = if !elf || worker {
         let mlir = rd("aie.mlir")?;
         let line = mlir
             .lines()
@@ -71,6 +76,7 @@ pub fn dir(path: &Path) -> Result<Dir, String> {
     Ok(Dir {
         path: path.to_path_buf(),
         elf,
+        kernel,
         sizes,
         params,
     })

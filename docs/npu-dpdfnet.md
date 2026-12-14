@@ -93,7 +93,7 @@ The user chose a shared NPU op library over a one-off port: DPDFNet2 is its firs
 
 **Rust side** (`g14d_npu::ops`, location to be agreed with the g14d-npu owner): a plan = list of op instances with
 their weights, placed on cores, joined by object FIFOs / memtile buffers; the planner emits the MLIR and the weight
-blob, builds the xclbin through `Toolchain`, and runs one dispatch per hop through `Design`.
+blob, builds the design (a full ELF since 2026-12-14) through `Toolchain`, and runs one dispatch per hop through `Design`.
 
 ### Op results on the NPU (`cargo run --release -p g14d-npu --features xrt --example ops-check -- gru …`)
 

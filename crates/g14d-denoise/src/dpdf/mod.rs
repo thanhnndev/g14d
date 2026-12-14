@@ -50,7 +50,7 @@ impl Builds<'_> {
     pub fn get(
         &self,
         d: &g14d_npu::ops::worker::Design,
-    ) -> std::result::Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    ) -> std::result::Result<g14d_npu::ops::worker::Built, String> {
         let mut d = d.clone();
         if COLUMN_CAP.load(std::sync::atomic::Ordering::Relaxed) {
             d.cap_columns(d.min_columns())?;

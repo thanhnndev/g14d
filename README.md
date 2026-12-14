@@ -119,8 +119,8 @@ cd packaging/arch && makepkg -si
 ```
 
 G14 Mic runs on the NPU through the in-kernel `amdxdna` driver; AMD XRT is not needed to run it. Run
-`g14d-mic-setup` once (about 3 min) to build the NPU designs; that build needs `xclbinutil` from the `xrt` package
-(optional dependency). Without the designs the mic runs on the CPU. The DPDFNet2 model is not shipped; the installer says where to put it.
+`g14d-mic-setup` once (about 3 min) to build the NPU designs (with the bundled aiecc + Peano toolchain, no XRT).
+Without the designs the mic runs on the CPU. The DPDFNet2 model is not shipped; the installer says where to put it.
 Face unlock is a separate root package: see [packaging/face](packaging/face/README.md).
 
 Options: `--no-setup` (files only), `--tray` / `--no-tray` (the tray is enabled when Noctalia is not installed),

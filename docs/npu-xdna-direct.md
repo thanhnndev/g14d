@@ -314,5 +314,41 @@ they do today.
 - Battery power numbers.
 - `malloc_trim` / model drop in `rt.rs` (above).
 - Packaging no longer depends on XRT (face builds with `npu`, its service no longer raises `LimitMEMLOCK`: the
-  direct host runs with a 64 KiB memlock limit). The one XRT piece left is `xclbinutil`, which aiecc calls to package
-  the mic's xclbin designs at `g14d-mic-setup`; moving the mic designs to full ELF would remove it.
+  direct host runs with a 64 KiB memlock limit). The mic designs are now full ELFs as well (next section), so not
+  even `xclbinutil` is needed.
+
+### The mic designs as full ELF
+
+`ops::worker::Design::build` now writes `design.elf` (kernel `main:run`) instead of `final.xclbin` + `insts.bin`;
+aiecc and Peano only. A plain worker device in a full ELF does not run: its control code has no PDI load (no
+`address_64` relocation; `.pdi.1` is there but nothing loads it) and the dispatch times out, with XRT too. So
+`Design::elf_mlir` wraps the worker device as the one stage of a `mlir::Chain` (`@w` / `@s`, run by `@main:run` with
+`aiex.configure`), which puts the `load_pdi` in the control code, as for face. The build key is still the FNV of the
+worker MLIR, unchanged, so a new build lands in the same cache directory as the old xclbin one.
+
+Cache: `cached_build` returns `design.elf` when present. Without a toolchain (the plugin at run time) it still loads
+a legacy `final.xclbin` + `insts.bin` of the same key, so the mic keeps its NPU after an upgrade; the next
+`g14d-mic-setup` builds the ELF and deletes the two xclbin files.
+
+Checks (2026-12-14):
+- `AIE_XCLBINUTIL=/nonexistent/xclbinutil g14d-mic-setup <model> <fresh dir>`: the 3 designs built in 142 s, same
+  keys as the installed ones (5a4a…, 0ea9…, 4dd3…), one hop on the NPU ok.
+- `mic-elf-parity` (g14d-npu example, both on g14d-xdna), 50 dispatches each with fresh inputs every run, every
+  buffer read back: 0 of 24.8 / 96.2 / 265.2 MB differ. 4dd3… carries state between dispatches and stays bit-exact,
+  so reloading the PDI each dispatch does not touch it.
+- `g14d-denoise` `tests/rt.rs` on the ELF cache: 0 late hops, Threaded output = offline NPU model (inf dB), NPU vs
+  f32 21.0 dB (the same as with the xclbin cache), released after 3 s idle and reopened in 11 ms.
+- `xdna-bench`, 3000 back-to-back / 1000 paced (8 ms) dispatches, two clean repetitions (the machine was noisy: CPU
+  per dispatch varied up to 2× between runs of the same binary):
+
+| design | mode | xclbin p50 / p99 µs | ELF p50 / p99 µs | CPU µs/dispatch xclbin | ELF |
+|---|---|---|---|---|---|
+| 5a4a… | back to back | 673–676 / 716–953 | 640–656 / 690–692 | 11.4–28.8 | 11.1–13.4 |
+| 5a4a… | paced | 692–724 / 833–1101 | 684–701 / 748–831 | 39.2–56.4 | 30.5–44.3 |
+| 0ea9… | back to back | 1553–1573 / 1657–1735 | 1551–1579 / 2336–2464 | 32.1–35.8 | 39.7–65.3 |
+| 0ea9… | paced | 1610–1704 / 2132–6862 | 1582–1628 / 1859–4018 | 88.4–118.3 | 57.7–79.4 |
+| 4dd3… | back to back | 2132–2168 / 2299–3154 | 2114–2149 / 2399–2617 | 84.7–114.7 | 76.2–89.6 |
+| 4dd3… | paced | 2183–2184 / 2598–2646 | 2167–2200 / 2419–3018 | 98.9–108.3 | 101.5–129.0 |
+
+  Same p50 (the ELF a few µs lower in 5 of 6 rows); the tails move both ways within the noise. RSS with the design
+  open: 68.7 / 70.3 / 73.5 MB (xclbin) against 68.9 / 70.4 / 73.7 MB (ELF).

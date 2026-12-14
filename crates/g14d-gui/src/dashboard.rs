@@ -574,6 +574,26 @@ impl App {
         ui::panel(c)
     }
 
+    /// One line for the Display tile: what the per-app colour switch does now.
+    fn colour_summary(&self) -> String {
+        match &self.colour {
+            None => "Colour per app: reading…".into(),
+            Some(Err(_)) => "Colour per app: not available".into(),
+            Some(Ok(s)) if !s.enabled => "Colour per app: off".into(),
+            Some(Ok(s)) if !s.connected => "Colour per app: compositor not reachable".into(),
+            Some(Ok(s)) if !s.active_rule.is_empty() => format!(
+                "Now {} for {}",
+                s.describe(&s.applied.0, &s.applied.1),
+                s.active_rule
+            ),
+            Some(Ok(s)) => match s.rules.len() {
+                0 => "Colour per app: no rules yet".into(),
+                1 => "Colour per app: 1 rule, as configured now".into(),
+                n => format!("Colour per app: {n} rules, as configured now"),
+            },
+        }
+    }
+
     fn display_tile(&self) -> Element<'_, Message> {
         let mut c = column![row![
             ui::label("Display"),
@@ -581,7 +601,7 @@ impl App {
             ui::link("Details ›", Message::Nav(Page::Display)),
         ]]
         .spacing(10);
-        c = c.push(ui::note("Colour per app: not yet"));
+        c = c.push(ui::note(self.colour_summary()));
         if let Some(o) = self.asus.as_ref().and_then(|a| a.attr("panel_overdrive")) {
             c = c.push(
                 toggler(o.value == 1)
@@ -608,7 +628,7 @@ impl App {
             (Some(a), Page::Gpu) => super::gpu(a),
             (Some(a), Page::Battery) => self.battery(a),
             (Some(a), Page::Lighting) => self.lighting(a),
-            (Some(a), Page::Display) => super::display(a),
+            (_, Page::Display) => self.display_page(),
             (Some(a), Page::General) => super::general(a),
             (None, _) => ui::card(ui::note("Reading asusd…")),
         };

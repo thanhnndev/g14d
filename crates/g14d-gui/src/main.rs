@@ -1,12 +1,14 @@
 //! g14d settings window: the one app for the G14. ASUS controls go through asusd's D-Bus API (asusctl's daemon,
 //! never reimplemented), speakers through the g14d daemon.
 //!
-//! Renderer: tiny-skia (software) only, so the window never loads a GPU driver and never wakes the NVIDIA GPU.
+//! Renderer: wgpu on the Radeon iGPU (Vulkan limited to its driver, so the NVIDIA GPU is never woken), tiny-skia
+//! (software) as the fallback. Measured 2026-12-14 with `G14D_GUI_BENCH_HZ=15` at 2840×1760: software 13–65 ms a
+//! frame in a scrolling dialog (the face page, the camera check), wgpu about 2 ms.
 //!
 //! Development aids (environment): `G14D_GUI_PAGE=<page name>` opens that page, `G14D_GUI_SCREENSHOT=<file.ppm>` saves
 //! the window as rendered once, 2 s after start (`G14D_GUI_SHOT_DELAY=<s>` for later), `G14D_GUI_DEMO=1` (or
 //! `name`, `enroll`, `check`, `keyring`, `keyring-lost`, `keyring-off`) shows sample microphone and face unlock state, `G14D_GUI_FACE_CHECK=1` starts a camera
-//! check against the real face service.
+//! check against the real face service, `G14D_GUI_BENCH_HZ=<n>` redraws n times a second (to measure a frame).
 
 use g14d_gui::dbus;
 mod dashboard;
@@ -31,6 +33,7 @@ use iced::widget::{
 use iced::{Element, Fill, Length, Size, Subscription, Task, Theme, time, window};
 
 fn main() -> iced::Result {
+    radeon_only();
     if is_popover() {
         return iced::application(App::new, App::update, App::view)
             .title("g14d")
@@ -73,6 +76,28 @@ fn main() -> iced::Result {
 }
 
 const SETTINGS_APP_ID: &str = "dev.thanhnn.g14d";
+
+/// The window draws on the GPU (wgpu): the software renderer repainted a scrolling dialog in 13–65 ms a frame at
+/// 2840×1760, too slow for the camera check. Vulkan is limited to the Radeon iGPU's driver so the window never loads
+/// the NVIDIA driver (which would wake the dGPU). Without that driver file wgpu falls back to the software renderer.
+fn radeon_only() {
+    const RADV: &str = "/usr/share/vulkan/icd.d/radeon_icd.json";
+    if std::env::var_os("VK_DRIVER_FILES").is_none()
+        && std::env::var_os("VK_ICD_FILENAMES").is_none()
+        && std::path::Path::new(RADV).exists()
+    {
+        // SAFETY: called first thing in main, before any thread exists.
+        unsafe {
+            std::env::set_var("VK_DRIVER_FILES", RADV);
+        }
+    }
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var("WGPU_BACKEND", "vulkan");
+        }
+    }
+}
 
 fn is_popover() -> bool {
     std::env::args().any(|a| a == "--popover")
@@ -390,6 +415,15 @@ impl App {
                 Subscription::none()
             };
             let live = Subscription::run(dashboard::updates);
+            // `G14D_GUI_BENCH_HZ=<n>`: redraw n times a second (to measure what one frame costs).
+            let bench = match std::env::var("G14D_GUI_BENCH_HZ")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                Some(hz) if hz > 0 => time::every(std::time::Duration::from_millis(1000 / hz))
+                    .map(|_| Message::FaceTick),
+                _ => Subscription::none(),
+            };
             let close = if self.dialog.is_some() {
                 iced::keyboard::listen().filter_map(|e| match e {
                     iced::keyboard::Event::KeyPressed {
@@ -401,7 +435,7 @@ impl App {
             } else {
                 Subscription::none()
             };
-            return Subscription::batch([shot, levels, job, tick, live, close]);
+            return Subscription::batch([shot, levels, job, tick, live, close, bench]);
         }
         // The popover goes away when focus leaves it or on Escape, like a menu.
         let unfocus = window::events()

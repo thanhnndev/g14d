@@ -196,7 +196,9 @@ impl App {
         let base = scrollable(screen).width(Fill).height(Fill);
         match self.dialog {
             None => base.into(),
-            Some(p) => stack![base, self.dialog_view(p)].into(),
+            // The dashboard is not drawn under a dialog: a see-through layer over it made the software renderer
+            // repaint the whole window every frame (about 40 ms at 2840×1760), and the camera check went jerky.
+            Some(p) => self.dialog_view(p),
         }
     }
 
@@ -641,7 +643,7 @@ impl App {
                 .width(Fill)
                 .height(Fill)
                 .style(|_| container::Style {
-                    background: Some(iced::Color::from_rgba8(4, 5, 7, 0.78).into()),
+                    background: Some(iced::Color::from_rgb8(8, 9, 11).into()),
                     ..container::Style::default()
                 }),
         )

@@ -370,6 +370,12 @@ Findings on this laptop:
   (Performance with fan curves and power limits, GPU, Battery, Lighting, Audio, Microphone, Face unlock, Display,
   General) open as dialogs over the dimmed screen; Esc or a click outside closes them. Per-app display rules wait for
   Phase 3.
+- ☑ Renderer, measured 2026-12-14 (`G14D_GUI_BENCH_HZ=15`, window 2840×1760, release build): tiny-skia repainted a
+  dialog that scrolls in 13–65 ms a frame (face page; the camera check came out jerky), the dashboard in 0.5 ms, a
+  see-through backdrop over the dashboard in about 44 ms. Now wgpu on the Radeon iGPU (`VK_DRIVER_FILES` limited to
+  `radeon_icd.json`, `WGPU_BACKEND=vulkan`, set by the app): about 2 ms a frame everywhere, camera check 2.6 ms; no
+  `nvidia` file descriptor or mapping in the process; 68 MB RSS (software: 59 MB); 0.5 % CPU with the window open and
+  idle. tiny-skia stays as the fallback. Dialogs draw on a solid backdrop, not over the dashboard.
 - ◐ Quick panel: Noctalia plugin `thanhnn/g14d` and an Umbriel popover (`g14d-shell`); the tray (`g14d-tray`) for
   desktops without Noctalia.
 

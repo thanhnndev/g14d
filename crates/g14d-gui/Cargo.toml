@@ -8,9 +8,11 @@ rust-version.workspace = true
 description = "g14d settings window: ASUS controls through asusd, audio through the g14d daemon"
 
 [dependencies]
-# Software renderer only (tiny-skia): no wgpu, Vulkan or GL, so the NVIDIA GPU is never touched.
+# Renderer: wgpu (Vulkan limited to the Radeon iGPU driver in main.rs, so the NVIDIA GPU is never touched), tiny-skia as fallback.
 # No `linux-theme-detection` (a D-Bus round trip at start; we use our own theme), no `web-colors`.
 iced = { version = "0.14", default-features = false, features = [
+    # wgpu on the Radeon iGPU first (see main.rs), tiny-skia as the fallback.
+    "wgpu",
     "tiny-skia",
     "canvas",
     # Raw RGBA frames only (the face preview): no decoders.

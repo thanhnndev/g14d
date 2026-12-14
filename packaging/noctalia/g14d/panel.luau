@@ -116,7 +116,7 @@ local function card(glyph, title, right, children, grow)
 	for _, c in ipairs(children) do
 		table.insert(body, c)
 	end
-	return ui.column({ fill = "surface_container", radius = 14, padding = 12, gap = 10, flexGrow = grow and 1 or 0 }, body)
+	return ui.column({ fill = "surface_container", radius = 12, padding = 8, gap = 6, flexGrow = grow and 1 or 0 }, body)
 end
 
 -- Device picker, volume slider with a mute button.
@@ -201,7 +201,7 @@ local function choices(options, selected, onPick, grow)
 			text = o.label,
 			glyph = o.glyph,
 			variant = on and "primary" or "ghost",
-			controlSize = "md",
+			controlSize = "sm",
 			-- Room in proportion to the text, so "Performance" is not cut while "Quiet" stays small.
 			flexGrow = #o.label + 6 + (o.glyph and 3 or 0),
 			onClick = function()
@@ -454,6 +454,7 @@ local function lighting(s)
 		local bright = (dragging and dragging.kind == "slash") and dragging.value or math.floor(raw * 100 / 255 + 0.5)
 		table.insert(children, ui.row({ gap = 10, align = "center" }, {
 			rowLabel("Slash"),
+			ui.spacer({}),
 			ui.toggle({
 				checked = on,
 				onChange = function(v)
@@ -475,7 +476,9 @@ local function lighting(s)
 					end
 				end,
 			}),
-			ui.glyph({ name = "sun-low", size = 14, color = "on_surface_variant" }),
+		}))
+		table.insert(children, ui.row({ gap = 10, align = "center" }, {
+			rowLabel("Brightness"),
 			ui.slider({
 				min = 0,
 				max = 100,
@@ -495,14 +498,14 @@ local function lighting(s)
 					end, { "slash-brightness", value })
 				end,
 			}),
-			ui.label({ text = "Interval", fontSize = 12, color = "on_surface_variant" }),
-			ui.row({ width = 200 }, {
-				choices(INTERVALS, s.slash_interval, function(value)
-					act(function(st)
-						st.slash_interval = value
-					end, { "slash-interval", value })
-				end),
-			}),
+		}))
+		table.insert(children, ui.row({ gap = 10, align = "center" }, {
+			rowLabel("Interval"),
+			choices(INTERVALS, s.slash_interval, function(value)
+				act(function(st)
+					st.slash_interval = value
+				end, { "slash-interval", value })
+			end, true),
 		}))
 	end
 	if #children == 0 then
@@ -519,17 +522,15 @@ function render()
 	elseif s.asusd_error then
 		table.insert(children, card("alert-triangle", "asusd", nil, { muted(s.asusd_error) }))
 	else
-		-- Power on the left, sound on the right; both columns end level, lighting runs underneath.
-		local left = { performance(s) }
+		-- One narrow column: power first, then sound, then lighting.
+		table.insert(children, performance(s))
 		local g = gpu(s)
 		if g then
-			table.insert(left, g)
+			table.insert(children, g)
 		end
-		table.insert(left, chargeLimit(s))
-		table.insert(children, ui.row({ gap = 10, align = "stretch" }, {
-			ui.column({ gap = 10, flexGrow = 1, minWidth = 0, align = "stretch" }, left),
-			ui.column({ gap = 10, flexGrow = 1, minWidth = 0, align = "stretch" }, { output(s), input(s) }),
-		}))
+		table.insert(children, chargeLimit(s))
+		table.insert(children, output(s))
+		table.insert(children, input(s))
 		local light = lighting(s)
 		if light then
 			table.insert(children, light)
@@ -538,7 +539,7 @@ function render()
 	if lastError then
 		table.insert(children, ui.label({ text = lastError, fontSize = 12, color = "error" }))
 	end
-	panel.render(ui.column({ padding = 6, gap = 10, align = "stretch" }, children))
+	panel.render(ui.column({ padding = 4, gap = 6, align = "stretch" }, children))
 end
 
 noctalia.state.watch("block", function(block)

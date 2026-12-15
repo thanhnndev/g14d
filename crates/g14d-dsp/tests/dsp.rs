@@ -177,7 +177,8 @@ fn limiter_fades_out_and_in_without_steps() {
 fn ladspa_descriptors_match_generated_presets() {
     let lev = unsafe { &*g14d_dsp::ladspa_descriptor(0) };
     let lim = unsafe { &*g14d_dsp::ladspa_descriptor(1) };
-    assert!(g14d_dsp::ladspa_descriptor(2).is_null());
+    let steer = unsafe { &*g14d_dsp::ladspa_descriptor(2) };
+    assert!(g14d_dsp::ladspa_descriptor(3).is_null());
     let label = |d: &ladspa::Descriptor| {
         unsafe { CStr::from_ptr(d.label) }
             .to_str()
@@ -212,6 +213,82 @@ fn ladspa_descriptors_match_generated_presets() {
     }
     assert!(names(lim).iter().any(|n| n == dsp::CEILING));
     assert!(names(lim).iter().any(|n| n == dsp::OUTPUT_LEVEL));
+    // Every control the graph sets exists, in the order the plugin reads them.
+    let chain = g14d_core::preset::SpeakerPreset::Dynamic.chain().unwrap();
+    let lev_controls: Vec<String> = g14d_core::filter_chain::leveler_controls(&chain.leveler)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(lev_names[4..], lev_controls[..]);
+    assert_eq!(label(steer), dsp::STEER_LABEL);
+    let steer_controls: Vec<String> = g14d_core::filter_chain::steer_controls(&chain.steer)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let steer_names = names(steer);
+    assert_eq!(steer_names[4..6], [dsp::DRY_L, dsp::DRY_R]);
+    assert_eq!(steer_names[6..], steer_controls[..]);
+}
+
+#[test]
+fn steer_folds_anti_phase_and_keeps_panned_sources() {
+    use g14d_core::preset::SteerParams;
+    use g14d_dsp::steer::Steer;
+    let p = SteerParams {
+        fold: 1.0,
+        fold_db: -4.0,
+        keep_panned: 1.0,
+        dry_above_hz: 0.0,
+    };
+    let n = (0.5 * FS) as usize;
+    let x = noise(n, 1);
+    let y = noise(n, 2);
+    let tail = |v: &[f32]| rms_db(&v[n / 2..]);
+    // "Widened" stand-in: anything different from the dry signal.
+    let widen = |a: &[f32], b: &[f32]| -> (Vec<f32>, Vec<f32>) {
+        (
+            a.iter().zip(b).map(|(a, b)| 2.0 * a - b).collect(),
+            a.iter().zip(b).map(|(a, b)| 2.0 * b - a).collect(),
+        )
+    };
+
+    // Anti-phase: in phase on both channels, `fold_db` below the input.
+    let r: Vec<f32> = x.iter().map(|v| -v).collect();
+    let (mut wl, mut wr) = widen(&x, &r);
+    Steer::new(FS).process(&p, &x, &r, &mut wl, &mut wr);
+    let diff: Vec<f32> = wl.iter().zip(&wr).map(|(a, b)| a - b).collect();
+    assert!(tail(&diff) < tail(&wl) - 40.0, "folded output is in phase");
+    assert!(
+        (tail(&wl) - tail(&x) + 4.0).abs() < 0.5,
+        "{} vs {}",
+        tail(&wl),
+        tail(&x)
+    );
+
+    // Left only: the right channel stays silent.
+    let z = vec![0.0f32; n];
+    let (mut wl, mut wr) = widen(&x, &z);
+    Steer::new(FS).process(&p, &x, &z, &mut wl, &mut wr);
+    assert!(
+        tail(&wr) < tail(&wl) - 60.0,
+        "right {} left {}",
+        tail(&wr),
+        tail(&wl)
+    );
+
+    // Uncorrelated, balanced: the widened signal passes untouched.
+    let (wl0, wr0) = widen(&x, &y);
+    let (mut wl, mut wr) = (wl0.clone(), wr0.clone());
+    Steer::new(FS).process(&p, &x, &y, &mut wl, &mut wr);
+    // After the detector settles (its first few ms read noise power from a handful of samples).
+    let from = (0.1 * FS) as usize;
+    let dev = wl[from..]
+        .iter()
+        .zip(&wl0[from..])
+        .chain(wr[from..].iter().zip(&wr0[from..]))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(dev < 1e-6, "uncorrelated input changed by {dev}");
 }
 
 #[test]

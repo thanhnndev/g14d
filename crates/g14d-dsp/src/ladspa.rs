@@ -17,6 +17,7 @@ pub const PORT_AUDIO: c_int = 0x8;
 pub const HINT_BOUNDED_BELOW: c_int = 0x1;
 pub const HINT_BOUNDED_ABOVE: c_int = 0x2;
 pub const HINT_DEFAULT_MIDDLE: c_int = 0xC0;
+pub const HINT_DEFAULT_MAXIMUM: c_int = 0x140;
 pub const HINT_DEFAULT_0: c_int = 0x200;
 pub const HINT_DEFAULT_1: c_int = 0x240;
 

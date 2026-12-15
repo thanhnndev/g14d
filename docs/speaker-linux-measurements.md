@@ -62,8 +62,10 @@ $B compare lin.json $D/dynamic/features.json             # every table below, pe
 `bench/speaker` is a Rust port of `dolby-capture/analyze2.py` (same blocks, windows, smoothing and `features.json`
 keys). Checked on the identity: the program analysed against itself gives 0.00 dB on every gain and the input
 correlations back. Differences from the Windows program: the noise realisations (another RNG) and the speech (two clips
-of the local FLEURS Vietnamese test set instead of `speech_raw.wav`, which is not in the repository); only statistics
-are compared, and the speech features are ratios (speech against noise shaped like that same speech).
+of the local FLEURS Vietnamese test set for this first run; eight clean VCTK clips, `p232_001`…`p232_010` from
+`bench/mic/data/vctk-demand`, resampled to 48 kHz, from the gap-closing run on, because the FLEURS files are gone;
+`speech_raw.wav` is not in the repository); only statistics are compared, and the speech features are ratios (speech
+against noise shaped like that same speech).
 
 Run for Dynamic, Game · Performance, Game · Balanced, Music · Balanced and Voice. Linux − Windows, dB:
 
@@ -130,6 +132,187 @@ which of them matter is for the listening test. Bugs found and fixed while measu
 every recording once the G14 Mic chain was linked to `alsa_input` (its check read a neighbouring link); recorders now
 have their own node names and only their own sources are checked.
 
+## Closing the gaps: leveler, loud highs, dialog (2026-12-15)
+
+What changed, what it was fitted to, and the replay before and after for all 19 presets.
+
+### How it was measured
+
+`g14d-bench-speaker sim <preset> program.raw out.raw` runs the chain offline: the EQ and widener from the same
+`filter_chain::controls` the graph gets, then the shipping `g14d_dsp` leveler and limiter. One replay takes 1.5 s
+instead of 3.5 min. Checked against PipeWire: the same program through `tools/verify/run.sh` gives identical numbers on
+every row (0.00 dB difference on Dynamic and Game · Performance before the change; after it, 0.00 dB on Game · Performance and within 0.4 dB on Voice, whose dialog shelf is recomputed at block-dependent moments).
+`fitall` fits the leveler to the Windows data; the objective is the mean over feature groups of each group's mean
+square: sweeps at 50 Hz–10 kHz and ten levels (60 points), the 1 kHz sweep row on its own, steady pink noise at ten
+levels, the level steps (low, high and the tail after the step down), speech / SSN / ducking, the correlated pink
+blocks (ρ = −1 left out, see the virtualizer below), the low tones. Sweep points are calibrated by `analyze`'s value
+minus the fit's own time-domain reading, both on the old chain.
+
+Speech for these runs: eight VCTK clips (the FLEURS clips of the first run are gone), so the "before" numbers here
+differ from the first table above by up to 0.5 dB on the speech rows.
+
+### Why the leveler gave quiet noise +22 dB on Game
+
+The Windows data separate three things the Linux leveler had folded into one 1 kHz sine curve:
+
+1. **Noise and sines are read differently.** On Game the Windows leveler gives steady pink noise at −40 dBFS RMS
+   +8 dB where its own 1 kHz sine curve (and the old Linux chain, which used it for everything) gives +22. Broadband
+   sound reads louder than a sine of the same power: a loudness sum over bands, not a power detector.
+2. **Gain moves slowly near its target and fast far from it.** In the steps Windows' gain sits for ~0.6 s and then
+   jumps 9 dB in 0.5 s; within a few dB it drifts over seconds. One attack and one release cannot do both.
+3. **Loud-level reduction depends on frequency** (the 10 kHz row). With the leveler off (`custom_virt0_lev0`) Windows'
+   sweeps still fall at loud levels, by frequency: Voice at −1 dBFS loses 11.7 dB at 1 kHz and 1.0 dB at 10 kHz, Dynamic
+   6.1 and 2.1 dB, Music 5.5 and 0.2 dB, and 300 Hz loses the most. Linux applied the 1 kHz reduction to everything.
+   It was not the limiter: the replay without the limiter gives the same 10 kHz numbers (Voice −7.3 / −7.0, Dynamic
+   −5.0 / −3.8, Music −2.7 / −3.7 dB at −3 / −1 dBFS, with and without it).
+
+Not the expander and not the maximum gain: the old curve's boost below −40 dBFS was right for sines.
+
+### What the leveler is now (`g14d_core::leveler`, `g14d_dsp::leveler`)
+
+- **Detector**: ten octave bands (31.5 Hz–16 kHz, RBJ bandpass, 10 ms power each), level
+  `(10/α)·log10 Σ (w_b·p_b)^α`, calibrated so a 1 kHz sine reads its own level. The band weights make the loud-level
+  reduction frequency dependent (a 10 kHz sine reads quieter than a 300 Hz one); α < 1 makes broadband sound read
+  louder than a sine. The level rises at once and falls with the detector release (0–0.67 s). Updated every 16
+  samples. With all weights 0 and α = 1 it is the old plain-power detector.
+- **Gain**: slow attack / release (0.5–3 s / 4–10 s) while within the slow range (3–7 dB) of the target, fast
+  (5–100 ms / 50 ms–0.8 s) beyond it, so a loud onset is still pulled down within a few ms.
+- **Curve**: the six points are fitted with the rest, so they are no longer the 1 kHz sine table.
+- **Dialog lift** (below), in the same plugin since it reuses the detector's bands.
+- All per preset in `g14d_core::leveler_fit` (19 rows, generated by `bench/speaker fitall`); new LADSPA ports
+  (`Fast attack s`, `Fast release s`, `Slow range dB`, `Weight <f> Hz dB`, `Loudness exponent`,
+  `Detector release s`, `Dialog lift dB`) written by `filter_chain::leveler_controls`, one list for the graph and for
+  the live `Props` update.
+
+### Dialog enhancer
+
+Windows lifts speech against speech-shaped noise with a rising curve (Custom, virtualizer and leveler off: +1.1 dB at
+1 kHz, +3.1 at 2 kHz, +4.8 at 4 kHz, +7.0 at 8 kHz, re 500 Hz) and does nothing to stationary noise. Linux had it in
+the static EQ, so speech and noise got the same.
+
+Built: a high shelf at 4 kHz, Q 0.4 (fits the Windows shape within 0.7 dB RMS from 500 Hz to 10 kHz), whose gain
+follows a speech detector: the voice band (the leveler detector's 500 Hz, 1 kHz and 2 kHz bands) against its 0.2 s mean;
+a dip of 4 dB below it then a rise of 2 dB above it is one onset; onsets per second over a 1.5 s leak; lift from 1.2 to
+full at 2.5 per second (speech has 3–5 syllables a second). On the replay the lift (Voice, 7 dB set) is fully on in
+speech (median 7.0 dB) and speech over the bed (6.85 dB), and 0.00 dB on every sweep, level step, pink block, SSN and
+low tone. Per-preset amount fitted to Windows' speech − SSN from 1 to 8 kHz: Voice 7.7 dB, Custom 6.8, Custom
+leveler off 7.2, virtualizer off 11.9, both off 10.3; 0 elsewhere (Game, Movie and Music show no lift on Windows).
+
+Dynamic's Windows lift is a 1–4 kHz bump (+1.1 to +1.6 dB) that falls again above 6 kHz; the shelf cannot follow it,
+the fit gives 0.3 dB, so Dynamic stays at 0 and keeps that 1.3–1.7 dB gap. A peaking shape per preset would close it.
+
+CPU (`tools/verify/perf.sh`, 20 s, same session; Off keeps the plain detector, so it is the baseline of PipeWire's
+own work): Off 1.36 / 1.45 % of one core at quantum 1024 / 256; Dynamic 1.54 / 2.63, Game · Performance 1.63 / 2.63,
+Voice (with the dialog lift) 1.54 / 2.36. So the band detector and the dialog stage add about 0.2 % of a core at the
+default quantum and about 1 % at 256; idle stays 0 (the filter is suspended), RSS 12.0–12.4 MB. The dialog stage
+itself is one shelf per channel and a few operations every 16 samples on bands the detector already has: no
+measurable difference between Voice and Dynamic.
+
+### Before → after, Linux − Windows (offline replay, identical to PipeWire)
+
+Columns: RMS over the ten levels for the sweep and pink rows, over the four step plateaus for steps; then values.
+
+| Preset | 1 kHz sweep −60…−1 dBFS, RMS | Pink noise, 10 levels, RMS | Steps, RMS | Step: pink −40 dBFS, W / L | Bed ducking W / L | Speech − SSN 2 / 4 kHz, W / L | 10 kHz at −3 / −1 dBFS |
+|---|---|---|---|---|---|---|---|
+| dynamic | 0.40 → 0.98 | 1.48 → 0.94 | 1.26 → 1.06 | +7.1 / +4.8 → +6.0 | -1.3 / -0.9 → -2.4 | +1.3/+1.4 / -0.3/-0.1 → -0.4/-0.3 | -5.0/-3.8 → -1.1/-0.9 |
+| game-performance | 1.33 → 1.56 | 3.18 → 2.38 | 8.54 → 3.41 | +8.1 / +21.8 → +14.6 | -2.4 / -8.8 → -3.4 | -1.0/-0.7 / -3.9/-1.8 → -0.4/+1.2 | -2.7/-1.1 → -1.1/+0.0 |
+| game | 1.03 → 1.94 | 2.20 → 1.91 | 6.80 → 3.11 | +10.1 / +22.1 → +16.3 | -4.2 / -8.5 → -4.3 | -2.3/-1.1 / -4.2/-1.1 → -2.8/-0.2 | -0.5/+1.4 → -0.3/+2.2 |
+| game-detailed | 1.02 → 1.80 | 2.40 → 1.95 | 7.11 → 3.09 | +9.4 / +21.7 → +15.4 | -3.8 / -8.3 → -4.1 | -1.7/-0.9 / -3.9/-1.2 → -1.9/+0.3 | -2.0/-1.6 → -1.1/+0.0 |
+| game-warm | 1.19 → 1.55 | 1.43 → 1.80 | 5.52 → 2.87 | +11.4 / +21.3 → +17.1 | -4.4 / -8.1 → -4.7 | -2.4/-1.1 / -3.7/-0.7 → -2.3/+0.8 | +0.3/+0.2 → +1.1/+0.1 |
+| game-ieq-off | 1.01 → 1.31 | 3.01 → 2.48 | 8.61 → 3.06 | +8.6 / +22.2 → +14.5 | -2.4 / -8.4 → -3.1 | -1.0/-0.7 / -3.7/-1.0 → -0.4/+1.5 | -2.8/-1.3 → -2.0/-0.7 |
+| movie | 1.21 → 1.76 | 2.28 → 3.20 | 7.75 → 4.24 | +11.0 / +24.0 → +19.4 | -4.7 / -9.9 → -5.4 | -1.8/-0.8 / -4.9/-1.4 → -2.1/+0.7 | +1.3/+1.3 → +0.3/+1.4 |
+| movie-detailed | 1.43 → 1.74 | 2.50 → 3.15 | 8.48 → 4.41 | +10.2 / +24.1 → +18.9 | -4.4 / -9.2 → -5.3 | -1.3/-0.5 / -4.6/-0.6 → -1.7/+0.6 | +0.8/+1.2 → -0.1/+1.2 |
+| movie-warm | 1.44 → 1.75 | 2.53 → 3.25 | 6.80 → 4.08 | +11.6 / +23.3 → +19.6 | -4.8 / -10.0 → -5.4 | -2.0/-0.8 / -4.4/-1.0 → -2.6/+1.0 | -0.7/+0.5 → -0.5/+1.2 |
+| movie-ieq-off | 1.19 → 2.00 | 2.64 → 4.06 | 10.21 → 4.55 | +8.8 / +24.7 → +17.5 | -3.0 / -10.1 → -4.4 | -0.2/-0.1 / -4.9/-2.2 → -1.3/+0.7 | +0.3/+2.1 → +1.6/+2.6 |
+| music | 0.15 → 1.28 | 1.89 → 0.94 | 2.70 → 0.79 | +4.9 / +2.2 → +4.2 | -2.3 / +0.1 → -1.4 | -0.1/+0.1 / -0.3/-0.1 → -0.4/-0.4 | -2.7/-3.7 → +0.5/-0.2 |
+| music-detailed | 0.16 → 1.03 | 1.62 → 0.81 | 2.42 → 0.80 | +4.0 / +1.6 → +3.2 | -2.3 / -0.2 → -1.6 | -0.1/+0.1 / -0.3/-0.1 → -0.6/-0.6 | -3.8/-4.7 → +0.3/-0.4 |
+| music-warm | 0.30 → 1.50 | 2.01 → 1.16 | 2.88 → 1.11 | +5.6 / +2.7 → +4.4 | -2.4 / +0.2 → -1.0 | -0.1/+0.1 / -0.3/-0.1 → -0.6/-0.6 | -3.0/-3.8 → +0.3/-0.1 |
+| music-ieq-off | 0.16 → 0.65 | 0.85 → 0.32 | 0.82 → 0.22 | +1.9 / +1.4 → +1.7 | +0.1 / -0.1 → +0.2 | +0.0/-0.0 / -0.2/-0.0 → -0.1/-0.2 | -5.1/-6.0 → -0.3/-0.7 |
+| voice | 0.44 → 0.76 | 1.16 → 0.63 | 1.32 → 0.55 | +0.6 / +3.0 → +1.0 | +1.3 / -0.3 → +2.2 | +2.1/+3.1 / -0.3/+0.1 → +2.7/+4.3 | -7.3/-7.0 → -1.9/-0.2 |
+| custom | 2.30 → 1.97 | 3.24 → 3.07 | 11.12 → 4.63 | +7.8 / +25.2 → +16.7 | -2.7 / -9.4 → -2.9 | +1.4/+2.5 / -4.8/-1.9 → +0.1/+2.8 | -1.7/-0.0 → -1.1/+0.2 |
+| custom-no-leveler | 0.29 → 0.80 | 1.40 → 0.85 | 0.54 → 0.19 | +6.0 / +5.4 → +6.2 | -1.1 / -1.6 → -0.4 | +3.0/+4.0 / -0.1/+0.1 → +2.3/+3.7 | -4.6/-3.1 → -1.4/-0.1 |
+| custom-no-virtualizer | 2.39 → 2.86 | 2.93 → 3.88 | 12.01 → 3.66 | +3.3 / +22.1 → +10.1 | -1.3 / -9.0 → -1.0 | +1.9/+3.7 / -4.5/-2.1 → +1.4/+4.3 | -0.3/+1.4 → +1.6/+1.7 |
+| custom-no-virtualizer-no-leveler | 0.31 → 0.73 | 1.37 → 0.53 | 1.27 → 0.33 | +1.0 / +3.3 → +1.0 | -0.1 / -0.7 → +1.0 | +3.1/+4.8 / +0.3/+0.4 → +2.7/+4.7 | -4.6/-3.3 → -2.2/-1.1 |
+
+
+- **Leveler on noise and steps, the biggest gap.** Game: steps 5.5–8.6 → 2.9–3.4 dB RMS, quiet pink noise at −40 dBFS
+  gets +14.5…+17.1 dB instead of +21.3…+22.2 (Windows +8.1…+11.4). Ducking of the bed under speech: −8.1…−8.8 →
+  −3.1…−4.7 dB (Windows −2.4…−4.4), within 1 dB on every Game preset. Movie and Custom with the leveler: steps
+  6.8–12.0 → 3.7–4.6; noise rows did not improve on Movie (2.3–2.6 → 3.2–4.1): the fit traded them for steps,
+  speech and sweeps. **Not within 1–2 dB yet** on Game, Movie and Custom: the low plateau of the −40 → −16 dBFS step (pink at
+  −40 dBFS RMS) still gets 6–9 dB more than on Windows.
+- **Dynamic, Music, Voice not worse where it matters**: noise, steps and 10 kHz better on all three (Music steps
+  2.70 → 0.79, noise 1.89 → 0.94); the 1 kHz sweep row moves from 0.15–0.44 to 0.76–1.28 dB RMS (still under 1.3 dB):
+  the price of one curve serving sines and noise. Low tones on Dynamic 0.47 → 1.07 dB RMS.
+- **10 kHz at loud levels**: Voice −7.3 / −7.0 → −1.9 / −0.2 dB, Dynamic −5.0 / −3.8 → −1.1 / −0.9, Music −2.7 / −3.7 →
+  +0.5 / −0.2; every preset within 2.6 dB.
+- **Dialog**: Voice +2.7 / +4.3 against Windows +2.1 / +3.1 (was −0.3 / +0.1); Custom variants within 0.7 dB at 4 kHz.
+
+### Virtualizer: anti-phase, hard-panned sources, highs
+
+First only to be documented; looked into after the owner asked why it was not researched. What the Windows data show
+(all 19 states, `corr_-1.0` against `corr_+1.0`, and the left-only sweep `ref_left`, R − L):
+
+| | Windows | Linux before |
+|---|---|---|
+| Anti-phase pink (ρ = −1), virtualizer on (10 states) | **in phase** (ρ +0.98…+1.00), 3.5–4.0 dB below in-phase input | anti-phase, 3.0–6.4 dB **above** in-phase (pure side, widened by up to +10 dB) |
+| Same, virtualizer off (Music, Voice, Custom virt off) | unchanged (ρ −1.00) | unchanged |
+| Left-only sweep, R − L at 100 / 300 / 1k / 3k Hz, Dynamic | −7.3 / −12.1 / −27.9 / −13.4 dB | −5.7 / −5.6 / −4.4 / −4.0 dB |
+| Same, Game / Movie / Custom (virtualizer on) | −6.2 / −6.2 / −3.6 / +2.7 dB: leaks like Linux | −5.8 / −5.6 / −4.6 / −4.1 dB |
+| Same at 6 / 8 / 10 kHz, virtualizer on | −70 / −56 / −57 dB | −14 / −25 / −27 dB |
+
+So Windows folds anti-phase content into phase in every virtualizer state (two speakers a few cm apart cancel
+anti-phase sound acoustically); keeps a panned source in its speaker only in Dynamic; and above 6 kHz, where its side
+gain is 0 dB, passes the stereo input through unchanged. The Linux side filters match that 0 dB in magnitude, not in
+phase, hence the leak there.
+
+Built: `g14d_steer` (LADSPA, `g14d_dsp::steer`), after the widener, fed with the widened signal and with the EQ's
+output (the widener's input). Detection from the dry channels, powers and cross power over 30 ms, every 16 samples;
+nothing is steered for the first 90 ms after a reset; amounts move over 20 ms and snap to exactly 0 or 1, so ordinary
+stereo passes bit-exact.
+
+- **Fold**: correlation from −0.7 to −0.95 crossfades to `(L − R)/2` on both channels at `FOLD_DB` −4.3 dB (Windows'
+  −3.7, less the leveler's extra gain on the quieter folded signal). Virtualizer presets only.
+- **Keep panned**: a level difference of 12 to 20 dB between the channels crossfades to the dry channels. Dynamic only.
+- **Dry above 7 kHz**: Linkwitz–Riley crossover, widened below, dry above. Virtualizer presets only. Tried 5, 7 and
+  9 kHz on Game · Performance: 5 kHz cuts the leak most (−25 / −44 / −56 dB at 6 / 8 / 10 kHz) but adds dry signal
+  where Windows still cuts the side (−9 dB near 4 kHz): side − mid for uncorrelated noise 0.62 → 1.30 dB RMS. 7 kHz:
+  −18 / −34 / −44 dB and 0.81 dB RMS.
+
+Replay after, Linux (Windows):
+
+| | Linux before | Linux after |
+|---|---|---|
+| Anti-phase, virtualizer presets: output ρ / level re in-phase | −1.00 / +3.0…+6.4 dB | +0.97…+0.99 / −2.9…−3.8 dB (W +0.98…+1.00 / −3.5…−4.0) |
+| Left-only, Dynamic, R − L at 100 Hz–10 kHz | −4.0 to −30.6 dB | −62 to −102 dB (W −7 to −71) |
+| Left-only, Game/Movie/Custom, at 6 / 8 / 10 kHz | −14 / −25 / −27 dB | −17…−19 / −29…−37 / −41…−59 dB (W −65…−74 / −50…−56 / −51…−57) |
+| Side − mid, uncorrelated pink, 100 Hz–10 kHz, vs W | 0.55–0.62 dB RMS | 0.75–0.87 dB RMS |
+| Every other row (sweeps, noise, steps, speech, tones) | | unchanged (≤ 0.1 dB) |
+
+Real PipeWire (`tools/verify/run.sh`, then the same analysis): Game · Performance identical to the simulator on every
+row; Dynamic within 0.4 dB (steps, block timing), steering rows identical (anti-phase ρ +0.97 at −2.9 dB, left-only
+−62…−102 dB).
+
+CPU (`perf.sh`, 20 s, % of one core while playing, quantum 1024 / 256), before → with steering: Off 1.36 / 1.45 →
+1.27 / 2.00, Dynamic 1.54 / 2.63 → 1.73 / 2.91, Game · Performance 1.63 / 2.63 → 1.82 / 3.00, Voice 1.54 / 2.36 →
+1.54 / 2.82. Off and Voice run no steering, so the run-to-run spread at 256 is about 0.5 %; the steering costs about
+0.2 % at 1024. Idle 0, RSS 12 MB.
+
+`tools/verify/verify.sh` (all 19 presets, real PipeWire): mono shape unchanged (0.26–0.91 dB RMS). Side − mid read
+11 dB off on every virtualizer preset at first: its side tones are pure anti-phase, which the steering now folds, as
+Windows folds anti-phase pink noise; the Windows side gain it compares with comes from uncorrelated pink noise. The
+linear run now switches fold and keep-panned off: 0.42 / 0.64 / 0.67 / 0.66 dB RMS on Dynamic / Game · Performance /
+Movie / Custom without leveler (main 0.37 / 0.52 / …; the rest is the dry band above 7 kHz); Music 0.02.
+
+**Level steps got worse on that check**: steady 1 kHz sines at −60…−1 dBFS against the Windows sine table, 0.13–0.25
+dB RMS on main, now 1.40–2.90 (max 2.5–5.2). The curve is now fitted to the whole replay (noise, sweeps at ten levels,
+steps, speech) rather than to the sine table; one curve cannot match both, because Windows reads noise and sines
+differently (above). In the replay the 1 kHz sweep row is 0.8–2.0 dB RMS.
+
+Left open: Dynamic is now more separated than Windows at 100–300 Hz (Windows lets −7 to −12 dB through there); Game,
+Movie and Custom still leak −4 to −6 dB below 3 kHz as on Windows, and Windows' +2.7 dB at 3 kHz (the right speaker
+louder than the left for a left-only source) is not copied.
+
 ## Kernel speaker fix (read only)
 
 `/proc/asound/card2/codec#0` (Realtek ALC285, subsystem 10431024), kernel 7.3.8-1-cachyos, and `amixer -c 2`:
@@ -153,7 +336,8 @@ because the output was muted.
 
 ## Files
 
-- `bench/speaker`: `gen`, `analyze`, `compare`, `lag`, `noise` (own Cargo workspace, `rustfft` and `serde_json` from the
-  local cache).
+- `bench/speaker`: `gen`, `analyze`, `compare`, `lag`, `noise`, `sim` (offline chain with the shipping crates), `fit` /
+  `fitall` (leveler fit; prints the rows of `g14d_core::leveler_fit`) (own Cargo workspace, `rustfft` and `serde_json`
+  from the local cache).
 - `tools/verify/perf.sh`: latency and CPU per preset and quantum.
 - `tools/speaker-presets.sh`: writes `presets/speaker/*.conf` (one per preset, `--check` compares).

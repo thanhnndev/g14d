@@ -9,7 +9,8 @@
 # - the recorder captures that null sink's monitor, and recording stops (file deleted) unless PipeWire shows it linked
 #   to exactly that monitor;
 # - everything this script created is removed on exit, also on error or Ctrl-C.
-# --linear sets every leveler gain to 0 dB, so only the linear part (EQ + widener) is measured.
+# --linear sets every leveler gain to 0 dB and the dialog lift to 0, and switches the steering fold and keep-panned
+# off (they would fold the side tones, which are anti-phase), so only the linear part (EQ + widener) is measured.
 # --switch switches the running filter to another preset that many seconds after playback starts, the way the daemon
 #   will: the click-free sequence of `g14 speaker switch` (fade out in the limiter, apply, fade in), no reload.
 # --switch-hard applies the new values in one Props update (`g14 speaker controls`), to compare.
@@ -66,7 +67,7 @@ mkdir -p "$WORK/pw/filter-chain.conf.d"
 cp /usr/share/pipewire/filter-chain.conf "$WORK/pw/"
 "$G14" speaker render "$PRESET" \
   | sed -e "s/$SPEAKER_SINK/$NULL/" -e 's/g14d\.speaker/g14d.verify/g' -e 's/"G14 Speakers"/"g14d verify"/' \
-  | if [ $LINEAR = 1 ]; then sed -E 's/("Gain at -?[0-9]+ dBFS") = -?[0-9.]+/\1 = 0.00/g'; else cat; fi \
+  | if [ $LINEAR = 1 ]; then sed -E 's/("Gain at -?[0-9]+ dBFS"|"Dialog lift dB"|"Fold"|"Keep panned") = -?[0-9.]+/\1 = 0.00/g'; else cat; fi \
   > "$WORK/pw/filter-chain.conf.d/g14d.conf"
 grep -q "$SPEAKER_SINK" "$WORK/pw/filter-chain.conf.d/g14d.conf" && { echo "config still targets the speakers" >&2; exit 1; }
 

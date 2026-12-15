@@ -10,6 +10,7 @@ pub mod filter_chain;
 pub mod fitted;
 pub mod json;
 pub mod leveler;
+pub mod leveler_fit;
 pub mod measured;
 pub mod preset;
 

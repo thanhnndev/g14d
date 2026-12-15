@@ -1,14 +1,16 @@
 //! LADSPA plugins for the parts of the speaker chain PipeWire's built-in filter-chain nodes cannot do:
-//! a stereo-linked volume leveler with the measured static curve, and a look-ahead peak limiter.
+//! steering after the widener (anti-phase fold, panned sources kept), a stereo-linked volume leveler with the fitted
+//! curve and speech-gated dialog shelf, and a look-ahead peak limiter.
 //!
 //! Labels and port names come from `g14d_core::filter_chain::dsp`, so generated presets and the plugin cannot drift.
 
 pub mod ladspa;
 pub mod leveler;
 pub mod limiter;
+pub mod steer;
 
 use g14d_core::filter_chain::dsp;
-use g14d_core::leveler::LevelerParams;
+use g14d_core::leveler::{DETECTOR_BANDS_HZ, LevelerParams};
 use g14d_core::measured::LEVELS_DBFS;
 use ladspa::{Data, Descriptor, Handle, Port};
 use std::ffi::CString;
@@ -19,14 +21,18 @@ use std::sync::OnceLock;
 /// LADSPA unique ids. Not registered with ladspa.org; chosen outside the 1–1000 test range.
 pub const LEVELER_ID: c_ulong = 7_140_601;
 pub const LIMITER_ID: c_ulong = 7_140_602;
+pub const STEER_ID: c_ulong = 7_140_603;
 
 const AUDIO_PORTS: usize = 4; // In L, In R, Out L, Out R
-const LEVELER_PORTS: usize = AUDIO_PORTS + LEVELS_DBFS.len() + 2; // gains, attack, release
+/// Leveler controls, in this order: gains, then the rest as `g14d_core::filter_chain::leveler_controls` lists them.
+const LEVELER_PORTS: usize = AUDIO_PORTS + LEVELS_DBFS.len() + 5 + DETECTOR_BANDS_HZ.len() + 3;
 const LIMITER_PORTS: usize = AUDIO_PORTS + 2; // ceiling, output level
+const STEER_PORTS: usize = AUDIO_PORTS + 2 + 4; // dry L, dry R; fold, fold level, keep panned, dry above
 
 enum Kind {
     Leveler(Box<leveler::Leveler>),
     Limiter(Box<limiter::Limiter>),
+    Steer(Box<steer::Steer>),
 }
 
 struct Instance {
@@ -120,7 +126,37 @@ fn leveler_descriptor() -> &'static Built {
         ));
         ports.push((
             dsp::RELEASE.into(),
+            Port::control("", 0.01, 20.0, ladspa::HINT_DEFAULT_MIDDLE),
+        ));
+        ports.push((
+            dsp::FAST_ATTACK.into(),
+            Port::control("", 0.001, 2.0, ladspa::HINT_DEFAULT_MIDDLE),
+        ));
+        ports.push((
+            dsp::FAST_RELEASE.into(),
             Port::control("", 0.01, 5.0, ladspa::HINT_DEFAULT_MIDDLE),
+        ));
+        ports.push((
+            dsp::SLOW_RANGE.into(),
+            Port::control("", 0.0, 100.0, ladspa::HINT_DEFAULT_MAXIMUM),
+        ));
+        for hz in DETECTOR_BANDS_HZ {
+            ports.push((
+                dsp::leveler_weight_port(hz),
+                Port::control("", -40.0, 20.0, ladspa::HINT_DEFAULT_0),
+            ));
+        }
+        ports.push((
+            dsp::ALPHA.into(),
+            Port::control("", 0.1, 4.0, ladspa::HINT_DEFAULT_1),
+        ));
+        ports.push((
+            dsp::DETECTOR_RELEASE.into(),
+            Port::control("", 0.0, 20.0, ladspa::HINT_DEFAULT_0),
+        ));
+        ports.push((
+            dsp::DIALOG.into(),
+            Port::control("", 0.0, 12.0, ladspa::HINT_DEFAULT_0),
         ));
         debug_assert_eq!(ports.len(), LEVELER_PORTS);
         build(
@@ -157,6 +193,42 @@ fn limiter_descriptor() -> &'static Built {
     })
 }
 
+fn steer_descriptor() -> &'static Built {
+    static D: OnceLock<Built> = OnceLock::new();
+    D.get_or_init(|| {
+        let mut ports: Vec<(String, Port)> = audio_ports()
+            .into_iter()
+            .map(|p| (p.name.to_string(), p))
+            .collect();
+        for name in [dsp::DRY_L, dsp::DRY_R] {
+            ports.push((name.into(), Port::audio(name, false)));
+        }
+        ports.push((
+            dsp::FOLD.into(),
+            Port::control("", 0.0, 1.0, ladspa::HINT_DEFAULT_0),
+        ));
+        ports.push((
+            dsp::FOLD_LEVEL.into(),
+            Port::control("", -20.0, 6.0, ladspa::HINT_DEFAULT_0),
+        ));
+        ports.push((
+            dsp::KEEP_PANNED.into(),
+            Port::control("", 0.0, 1.0, ladspa::HINT_DEFAULT_0),
+        ));
+        ports.push((
+            dsp::DRY_ABOVE.into(),
+            Port::control("", 0.0, 20_000.0, ladspa::HINT_DEFAULT_0),
+        ));
+        debug_assert_eq!(ports.len(), STEER_PORTS);
+        build(
+            STEER_ID,
+            dsp::STEER_LABEL,
+            "g14d widener steering (stereo)",
+            ports,
+        )
+    })
+}
+
 /// LADSPA entry point.
 ///
 /// # Safety
@@ -166,6 +238,7 @@ pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const Descriptor {
     match index {
         0 => &leveler_descriptor().desc,
         1 => &limiter_descriptor().desc,
+        2 => &steer_descriptor().desc,
         _ => ptr::null(),
     }
 }
@@ -183,6 +256,7 @@ unsafe extern "C" fn instantiate(desc: *const Descriptor, sample_rate: c_ulong) 
             Kind::Limiter(Box::new(limiter::Limiter::new(fs))),
             LIMITER_PORTS,
         ),
+        STEER_ID => (Kind::Steer(Box::new(steer::Steer::new(fs))), STEER_PORTS),
         _ => return ptr::null_mut(),
     };
     Box::into_raw(Box::new(Instance {
@@ -206,6 +280,7 @@ unsafe extern "C" fn activate(h: Handle) {
     match &mut inst.kind {
         Kind::Leveler(l) => l.reset(),
         Kind::Limiter(l) => l.reset(),
+        Kind::Steer(s) => s.reset(),
     }
 }
 
@@ -238,11 +313,18 @@ unsafe extern "C" fn run(h: Handle, n: c_ulong) {
             for (i, g) in gain_db.iter_mut().enumerate() {
                 *g = unsafe { control(p, AUDIO_PORTS + i, 0.0) };
             }
-            let params = LevelerParams {
-                gain_db,
-                attack_s: unsafe { control(p, AUDIO_PORTS + 6, 0.05) }.max(0.001),
-                release_s: unsafe { control(p, AUDIO_PORTS + 7, 0.5) }.max(0.01),
-            };
+            let c = |i: usize, d: f32| unsafe { control(p, AUDIO_PORTS + 6 + i, d) };
+            let mut params =
+                LevelerParams::plain(gain_db, c(0, 0.05).max(0.001), c(1, 0.5).max(0.01));
+            params.fast_attack_s = c(2, params.attack_s).max(0.001);
+            params.fast_release_s = c(3, params.release_s).max(0.01);
+            params.slow_range_db = c(4, 100.0).max(0.0);
+            for (k, w) in params.band_weight_db.iter_mut().enumerate() {
+                *w = c(5 + k, 0.0);
+            }
+            params.alpha = c(15, 1.0).clamp(0.1, 4.0);
+            params.detector_release_s = c(16, 0.0).max(0.0);
+            params.dialog_db = c(17, 0.0).clamp(0.0, 12.0);
             lev.process(&params, out_l, out_r);
         }
         Kind::Limiter(lim) => {
@@ -250,7 +332,32 @@ unsafe extern "C" fn run(h: Handle, n: c_ulong) {
             let level = unsafe { control(p, AUDIO_PORTS + 1, 1.0) };
             lim.process(ceiling, level, out_l, out_r);
         }
+        Kind::Steer(st) => {
+            if p[AUDIO_PORTS].is_null() || p[AUDIO_PORTS + 1].is_null() {
+                return;
+            }
+            // SAFETY: the dry inputs point to `n` samples, in buffers of their own (the EQ's outputs).
+            let (dry_l, dry_r) = unsafe {
+                (
+                    std::slice::from_raw_parts(p[AUDIO_PORTS], n),
+                    std::slice::from_raw_parts(p[AUDIO_PORTS + 1], n),
+                )
+            };
+            let c = |i: usize, d: f32| unsafe { control(p, AUDIO_PORTS + 2 + i, d) };
+            let params = g14d_core::preset::SteerParams {
+                fold: c(0, 0.0).clamp(0.0, 1.0),
+                fold_db: c(1, 0.0).clamp(-20.0, 6.0),
+                keep_panned: c(2, 0.0).clamp(0.0, 1.0),
+                // Below 0.45 of the sample rate, or off.
+                dry_above_hz: c(3, 0.0).clamp(0.0, 0.45 * fs_of(st)),
+            };
+            st.process(&params, dry_l, dry_r, out_l, out_r);
+        }
     }
+}
+
+fn fs_of(st: &steer::Steer) -> f32 {
+    st.sample_rate()
 }
 
 unsafe extern "C" fn cleanup(h: Handle) {

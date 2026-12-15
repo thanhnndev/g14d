@@ -18,7 +18,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn arg(a: &[String], k: &str) -> Option<String> {
-    a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned()
+    a.iter()
+        .position(|x| x == k)
+        .and_then(|i| a.get(i + 1))
+        .cloned()
 }
 
 fn main() {
@@ -63,11 +66,15 @@ fn main() {
 
     let raw = std::fs::read(&refp).expect("ref");
     let refs: Vec<Vec<f32>> = raw
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect::<Vec<_>>()
-        .chunks_exact(128)
-        .map(<[f32]>::to_vec)
+        .as_chunks::<128>()
+        .0
+        .iter()
+        .map(|c| c.to_vec())
         .collect();
     let out = arg(&a, "--out").unwrap_or_else(|| "liveness.csv".into());
     let new = !std::path::Path::new(&out).exists();

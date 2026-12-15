@@ -134,3 +134,66 @@ impl Features {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face(x: f32, y: f32, w: f32) -> Face {
+        Face {
+            x,
+            y,
+            w,
+            h: w * 1.2,
+            score: 0.9,
+            kps: [
+                (x + 0.3 * w, y + 0.4 * w),
+                (x + 0.7 * w, y + 0.4 * w),
+                (x + 0.5 * w, y + 0.6 * w),
+                (x + 0.35 * w, y + 0.85 * w),
+                (x + 0.65 * w, y + 0.85 * w),
+            ],
+        }
+    }
+
+    /// A lit frame with a bright textured disc, a black dark frame.
+    fn frames() -> (Vec<u8>, Vec<u8>) {
+        let mut lit = vec![10u8; W * H];
+        for y in 0..H {
+            for x in 0..W {
+                let (dx, dy) = (x as f32 - 320.0, y as f32 - 200.0);
+                if dx * dx + dy * dy < 110.0 * 110.0 {
+                    lit[y * W + x] = 90 + ((x * 7 + y * 13) % 40) as u8;
+                }
+            }
+        }
+        (lit, vec![0u8; W * H])
+    }
+
+    #[test]
+    fn lit_face_measures() {
+        let (lit, dark) = frames();
+        let f = Features::measure(&lit, &dark, &face(220.0, 100.0, 200.0)).unwrap();
+        assert!(f.diff > 60.0 && f.sdev > 6.0, "{f:?}");
+        assert!(f.ring < f.diff, "{f:?}");
+        assert!(f.sat == 0.0);
+        // a box off the frame says nothing
+        assert!(Features::measure(&lit, &dark, &face(700.0, 500.0, 50.0)).is_none());
+    }
+
+    /// Cost per pair on the CPU, for the docs (`cargo test -p g14d-face --release liveness -- --nocapture`).
+    #[test]
+    fn cost() {
+        let (lit, dark) = frames();
+        let f = face(220.0, 100.0, 200.0);
+        let n = 200;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(Features::measure(&lit, &dark, std::hint::black_box(&f)));
+        }
+        eprintln!(
+            "liveness::Features::measure, 200×240 face box: {:.1} µs per pair",
+            t.elapsed().as_secs_f64() * 1e6 / n as f64
+        );
+    }
+}

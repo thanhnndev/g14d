@@ -287,7 +287,11 @@ fn faillock_never_counts_face() {
         let s = Scratch::new();
         let fl = s.dir.join("faillock");
         std::fs::create_dir_all(&fl).unwrap();
-        let pw = if password_ok { "pam_permit.so" } else { "pam_deny.so" };
+        let pw = if password_ok {
+            "pam_permit.so"
+        } else {
+            "pam_deny.so"
+        };
         s.service(
             "g14test",
             &format!(
@@ -304,7 +308,10 @@ fn faillock_never_counts_face() {
         let fake = FakeService::start(&s.dir.join("user.sock"), Script::Reply(reply), WAIT);
         let run = authenticate(&s, "g14test", &user, None, 0);
         fake.join();
-        let what = format!("{:?} password_ok={password_ok}", String::from_utf8_lossy(reply));
+        let what = format!(
+            "{:?} password_ok={password_ok}",
+            String::from_utf8_lossy(reply)
+        );
         assert_eq!(run.code, want, "{what}");
         assert_eq!(tally(&fl, &user), want_tally, "{what}");
     }

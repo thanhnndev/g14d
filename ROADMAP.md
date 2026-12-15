@@ -199,10 +199,10 @@ and **Game + Performance**.
 
 ### To do
 
-- ◐ Check the kernel speaker fix (CS35L56 woofers on DAC1), read only on 7.3.8-1-cachyos: the bass speaker pin 0x17 is
+- ☑ Check the kernel speaker fix (CS35L56 woofers on DAC1), read only on 7.3.8-1-cachyos: the bass speaker pin 0x17 is
   on DAC 0x02 only (in-driver connection), so the remap is active; `AMP1 Speaker` / `AMP2 Speaker` 400/448 = 0.00 dB,
-  `Speaker` 0 dB, `Bass Speaker` on. Still to do: a short tone at safe volume to hear both woofers (needs the owner's
-  yes). Details in [docs/speaker-linux-measurements.md](docs/speaker-linux-measurements.md).
+  `Speaker` 0 dB, `Bass Speaker` on. Listened 2026-12-15 (owner's yes, G14 Speakers at
+  30 %, 100 / 200 Hz at −6 dBFS, left and right alone): both woofers play. Details in [docs/speaker-linux-measurements.md](docs/speaker-linux-measurements.md).
 - ◐ **Listen on the real speakers** (Dynamic and Game + Performance first) at safe volume: installed and running
   since 2026-12-12, owner listening. Checklist: A/B Off vs Dynamic (level-matched), bass at 30/50/70 %, 2–5 kHz
   harshness (`music`, `voice`), film dialogue vs explosions (pumping), quiet passages at 10–20 % (noise lifted by the

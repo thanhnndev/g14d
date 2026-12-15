@@ -8,7 +8,7 @@ pub mod leveler;
 pub mod limiter;
 
 use g14d_core::filter_chain::dsp;
-use g14d_core::leveler::LevelerParams;
+use g14d_core::leveler::{DETECTOR_BANDS_HZ, LevelerParams};
 use g14d_core::measured::LEVELS_DBFS;
 use ladspa::{Data, Descriptor, Handle, Port};
 use std::ffi::CString;
@@ -21,7 +21,8 @@ pub const LEVELER_ID: c_ulong = 7_140_601;
 pub const LIMITER_ID: c_ulong = 7_140_602;
 
 const AUDIO_PORTS: usize = 4; // In L, In R, Out L, Out R
-const LEVELER_PORTS: usize = AUDIO_PORTS + LEVELS_DBFS.len() + 2; // gains, attack, release
+/// Leveler controls, in this order: gains, then the rest as `g14d_core::filter_chain::leveler_controls` lists them.
+const LEVELER_PORTS: usize = AUDIO_PORTS + LEVELS_DBFS.len() + 5 + DETECTOR_BANDS_HZ.len() + 3;
 const LIMITER_PORTS: usize = AUDIO_PORTS + 2; // ceiling, output level
 
 enum Kind {
@@ -120,7 +121,37 @@ fn leveler_descriptor() -> &'static Built {
         ));
         ports.push((
             dsp::RELEASE.into(),
+            Port::control("", 0.01, 20.0, ladspa::HINT_DEFAULT_MIDDLE),
+        ));
+        ports.push((
+            dsp::FAST_ATTACK.into(),
+            Port::control("", 0.001, 2.0, ladspa::HINT_DEFAULT_MIDDLE),
+        ));
+        ports.push((
+            dsp::FAST_RELEASE.into(),
             Port::control("", 0.01, 5.0, ladspa::HINT_DEFAULT_MIDDLE),
+        ));
+        ports.push((
+            dsp::SLOW_RANGE.into(),
+            Port::control("", 0.0, 100.0, ladspa::HINT_DEFAULT_MAXIMUM),
+        ));
+        for hz in DETECTOR_BANDS_HZ {
+            ports.push((
+                dsp::leveler_weight_port(hz),
+                Port::control("", -40.0, 20.0, ladspa::HINT_DEFAULT_0),
+            ));
+        }
+        ports.push((
+            dsp::ALPHA.into(),
+            Port::control("", 0.1, 4.0, ladspa::HINT_DEFAULT_1),
+        ));
+        ports.push((
+            dsp::DETECTOR_RELEASE.into(),
+            Port::control("", 0.0, 20.0, ladspa::HINT_DEFAULT_0),
+        ));
+        ports.push((
+            dsp::DIALOG.into(),
+            Port::control("", 0.0, 12.0, ladspa::HINT_DEFAULT_0),
         ));
         debug_assert_eq!(ports.len(), LEVELER_PORTS);
         build(
@@ -238,11 +269,18 @@ unsafe extern "C" fn run(h: Handle, n: c_ulong) {
             for (i, g) in gain_db.iter_mut().enumerate() {
                 *g = unsafe { control(p, AUDIO_PORTS + i, 0.0) };
             }
-            let params = LevelerParams {
-                gain_db,
-                attack_s: unsafe { control(p, AUDIO_PORTS + 6, 0.05) }.max(0.001),
-                release_s: unsafe { control(p, AUDIO_PORTS + 7, 0.5) }.max(0.01),
-            };
+            let c = |i: usize, d: f32| unsafe { control(p, AUDIO_PORTS + 6 + i, d) };
+            let mut params =
+                LevelerParams::plain(gain_db, c(0, 0.05).max(0.001), c(1, 0.5).max(0.01));
+            params.fast_attack_s = c(2, params.attack_s).max(0.001);
+            params.fast_release_s = c(3, params.release_s).max(0.01);
+            params.slow_range_db = c(4, 100.0).max(0.0);
+            for (k, w) in params.band_weight_db.iter_mut().enumerate() {
+                *w = c(5 + k, 0.0);
+            }
+            params.alpha = c(15, 1.0).clamp(0.1, 4.0);
+            params.detector_release_s = c(16, 0.0).max(0.0);
+            params.dialog_db = c(17, 0.0).clamp(0.0, 12.0);
             lev.process(&params, out_l, out_r);
         }
         Kind::Limiter(lim) => {

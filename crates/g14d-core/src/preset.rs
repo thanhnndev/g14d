@@ -295,10 +295,16 @@ impl SpeakerChain {
         // The fit's flat preamp is not rendered: absolute level is the leveler's job, so only the EQ's 1 kHz gain is
         // compensated there.
         let eq_1k = cascade_db(&eq, 1000.0, SAMPLE_RATE) as f32;
-        let mut leveler = LevelerParams::from_measured(m);
-        for g in &mut leveler.gain_db {
-            *g -= eq_1k;
-        }
+        // The leveler fitted to the Windows replay where there is one; otherwise the measured 1 kHz curve.
+        let leveler = crate::leveler_fit::find(m.label)
+            .copied()
+            .unwrap_or_else(|| {
+                let mut l = LevelerParams::from_measured(m);
+                for g in &mut l.gain_db {
+                    *g -= eq_1k;
+                }
+                l
+            });
         Some(Self {
             label: m.label,
             eq,
@@ -318,11 +324,7 @@ impl SpeakerChain {
             label: "off",
             eq: Vec::new(),
             widener: None,
-            leveler: LevelerParams {
-                gain_db: [0.0; 6],
-                attack_s: crate::leveler::DEFAULT_ATTACK_S,
-                release_s: 0.5,
-            },
+            leveler: LevelerParams::plain([0.0; 6], crate::leveler::DEFAULT_ATTACK_S, 0.5),
             limiter_ceiling_dbfs: LIMITER_CEILING_DBFS,
         }
     }
@@ -459,18 +461,13 @@ mod tests {
     }
 
     #[test]
-    fn leveler_and_eq_reproduce_measured_1k_gain() {
-        // Mono 1 kHz: EQ (≈0 dB) + leveler must equal the measured gain at every level.
+    fn every_preset_uses_the_fitted_leveler() {
+        // The curve is fitted to the Windows replay (steady noise, steps, sweeps at six frequencies), so it no longer
+        // equals the 1 kHz sweep table; `docs/speaker-linux-measurements.md` has the replay against Windows.
         for p in SpeakerPreset::ALL {
             let Some(c) = p.chain() else { continue };
-            let m = p.measured().unwrap();
-            for (i, measured) in m.gain_db.iter().enumerate() {
-                let total = c.mono_db(1000.0) as f32 + c.leveler.gain_db[i];
-                assert!(
-                    (total - measured).abs() < 0.6,
-                    "{p:?} level {i}: {total} vs {measured}"
-                );
-            }
+            let label = p.measured().unwrap().label;
+            assert_eq!(Some(&c.leveler), crate::leveler_fit::find(label), "{label}");
         }
     }
 

@@ -143,8 +143,13 @@ have their own node names and only their own sources are checked.
 | `Master` / `PCM` | 87/87 (0 dB) / 255/255 (0 dB) |
 | `Auto-Mute Mode` | Disabled |
 
-So the routing fix is in the running kernel and both amp gains are at 0 dB. Whether both woofers actually sound cannot be
-read from the mixer: it needs a short tone on the speakers at a safe volume, which waits for the owner's yes.
+So the routing fix is in the running kernel and both amp gains are at 0 dB.
+
+Listening check, 2026-12-15, with the owner's yes, through "G14 Speakers" (Dynamic) at 30 %, nothing changed: tones at
+−6 dBFS, 200 Hz and 100 Hz on both channels, then 200 Hz left only and right only. **The owner heard all four, on both
+sides**: both woofers play. At −12 dBFS the 100 / 200 Hz tones were too quiet to hear next to a 1 kHz tone at the same
+level (small speakers have little output there); a first try at −48 dBFS straight to the hardware sink was inaudible
+because the output was muted.
 
 ## Files
 

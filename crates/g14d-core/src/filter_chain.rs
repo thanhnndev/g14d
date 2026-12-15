@@ -6,18 +6,19 @@
 //!
 //! ```text
 //! L ─► eq_l_0 … eq_l_9 ─┬─► mid  (½L + ½R) ───────────────────────────────┬─► out_l (M + S') ─┐
-//! R ─► eq_r_0 … eq_r_9 ─┴─► side (g·L − g·R) ─► ms_0 … ms_5 ─► (S') ──────┴─► out_r (M − S') ─┴─► leveler ─► limiter ─► vol_l/vol_r (sink volume)
+//! R ─► eq_r_0 … eq_r_9 ─┴─► side (g·L − g·R) ─► ms_0 … ms_5 ─► (S') ──────┴─► out_r (M − S') ─┴─► steer ─► leveler ─► limiter ─► vol_l/vol_r (sink volume)
 //! ```
 //!
 //! Every biquad slot is a `bq_raw` node, whose coefficients can change at runtime, so a slot can be a shelf in one
 //! preset and a peak in another. Unused slots hold identity coefficients. Without a virtualizer the side gain is ½, which
-//! makes `out_l = L` and `out_r = R`. Linear stages are PipeWire builtins; the leveler and limiter are the LADSPA plugins
-//! from `g14d-dsp`.
+//! makes `out_l = L` and `out_r = R`. Linear stages are PipeWire builtins; the steering (anti-phase fold, panned sources,
+//! dry above 7 kHz, fed with the EQ's output as well), the leveler and the limiter are the LADSPA plugins from
+//! `g14d-dsp`.
 
 use crate::biquad::{Band, Coeffs};
 use crate::leveler::{DETECTOR_BANDS_HZ, LevelerParams};
 use crate::measured::LEVELS_DBFS;
-use crate::preset::SpeakerChain;
+use crate::preset::{SpeakerChain, SteerParams};
 use std::fmt::Write as _;
 
 /// LADSPA plugin and port names shared with `g14d-dsp`. Changing one side without the other breaks presets.
@@ -26,6 +27,14 @@ pub mod dsp {
     pub const PLUGIN: &str = "libg14d_dsp";
     pub const LEVELER_LABEL: &str = "g14d_leveler";
     pub const LIMITER_LABEL: &str = "g14d_limiter";
+    pub const STEER_LABEL: &str = "g14d_steer";
+    /// Steering inputs: the widener's input (the EQ's output).
+    pub const DRY_L: &str = "Dry L";
+    pub const DRY_R: &str = "Dry R";
+    pub const FOLD: &str = "Fold";
+    pub const FOLD_LEVEL: &str = "Fold level dB";
+    pub const KEEP_PANNED: &str = "Keep panned";
+    pub const DRY_ABOVE: &str = "Dry above Hz";
     pub const IN_L: &str = "In L";
     pub const IN_R: &str = "In R";
     pub const OUT_L: &str = "Out L";
@@ -167,6 +176,16 @@ pub fn leveler_controls(lev: &LevelerParams) -> Vec<(String, f64)> {
     out
 }
 
+/// The steering plugin's controls, in port order after its audio ports.
+pub fn steer_controls(st: &SteerParams) -> Vec<(String, f64)> {
+    vec![
+        (dsp::FOLD.into(), f64::from(st.fold)),
+        (dsp::FOLD_LEVEL.into(), f64::from(st.fold_db)),
+        (dsp::KEEP_PANNED.into(), f64::from(st.keep_panned)),
+        (dsp::DRY_ABOVE.into(), f64::from(st.dry_above_hz)),
+    ]
+}
+
 /// Every control value of the graph for a chain at a graph rate: biquad coefficients, mixer gains, leveler and limiter.
 pub fn controls(chain: &SpeakerChain, sample_rate: f64) -> Vec<Control> {
     let mut out = Vec::new();
@@ -199,6 +218,9 @@ pub fn controls(chain: &SpeakerChain, sample_rate: f64) -> Vec<Control> {
         .enumerate()
     {
         biquad(&mut push, &ms_node(i), k);
+    }
+    for (name, value) in steer_controls(&chain.steer) {
+        push(format!("steer:{name}"), value);
     }
     for (name, value) in leveler_controls(&chain.leveler) {
         push(format!("leveler:{name}"), value);
@@ -338,6 +360,23 @@ pub fn render(chain: &SpeakerChain, target: &Target) -> String {
         links.push((side_out.clone(), port(node, "In 2")));
     }
 
+    // Steering after the widener (LADSPA, g14d-dsp): folds anti-phase input, lets panned sources bypass the widener.
+    let steer_c = steer_controls(&chain.steer)
+        .iter()
+        .map(|(n, v)| format!("{} = {}", q(n), *v as f32))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let _ = writeln!(
+        nodes,
+        "          {{ type = ladspa name = steer plugin = {p} label = {l} control = {{ {steer_c} }} }}",
+        p = q(dsp::PLUGIN),
+        l = q(dsp::STEER_LABEL),
+    );
+    links.push((port("out_l", "Out"), port("steer", dsp::IN_L)));
+    links.push((port("out_r", "Out"), port("steer", dsp::IN_R)));
+    links.push((pre[0].clone(), port("steer", dsp::DRY_L)));
+    links.push((pre[1].clone(), port("steer", dsp::DRY_R)));
+
     // Leveler and limiter (stereo-linked LADSPA plugins from g14d-dsp).
     let lev_controls = leveler_controls(&chain.leveler)
         .iter()
@@ -359,8 +398,8 @@ pub fn render(chain: &SpeakerChain, target: &Target) -> String {
         v = chain.limiter_ceiling_dbfs,
         o = q(dsp::OUTPUT_LEVEL),
     );
-    links.push((port("out_l", "Out"), port("leveler", dsp::IN_L)));
-    links.push((port("out_r", "Out"), port("leveler", dsp::IN_R)));
+    links.push((port("steer", dsp::OUT_L), port("leveler", dsp::IN_L)));
+    links.push((port("steer", dsp::OUT_R), port("leveler", dsp::IN_R)));
     links.push((port("leveler", dsp::OUT_L), port("limiter", dsp::IN_L)));
     links.push((port("leveler", dsp::OUT_R), port("limiter", dsp::IN_R)));
     // Volume after the limiter, as on Windows where the endpoint volume follows the APO: the sink's volume drives

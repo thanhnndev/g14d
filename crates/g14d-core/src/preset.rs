@@ -272,6 +272,39 @@ pub const SAMPLE_RATE: f64 = 48_000.0;
 /// Output ceiling of the peak limiter (measured output is capped at 0 dBFS).
 pub const LIMITER_CEILING_DBFS: f32 = -0.3;
 
+/// Steering after the widener (`g14d_dsp::steer`): amounts 0..1 and the folded level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SteerParams {
+    /// Fold anti-phase input into phase.
+    pub fold: f32,
+    /// Level of folded anti-phase input relative to in-phase input of the same level, dB.
+    pub fold_db: f32,
+    /// Let a source in one channel bypass the widener.
+    pub keep_panned: f32,
+    /// Above this frequency the output is the widener's input (Linkwitz–Riley crossover); 0 is off.
+    pub dry_above_hz: f32,
+}
+
+impl SteerParams {
+    pub const OFF: Self = Self {
+        fold: 0.0,
+        fold_db: 0.0,
+        keep_panned: 0.0,
+        dry_above_hz: 0.0,
+    };
+}
+
+/// Measured on Windows: with the virtualizer on, anti-phase pink noise comes out in phase (ρ +0.98…+1.00), 3.5–4.0 dB
+/// below in-phase pink noise of the same level (`corr_-1.0` against `corr_+1.0`, all ten states). Set 0.6 dB lower
+/// than that, because the leveler then gives the quieter folded signal a little more gain (replay: −3.3…−4.0 dB).
+pub const FOLD_DB: f32 = -4.3;
+
+/// Above this the widener's output is replaced by its input. Windows' side gain is 0 dB above 6 kHz and a hard-panned
+/// source stays in its speaker there (−56 to −73 dB in the other one); the fitted side filters match the magnitude but
+/// not the phase, which leaked −14 dB at 6 kHz. A lower crossover adds dry signal where Windows still cuts the side
+/// (−9 dB near 4 kHz): at 5 kHz side − mid for uncorrelated noise went from 0.62 to 1.30 dB RMS, at 7 kHz to 0.81.
+pub const DRY_ABOVE_HZ: f32 = 7000.0;
+
 /// Full speaker chain: EQ, widener, leveler, limiter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpeakerChain {
@@ -281,6 +314,7 @@ pub struct SpeakerChain {
     pub eq: Vec<Band>,
     pub widener: Option<Widener>,
     pub leveler: LevelerParams,
+    pub steer: SteerParams,
     pub limiter_ceiling_dbfs: f32,
 }
 
@@ -313,6 +347,18 @@ impl SpeakerChain {
                 bands: w.bands.to_vec(),
             }),
             leveler,
+            // Windows folds anti-phase in every state with the virtualizer on; only Dynamic keeps a source panned to
+            // one channel in its speaker (left-only sweep: −28 dB in the right speaker at 1 kHz, −3.6 dB in Game).
+            steer: if f.widener.is_some() {
+                SteerParams {
+                    fold: 1.0,
+                    fold_db: FOLD_DB,
+                    keep_panned: if m.label == "dynamic" { 1.0 } else { 0.0 },
+                    dry_above_hz: DRY_ABOVE_HZ,
+                }
+            } else {
+                SteerParams::OFF
+            },
             limiter_ceiling_dbfs: LIMITER_CEILING_DBFS,
         })
     }
@@ -325,6 +371,7 @@ impl SpeakerChain {
             eq: Vec::new(),
             widener: None,
             leveler: LevelerParams::plain([0.0; 6], crate::leveler::DEFAULT_ATTACK_S, 0.5),
+            steer: SteerParams::OFF,
             limiter_ceiling_dbfs: LIMITER_CEILING_DBFS,
         }
     }
@@ -458,6 +505,24 @@ mod tests {
         let w = SpeakerPreset::Dynamic.chain().unwrap().widener.unwrap();
         assert!(w.side_db(200.0, SAMPLE_RATE) > 8.0);
         assert!(w.side_db(10_000.0, SAMPLE_RATE).abs() < 1.5);
+    }
+
+    #[test]
+    fn steering_only_with_the_virtualizer() {
+        // Windows folds anti-phase only with the virtualizer on, and keeps hard-panned sources only in Dynamic.
+        for p in SpeakerPreset::ALL {
+            let Some(c) = p.chain() else { continue };
+            let s = c.steer;
+            assert_eq!(s.fold > 0.0, c.widener.is_some(), "{}", p.id());
+            assert_eq!(s.dry_above_hz > 0.0, c.widener.is_some(), "{}", p.id());
+            assert_eq!(
+                s.keep_panned > 0.0,
+                p == SpeakerPreset::Dynamic,
+                "{}",
+                p.id()
+            );
+        }
+        assert_eq!(SpeakerChain::flat().steer, SteerParams::OFF);
     }
 
     #[test]

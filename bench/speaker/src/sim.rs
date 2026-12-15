@@ -25,8 +25,33 @@ impl Bq {
     }
 }
 
-/// EQ and widener only (before the leveler), as two channels, with the preset's chain.
+/// EQ, widener and steering (everything before the leveler), as two channels, with the preset's chain.
+/// `G14_NOSTEER=1` leaves the steering out.
 pub fn linear(preset: &str, x: &[f32]) -> (Vec<f32>, Vec<f32>, g14d_core::preset::SpeakerChain) {
+    let (mut l, mut r, dl, dr, chain) = widened(preset, x);
+    let mut chain = chain;
+    if let Some(v) = std::env::var("G14_DRYHZ").ok().and_then(|v| v.parse().ok()) {
+        chain.steer.dry_above_hz = v;
+    }
+    if std::env::var("G14_NOSTEER").is_err() {
+        let mut st = g14d_dsp::steer::Steer::new(48_000.0);
+        st.process(&chain.steer, &dl, &dr, &mut l, &mut r);
+    }
+    (l, r, chain)
+}
+
+/// EQ and widener, and the EQ's output (the widener's input).
+#[allow(clippy::type_complexity)]
+fn widened(
+    preset: &str,
+    x: &[f32],
+) -> (
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    g14d_core::preset::SpeakerChain,
+) {
     let p = SpeakerPreset::from_id(preset).unwrap_or_else(|| panic!("unknown preset {preset}"));
     let chain = p.chain_or_flat();
     let c: HashMap<String, f64> = controls(&chain, 48_000.0)
@@ -50,15 +75,17 @@ pub fn linear(preset: &str, x: &[f32]) -> (Vec<f32>, Vec<f32>, g14d_core::preset
     let (g1, g2) = (c["side:Gain 1"], c["side:Gain 2"]);
     let n = x.len() / 2;
     let (mut l, mut r) = (vec![0f32; n], vec![0f32; n]);
+    let (mut dl, mut dr) = (vec![0f32; n], vec![0f32; n]);
     for i in 0..n {
         let a = el.iter_mut().fold(x[2 * i] as f64, |v, f| f.run(v));
         let b = er.iter_mut().fold(x[2 * i + 1] as f64, |v, f| f.run(v));
+        (dl[i], dr[i]) = (a as f32, b as f32);
         let mid = 0.5 * a + 0.5 * b;
         let side = ms.iter_mut().fold(g1 * a + g2 * b, |v, f| f.run(v));
         l[i] = (mid + side) as f32;
         r[i] = (mid - side) as f32;
     }
-    (l, r, chain)
+    (l, r, dl, dr, chain)
 }
 
 /// Process interleaved stereo `x` through `preset`; returns interleaved stereo.

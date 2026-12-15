@@ -233,6 +233,35 @@ and **Game + Performance**.
   hiss is lifted ~12 dB more); the speech-aware dialog lift (up to 3.7 dB at 4 kHz on Voice) is missing; Windows folds
   anti-phase content to in-phase and keeps a hard-panned source in its speaker (Dynamic crosstalk −28 dB vs −4.4 dB on
   Linux); at loud levels Windows keeps the highs (up to 7 dB more at 10 kHz). Listen for these first.
+- ☑ Close the biggest replay gaps (2026-12-15, offline replay with the shipping crates, identical to PipeWire; all 19
+  presets in [docs/speaker-linux-measurements.md](docs/speaker-linux-measurements.md)):
+  - Leveler: band-loudness detector (ten octave bands, weights and exponent per preset), slow / fast gain times,
+    curve refitted to Windows' sweeps at six frequencies, steady noise, steps and speech (`g14d_core::leveler_fit`,
+    `bench/speaker fitall`). The 10 kHz gap was the leveler's broadband loud-level gain, not the limiter.
+  - Dialog: speech-gated 4 kHz shelf in the leveler plugin (syllable-onset rate in the voice band); on for Voice and
+    Custom, 0 on sweeps, noise and tones. CPU while playing 1.5–1.6 % of a core at quantum 1024 (Off: 1.4), 2.4–2.6 % at 256 (Off: 1.5); idle 0.
+  - Virtualizer steering (`g14d_steer`, after the widener): anti-phase input folded into phase at −4.3 dB as on
+    Windows (ρ −1.00 → +0.98, level +3…+6 → −3…−4 dB re in-phase; W −3.5…−4.0), hard-panned sources kept in their
+    speaker in Dynamic (crosstalk −4 dB → below −60 dB; W −7…−28), dry above 7 kHz on virtualizer presets (crosstalk
+    at 10 kHz −27 → −41…−59 dB; W −57). Side − mid for uncorrelated noise 0.55–0.62 → 0.75–0.87 dB RMS. PipeWire matches the simulator
+    (≤ 0.4 dB); about +0.2 % of one core at quantum 1024. `verify.sh --linear` now switches the fold off (its side
+    tones are anti-phase): side − mid 0.42–0.67 dB RMS.
+  - Cost: `verify.sh` level steps (steady 1 kHz sines against the Windows sine table) 0.13–0.25 → 1.40–2.90 dB RMS,
+    since the curve now fits noise, sweeps and steps together.
+
+  | Linux − Windows | Dynamic | Game · Perf | Game · Bal | Movie · Bal | Music | Voice | Custom |
+  |---|---|---|---|---|---|---|---|
+  | 1 kHz sweep −60…−1 dBFS, RMS | 0.40 → 0.98 | 1.33 → 1.56 | 1.03 → 1.94 | 1.21 → 1.76 | 0.15 → 1.28 | 0.44 → 0.76 | 2.30 → 1.97 |
+  | Steady pink, 10 levels, RMS | 1.48 → 0.94 | 3.18 → 2.38 | 2.20 → 1.91 | 2.28 → 3.20 | 1.89 → 0.94 | 1.16 → 0.63 | 3.24 → 3.07 |
+  | Level steps, RMS | 1.26 → 1.06 | 8.54 → 3.41 | 6.80 → 3.11 | 7.75 → 4.24 | 2.70 → 0.79 | 1.32 → 0.55 | 11.12 → 4.63 |
+  | Pink −40 dBFS RMS, gain (W) | +4.8 → +6.0 (+7.1) | +21.8 → +14.6 (+8.1) | +22.1 → +16.3 (+10.1) | +24.0 → +19.4 (+11.0) | +2.2 → +4.2 (+4.9) | +3.0 → +1.0 (+0.6) | +25.2 → +16.7 (+7.8) |
+  | Bed ducking (W) | −0.9 → −2.4 (−1.3) | −8.8 → −3.4 (−2.4) | −8.5 → −4.3 (−4.2) | −9.9 → −5.4 (−4.7) | +0.1 → −1.4 (−2.3) | −0.3 → +2.2 (+1.3) | −9.4 → −2.9 (−2.7) |
+  | Speech − SSN at 4 kHz (W) | −0.1 → −0.3 (+1.4) | −1.8 → +1.2 (−0.7) | −1.1 → −0.2 (−1.1) | −1.4 → +0.7 (−0.8) | −0.1 → −0.4 (+0.1) | +0.1 → +4.3 (+3.1) | −1.9 → +2.8 (+2.5) |
+  | 10 kHz at −1 dBFS | −3.8 → −0.9 | −1.1 → +0.0 | +1.4 → +2.2 | +1.3 → +1.4 | −3.7 → −0.2 | −7.0 → −0.2 | −0.0 → +0.2 |
+
+  Still open: Game, Movie and Custom stay 3–4.6 dB RMS off on steps and Movie on steady noise (the low step plateau
+  gets 6–9 dB more than Windows); Dynamic's dialog bump (1.3–1.7 dB at 2–4 kHz) needs a peaking lift, not the shelf;
+  the 1 kHz sweep row of Music and Dynamic moved from 0.15–0.40 to about 1 dB RMS. Not yet heard on the speakers.
 - ◐ Install path: the daemon loads the chain itself (no file in `~/.config/pipewire`), `LADSPA_PATH` from
   `speaker.ladspa_path`. User-level install done by hand for listening; a package (`/usr/bin`, `/usr/lib/ladspa`,
   `/usr/lib/systemd/user`) is still to do. Default sink set once with `pactl set-default-sink g14d.speaker.input`

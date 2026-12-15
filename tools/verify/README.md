@@ -25,7 +25,9 @@ What each check compares:
 
 - **Mono shape**: mid tones relative to 1 kHz against the mono sweep (`tf.ref_both`), linear part only.
 - **Side − mid**: side tone level minus mid tone level against the pink-noise run (`corr.corr_+0.0`), linear part only.
-  With the leveler on this reads about 1.5 dB low, because a pure side tone leaves the widener 10 dB louder.
+  With the leveler on this reads about 1.5 dB low, because a pure side tone leaves the widener 10 dB louder. The linear
+  run switches the steering off: a side tone is anti-phase, which the virtualizer presets fold into phase as Windows
+  does (the Windows side gain comes from uncorrelated pink noise, which is not folded).
 - **Levels**: 1 kHz output gain per input level, full chain, against `g14 speaker measured <preset>`.
 
 Only the Python standard library and the PipeWire command-line tools are used.

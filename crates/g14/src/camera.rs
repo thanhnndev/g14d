@@ -8,6 +8,7 @@ pub const USAGE: &str = "
   g14 camera blur on|off|<0-100> background blur, or its strength in %
   g14 camera framing on|off      keep the head in the middle of the picture
   g14 camera light on|off|<0-100>  light on the person, or its strength in %
+  g14 camera mirror on|off       swap left and right, as in a mirror (apps get it so too)
   g14 camera private on|off      without the NPU: blur everything (on) or show the plain picture (off)
   g14 camera inputs              the webcams that can be the input
   g14 camera input <device>      use /dev/videoN; `-` for the built-in colour camera";
@@ -40,6 +41,10 @@ trait Camera {
     fn light_strength(&self) -> zbus::Result<f64>;
     #[zbus(property)]
     fn set_light_strength(&self, v: f64) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn mirror(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_mirror(&self, v: bool) -> zbus::Result<()>;
     #[zbus(property)]
     fn private(&self) -> zbus::Result<bool>;
     #[zbus(property)]
@@ -82,7 +87,10 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     // Parse before connecting, so a typo is a usage error even without the daemon.
     let mut value = None;
     match args {
-        ["status"] | ["inputs"] | ["input", _] | ["private" | "framing", "on" | "off"] => {}
+        ["status"]
+        | ["inputs"]
+        | ["input", _]
+        | ["private" | "framing" | "mirror", "on" | "off"] => {}
         ["blur" | "light", v] => value = Some(level(v).ok_or_else(usage)?),
         _ => return Err(usage()),
     }
@@ -111,6 +119,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
                     on_off(c.light().await?),
                     c.light_strength().await? * 100.0
                 );
+                println!("mirror   {}", on_off(c.mirror().await?));
                 println!("private  {}", on_off(c.private().await?));
                 let input = c.input_device().await?;
                 println!(
@@ -137,6 +146,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             }
             ["input", d] => c.set_input_device(if *d == "-" { "" } else { d }).await?,
             ["framing", v] => c.set_framing(*v == "on").await?,
+            ["mirror", v] => c.set_mirror(*v == "on").await?,
             ["private", v] => c.set_private(*v == "on").await?,
             ["light", _] => match value {
                 Some(Level::On(v)) => c.set_light(v).await?,

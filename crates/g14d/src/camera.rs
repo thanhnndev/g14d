@@ -34,6 +34,8 @@ pub struct Choice {
     /// Light the person, and how much (0–1).
     pub light: bool,
     pub light_strength: f64,
+    /// Swap left and right.
+    pub mirror: bool,
     /// `/dev/videoN` of the webcam; empty: the built-in colour camera.
     pub input: String,
 }
@@ -53,6 +55,7 @@ impl Choice {
             framing: on("camera.framing", false),
             light: on("camera.light", false),
             light_strength: part("camera.light_strength"),
+            mirror: on("camera.mirror", false),
             private: on("camera.private", false),
             input: m.get("camera.input_device").cloned().unwrap_or_default(),
         }
@@ -61,12 +64,13 @@ impl Choice {
     /// The child's settings, one per line.
     pub fn lines(&self) -> String {
         format!(
-            "blur={}\nstrength={}\nframing={}\nlight={}\nlight_strength={}\nfallback={}\ninput={}\n",
+            "blur={}\nstrength={}\nframing={}\nlight={}\nlight_strength={}\nmirror={}\nfallback={}\ninput={}\n",
             self.blur,
             self.strength,
             self.framing,
             self.light,
             self.light_strength,
+            self.mirror,
             if self.private { "blur" } else { "plain" },
             self.input
         )
@@ -316,6 +320,20 @@ impl CameraIface {
             .map_err(fdo::Error::Failed)
     }
 
+    /// Swap left and right, for the applications too.
+    #[zbus(property)]
+    fn mirror(&self) -> bool {
+        self.lock().choice.mirror
+    }
+
+    #[zbus(property)]
+    fn set_mirror(&self, v: bool) -> fdo::Result<()> {
+        let mut c = self.lock();
+        c.choice.mirror = v;
+        c.set("camera.mirror", &v.to_string())
+            .map_err(fdo::Error::Failed)
+    }
+
     /// When the NPU cannot find the person: blur everything (true) or show the plain picture (false).
     #[zbus(property)]
     fn private(&self) -> bool {
@@ -395,15 +413,15 @@ mod tests {
         let c = Choice::from_state(&BTreeMap::new());
         assert_eq!(
             c.lines(),
-            "blur=true\nstrength=0.5\nframing=false\nlight=false\nlight_strength=0.5\nfallback=plain\ninput=\n"
+            "blur=true\nstrength=0.5\nframing=false\nlight=false\nlight_strength=0.5\nmirror=false\nfallback=plain\ninput=\n"
         );
         let m = config::parse(
-            "camera.blur = false\ncamera.framing = true\ncamera.strength = 9\ncamera.private = true\ncamera.input_device = /dev/video4",
+            "camera.blur = false\ncamera.framing = true\ncamera.mirror = true\ncamera.strength = 9\ncamera.private = true\ncamera.input_device = /dev/video4",
         )
         .unwrap();
         assert_eq!(
             Choice::from_state(&m).lines(),
-            "blur=false\nstrength=1\nframing=true\nlight=false\nlight_strength=0.5\nfallback=blur\ninput=/dev/video4\n"
+            "blur=false\nstrength=1\nframing=true\nlight=false\nlight_strength=0.5\nmirror=true\nfallback=blur\ninput=/dev/video4\n"
         );
     }
 

@@ -110,6 +110,18 @@ fn main() {
         let e = |a: f32, r: f32, c: f32| q(a - r, c) >= 0.0 && q(a + r, c) <= 1.0;
         whole += (b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= 1280.0 && b.y + b.h <= 720.0) as usize;
         sizes.push(v.size);
+        if std::env::var_os("TRACE").is_some() {
+            println!(
+                "{i:4} face {fx:.2} {fy:.2} h {:.2} | head {:.2} {:.2} h {:.2} | view {:.2} {:.2} size {:.2}",
+                b.h / 720.0,
+                h.x,
+                h.y,
+                h.h,
+                v.x,
+                v.y,
+                v.size
+            );
+        }
         inside += (e(fx, b.w / 2560.0, v.x) && e(fy, b.h / 1440.0, v.y)) as usize;
     }
     let n = files.len() as f64;

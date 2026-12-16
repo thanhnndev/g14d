@@ -1,9 +1,72 @@
-# G14 Camera: camera effects on the NPU (Phase 8 research)
+# G14 Camera: camera effects on the NPU (Phase 8)
 
-Status 2026-12-16: research and design, no code yet. A virtual camera, "G14 Camera", with background blur, automatic
-framing and portrait light computed on the XDNA2 NPU. Windows Studio Effects is the comparison; its audio half is
+Status 2026-12-16: built. A virtual camera, "G14 Camera", with background blur, automatic framing and portrait light;
+the person is found on the XDNA2 NPU. Results are in section 0; sections 1 to 5 are the research and design that led
+there, corrected where the measurements said otherwise. Windows Studio Effects is the comparison; its audio half is
 already covered by "G14 Mic". Statements marked *measured* were run on this GA403WM; *source* means read in the
 linked code or docs; *to check* is neither yet.
+
+## 0. Results
+
+### Setup
+
+1. Model: `matting_landscape.onnx` of [Longpipe](https://huggingface.co/Longpipe/longpipe) (MIT, 3.6 MB) in
+   `~/.local/share/g14d/camera/models/longpipe/`.
+2. Device: copy `packaging/camera/modules-load.conf` to `/etc/modules-load.d/g14d-camera.conf` and
+   `packaging/camera/modprobe.conf` to `/etc/modprobe.d/g14d-camera.conf` (root), then `modprobe v4l2loopback`.
+3. NPU design: `g14d-camera --setup` once (needs the aiecc + Peano toolchain, like `g14d-mic-setup`).
+
+Then pick "G14 Camera" in the app. Effects: `g14 camera`, or the Camera tile in the settings window. Config file keys:
+`camera.enabled`, `camera.size` (`1280x720` or `1920x1080`), `camera.program`.
+
+### Measured (GA403WM, AC power, 720p out, recorded frames played at 30 fps unless noted)
+
+| | CPU (of one core) | added latency p50 / p99 | NPU per frame p50 | RSS (anonymous) |
+|---|---|---|---|---|
+| Nobody reads: webcam closed | 0 % (0 context switches in 5 s) | — | context closed | 5.8 MB (0.2), 8.6 MB (1.7) after use |
+| No effect | 11 % | 3.7 / 4.1 ms | — | 10 MB (4) |
+| Blur | 27 % | 11.3 / 13.8 ms | 2.6 ms | 91 MB (17) |
+| Blur, light | 31 % | 13.6 / 17.2 ms | 3.0 ms | 93 MB (18) |
+| Blur, framing, light, 1080p in | 32 % | 13.6 / 15.5 ms | 3.0 ms | 113 MB (39) |
+| Blur wanted, no NPU design: plain picture | 11 % | — | — | — |
+
+With the real webcam, all three effects and the live view: 30 fps, 0 lost, 15–19 ms added (p50), 47–49 ms from the
+exposure's time stamp to the output.
+
+All rows with a reader ran at 30.0 fps with 0 lost frames. Added latency is from the camera buffer to the loopback
+write. About 65 MB of the RSS is the open NPU context.
+
+- **The mic comes first.** 5 × 30 s recording from G14 Mic with the camera at 30 fps: **0 late hops**. Opening the mic
+  costs 2 late hops with the camera on and cost 3 without it, so that is not the camera's doing. One late hop showed
+  up in an earlier series while a full release build ran on all cores.
+- **Mask quality.** int8 on the NPU against fp32: IoU median 0.994, p10 0.987 (64 recorded frames). Against MODNet, an
+  independent model: Longpipe 0.962, its base tier 0.946, MediaPipe landscape 0.541.
+- **The network.** 42 steps in 18 stages (`g14d_npu::ops::cnn`), one dispatch of 2.5 ms p50, 2.8 ms p99, bit-exact
+  with the Rust reference on all 18 tensors it leaves in memory; 12,000 dispatches without a hang. The two outermost
+  parts stay fp32 on the CPU, 0.95 ms together.
+- **Blur** at 1/8 size, 1.8 ms. Only background pixels are mixed, so the person does not glow into it.
+- **Framing** reads the head from the person mask, so it needs no second network. Against YuNet on 112 recorded frames:
+  found in all of them, centre off by 0.2 % of the face width (median), p5 −10 %, p95 +7 %. Cost 0.01 ms plus 1.3 ms
+  to cut and scale. Zoom is at most 2×, and the webcam opens at 1080p so that there are pixels to cut from. The view
+  zooms in as far as centring needs, until the head fills 75 % of the height (the first version did not, and a person
+  close to the camera stayed off centre). On the same recording the face is at x 0.50 (p5 0.40, p95 0.64) and y 0.63 of
+  the view. A face low in the webcam's picture cannot be centred vertically without cutting it: tilt the screen back.
+- **Portrait light** lifts the face by 25 of 255 (median, strength 50 %) when its brightness is 84; background, black
+  and white do not change. 0.4 ms.
+- **Mirror** swaps left and right for the applications too (`g14 camera mirror on`); off by default.
+- **Without the NPU** the plain picture is shown, or everything is blurred (`g14 camera private on`). The first frames,
+  while the NPU opens (~0.2 s), are always blurred whole.
+- **60 fps is not possible**: the webcam's descriptors end at 30 fps in every mode.
+
+### Limits
+
+- One application at a time can read the device; the second one gets "busy". The live view in the settings window
+  does not count.
+- No PipeWire node appeared for the loopback device, so apps that only use the PipeWire camera portal do not see it.
+- Everyone in the picture counts as person; framing follows the highest head.
+- `--reconfig-teardown` made the 18-stage design hang at random (parts of up to 12 stages did not). The cause is not
+  known; the design is built without it.
+- Measured with one person in one room.
 
 ## 1. What Windows offers, and what to build
 
@@ -14,7 +77,7 @@ From Microsoft's [developer page](https://learn.microsoft.com/en-us/windows/ai/s
 |---|---|---|---|---|
 | Background blur, standard (Gaussian) | yes | person mask, blur, blend | yes: one small CNN on the NPU | **1** |
 | Background blur, portrait (bokeh-like) | yes (40+ TOPS) | same mask, disc-shaped blur, better edges | yes, same mask; a disc blur costs more than a Gaussian one, so it may want the iGPU | **1b** |
-| Automatic framing | yes | face box, smoothing, crop and scale | yes: YuNet already runs on our NPU in ~0.6 ms | **2** |
+| Automatic framing | yes | face box, smoothing, crop and scale | yes: the head is read from the person mask (section 0); YuNet was the first idea | **2** |
 | Portrait light | no: listed as Snapdragon only | face box or mask, a soft light on the luma | a simple version (mask + face-centred light) needs no new model; true relighting needs a normal / depth model | **3** |
 | Eye contact, standard | yes | eye landmarks, gaze redirection network | hard; no permissive, proven model found yet (not searched in depth) | last |
 | Eye contact, teleprompter | no: Snapdragon only | same | no | not planned |

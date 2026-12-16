@@ -657,9 +657,20 @@ impl App {
         };
         // Wide pages (face unlock) get the whole width; the others a comfortable column.
         let width = match p {
-            Page::FaceUnlock => Length::Fill,
+            Page::FaceUnlock | Page::Camera => Length::Fill,
             Page::Performance | Page::Microphone | Page::Lighting => Length::Fixed(860.0),
             _ => Length::Fixed(680.0),
+        };
+        // The camera page keeps its picture in place and scrolls its settings itself.
+        let body: Element<'_, Message> = if p == Page::Camera {
+            body
+        } else {
+            scrollable(container(body).padding(iced::Padding {
+                right: 16.0,
+                ..iced::Padding::ZERO
+            }))
+            .height(Length::Shrink)
+            .into()
         };
         let sheet = ui::plate(
             column![
@@ -669,11 +680,7 @@ impl App {
                     ui::secondary("Close", Message::CloseDialog),
                 ]
                 .align_y(iced::Center),
-                scrollable(container(body).padding(iced::Padding {
-                    right: 16.0,
-                    ..iced::Padding::ZERO
-                }))
-                .height(Length::Shrink),
+                body,
             ]
             .spacing(16),
             ui::BG,

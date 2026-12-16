@@ -1,7 +1,7 @@
 //! Camera page: the virtual webcam "G14 Camera", its effects and a live view of what applications get.
 
 use iced::widget::{
-    Column, column, container, image, pick_list, row, slider, space, text, toggler,
+    Column, column, container, image, pick_list, row, scrollable, slider, space, text, toggler,
 };
 use iced::{Element, Fill, Length, Subscription};
 
@@ -10,7 +10,8 @@ use crate::ui;
 use g14d_gui::camera::{self, CameraState, CameraWrite, Frame};
 use g14d_gui::dbus::Unavailable;
 
-const PICTURE: (f32, f32) = (640.0, 360.0);
+/// Height of the empty live view.
+const EMPTY: f32 = 340.0;
 
 /// The live view. The webcam is on only while this exists.
 #[derive(Debug, Default)]
@@ -80,8 +81,8 @@ impl App {
                 .spacing(10),
             );
         }
-        column![
-            self.camera_live(s),
+        // The picture stays in place; only the settings beside it scroll.
+        let settings = column![
             self.camera_effects(s),
             camera_status(s),
             ui::section(
@@ -96,6 +97,15 @@ impl App {
                 ]
                 .spacing(6),
             ),
+        ]
+        .spacing(12);
+        row![
+            container(self.camera_live(s)).width(Length::FillPortion(3)),
+            scrollable(container(settings).padding(iced::Padding {
+                right: 16.0,
+                ..iced::Padding::ZERO
+            }))
+            .width(Length::FillPortion(2)),
         ]
         .spacing(12)
         .into()
@@ -112,7 +122,7 @@ impl App {
         let words = |w: &'a str| -> Element<'a, Message> {
             container(ui::note(w))
                 .center_x(Fill)
-                .center_y(Length::Fixed(PICTURE.1))
+                .center_y(Length::Fixed(EMPTY))
                 .style(|_| container::Style {
                     background: Some(ui::BG.into()),
                     ..container::Style::default()
@@ -127,11 +137,9 @@ impl App {
             Some(l) => (
                 match (&l.picture, &l.error) {
                     (_, Some(e)) => words(e),
-                    (Some(p), None) => {
-                        container(image(p.clone()).width(PICTURE.0).height(PICTURE.1))
-                            .center_x(Fill)
-                            .into()
-                    }
+                    (Some(p), None) => container(image(p.clone()).width(Fill))
+                        .center_x(Fill)
+                        .into(),
                     (None, None) => words("Starting the webcam…"),
                 },
                 ui::secondary("Turn off", Message::CameraView(false)),
@@ -208,6 +216,12 @@ impl App {
         body = body
             .push(ui::note(
                 "Brightens you, not the room; the darker your face, the more.",
+            ))
+            .push(ui::rule());
+        body = body
+            .push(switch(s.mirror, "Mirror the picture", CameraWrite::Mirror))
+            .push(ui::note(
+                "Left and right swapped, for the others in the call too: text you hold up reads backwards.",
             ))
             .push(ui::rule());
         const BUILT_IN: &str = "Built-in camera";

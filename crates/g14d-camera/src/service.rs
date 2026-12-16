@@ -43,6 +43,8 @@ pub struct Settings {
     /// Keep the head in the middle of the picture.
     pub framing: bool,
     pub light: bool,
+    /// Swap left and right.
+    pub mirror: bool,
     /// 0..1
     pub light_strength: f32,
     /// The webcam; `None`: the first colour camera.
@@ -57,6 +59,7 @@ impl Default for Settings {
             fallback: Fallback::Plain,
             framing: false,
             light: false,
+            mirror: false,
             light_strength: 0.5,
             input: None,
         }
@@ -81,6 +84,7 @@ impl Settings {
             "strength" => self.strength = part(v)?,
             "framing" => self.framing = on(v)?,
             "light" => self.light = on(v)?,
+            "mirror" => self.mirror = on(v)?,
             "light_strength" => self.light_strength = part(v)?,
             "fallback" => {
                 self.fallback = match v {
@@ -310,6 +314,9 @@ impl Session {
         } else {
             blur::plain(f, &mut self.out);
         }
+        if s.mirror {
+            blur::mirror(&mut self.out, size);
+        }
     }
 }
 
@@ -517,6 +524,7 @@ mod tests {
         s.set("fallback=blur").unwrap();
         s.set("input=/dev/video4").unwrap();
         s.set("framing=true").unwrap();
+        s.set("mirror=true").unwrap();
         s.set("light_strength=0.25").unwrap();
         assert_eq!(
             s,
@@ -527,6 +535,7 @@ mod tests {
                 input: Some("/dev/video4".into()),
                 framing: true,
                 light: false,
+                mirror: true,
                 light_strength: 0.25,
             }
         );

@@ -40,6 +40,10 @@ trait Camera {
     #[zbus(property)]
     fn set_light_strength(&self, v: f64) -> zbus::Result<()>;
     #[zbus(property)]
+    fn mirror(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_mirror(&self, v: bool) -> zbus::Result<()>;
+    #[zbus(property)]
     fn private(&self) -> zbus::Result<bool>;
     #[zbus(property)]
     fn set_private(&self, v: bool) -> zbus::Result<()>;
@@ -66,6 +70,8 @@ pub struct CameraState {
     pub light: bool,
     /// 0–1.
     pub light_strength: f64,
+    /// Left and right swapped.
+    pub mirror: bool,
     /// Blur everything when the NPU cannot find the person.
     pub private: bool,
     /// Device path; empty: the built-in camera.
@@ -105,6 +111,7 @@ pub async fn load(conn: Connection) -> Result<CameraState, Unavailable> {
         framing: c.framing().await.map_err(f)?,
         light: c.light().await.map_err(f)?,
         light_strength: c.light_strength().await.map_err(f)?,
+        mirror: c.mirror().await.map_err(f)?,
         private: c.private().await.map_err(f)?,
         input_device: c.input_device().await.map_err(f)?,
         devices: c.input_devices().await.map_err(f)?,
@@ -123,6 +130,7 @@ pub enum CameraWrite {
     Framing(bool),
     Light(bool),
     LightStrength(f64),
+    Mirror(bool),
     Private(bool),
     InputDevice(String),
 }
@@ -135,6 +143,7 @@ pub async fn apply(conn: Connection, w: CameraWrite) -> Result<(), String> {
         CameraWrite::Framing(v) => c.set_framing(v).await,
         CameraWrite::Light(v) => c.set_light(v).await,
         CameraWrite::LightStrength(v) => c.set_light_strength(v.clamp(0.0, 1.0)).await,
+        CameraWrite::Mirror(v) => c.set_mirror(v).await,
         CameraWrite::Private(v) => c.set_private(v).await,
         CameraWrite::InputDevice(v) => c.set_input_device(&v).await,
     }
@@ -183,6 +192,7 @@ pub fn demo() -> CameraState {
         framing: true,
         light: true,
         light_strength: 0.5,
+        mirror: false,
         private: false,
         input_device: String::new(),
         devices: vec![("/dev/video0".into(), "ASUS FHD webcam".into())],

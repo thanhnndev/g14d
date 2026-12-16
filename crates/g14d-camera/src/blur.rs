@@ -208,6 +208,13 @@ pub fn plain(f: &Yuv, out: &mut [u8]) {
     }
 }
 
+/// Swap left and right of a w-wide 4:2:0 picture.
+pub fn mirror(out: &mut [u8], (w, h): (usize, usize)) {
+    let (y, uv) = out.split_at_mut(w * h);
+    y.chunks_mut(w).for_each(<[u8]>::reverse);
+    uv.chunks_mut(w / 2).for_each(<[u8]>::reverse);
+}
+
 /// Row `r` of a 4:2:0 chroma plane.
 fn chroma_row(f: &Yuv, x: &[u8], r: usize, out: &mut [u8]) {
     let w = f.cw;
@@ -344,6 +351,13 @@ mod tests {
         for k in w * h..w * h * 3 / 2 {
             assert!((a[k] as i32 - b[k] as i32).abs() <= 2);
         }
+    }
+
+    #[test]
+    fn mirrors_all_planes() {
+        let mut p: Vec<u8> = (0..12).collect();
+        mirror(&mut p, (4, 2));
+        assert_eq!(p, [3, 2, 1, 0, 7, 6, 5, 4, 9, 8, 11, 10]);
     }
 
     #[test]

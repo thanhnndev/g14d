@@ -201,7 +201,10 @@ impl Session {
     /// Bring the person mask up to date for this frame.
     fn segment(&mut self, p: &Paths) {
         if self.worker.is_none() && self.retry.is_none_or(|t| Instant::now() >= t) {
-            self.engine = "starting";
+            // After a failure the fallback stays until a mask arrives: no flicker at every new try.
+            if self.engine != "none" {
+                self.engine = "starting";
+            }
             match Worker::start(&p.model, &p.designs) {
                 Ok(w) => self.worker = Some(w),
                 Err(e) => return self.npu_failed(e),

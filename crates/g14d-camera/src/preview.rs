@@ -3,24 +3,65 @@
 //!
 //! Each picture: width and height (u32, little endian), then width · height RGBA pixels.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::time::Duration;
+
+/// A connected window. Pictures are written by a thread of their own: they are larger than a socket's buffer, and the
+/// video must not wait.
+struct Client {
+    stream: UnixStream,
+    pictures: SyncSender<Vec<u8>>,
+}
 
 #[derive(Default)]
 pub struct Preview {
     listener: Option<UnixListener>,
-    client: Option<UnixStream>,
-    /// The picture being sent, and how much of it is gone.
-    out: Vec<u8>,
-    sent: usize,
+    client: Option<Client>,
 }
 
 impl AsRawFd for Preview {
     /// −1 (ignored by poll) without a socket.
     fn as_raw_fd(&self) -> RawFd {
         self.listener.as_ref().map_or(-1, |l| l.as_raw_fd())
+    }
+}
+
+impl Client {
+    fn new(stream: UnixStream) -> io::Result<Client> {
+        stream.set_nonblocking(false)?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let mut out = stream.try_clone()?;
+        let (pictures, waiting) = sync_channel::<Vec<u8>>(1);
+        std::thread::Builder::new()
+            .name("preview".into())
+            .spawn(move || {
+                for p in waiting {
+                    if out.write_all(&p).is_err() {
+                        let _ = out.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                }
+            })?;
+        Ok(Client { stream, pictures })
+    }
+
+    /// Clients send nothing: anything but "no data yet" is a closed connection.
+    fn gone(&self) -> bool {
+        let mut b = 0u8;
+        // SAFETY: one byte into a local.
+        let n = unsafe {
+            libc::recv(
+                self.stream.as_raw_fd(),
+                (&raw mut b).cast(),
+                1,
+                libc::MSG_DONTWAIT,
+            )
+        };
+        n == 0 || n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock
     }
 }
 
@@ -34,58 +75,33 @@ impl Preview {
         l.set_nonblocking(true)?;
         Ok(Preview {
             listener: Some(l),
-            ..Default::default()
+            client: None,
         })
     }
 
     /// Take the waiting client; it replaces the one before.
     pub fn accept(&mut self) {
         if let Some(Ok((c, _))) = self.listener.as_ref().map(UnixListener::accept)
-            && c.set_nonblocking(true).is_ok()
+            && let Ok(c) = Client::new(c)
         {
             self.client = Some(c);
-            self.out.clear();
-            self.sent = 0;
         }
     }
 
     /// Is someone connected?
     pub fn watched(&mut self) -> bool {
-        let Some(c) = &mut self.client else {
-            return false;
-        };
-        // Clients send nothing: anything but "no data yet" is a closed connection.
-        let mut b = [0u8; 16];
-        let gone = match c.read(&mut b) {
-            Ok(n) => n == 0,
-            Err(e) => e.kind() != io::ErrorKind::WouldBlock,
-        };
-        if gone {
+        if self.client.as_ref().is_some_and(Client::gone) {
             self.client = None;
         }
-        !gone
+        self.client.is_some()
     }
 
-    /// Send a limited-range 4:2:0 picture, or drop it while the client is still busy with the one before.
-    pub fn show(&mut self, yuv: &[u8], (w, h): (usize, usize)) {
-        let Some(c) = &mut self.client else { return };
-        if self.sent == self.out.len() {
-            self.out.clear();
-            self.sent = 0;
-            rgba(yuv, (w, h), &mut self.out);
-        }
-        while self.sent < self.out.len() {
-            match c.write(&self.out[self.sent..]) {
-                Ok(0) => break,
-                Ok(n) => self.sent += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    if e.kind() != io::ErrorKind::WouldBlock {
-                        self.client = None;
-                    }
-                    break;
-                }
-            }
+    /// Send a limited-range 4:2:0 picture, or drop it while the client is still busy with the ones before.
+    pub fn show(&mut self, yuv: &[u8], size: (usize, usize)) {
+        if let Some(c) = &self.client {
+            let mut p = Vec::with_capacity(size.0 * size.1 + 8);
+            rgba(yuv, size, &mut p);
+            let _ = c.pictures.try_send(p);
         }
     }
 }
@@ -119,6 +135,7 @@ fn rgba(yuv: &[u8], (w, h): (usize, usize), out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn connects_sends_and_notices_the_end() {

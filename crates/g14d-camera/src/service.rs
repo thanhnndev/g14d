@@ -394,7 +394,7 @@ impl Status {
             .map_or(1.0, |t| t.elapsed().as_secs_f32())
             .max(0.001);
         let more = format!(
-            "fps={:.1}\nlost={}\nold_mask={}\nadded_ms_p50={:.1}\nadded_ms_p99={:.1}\ntotal_ms_p50={:.1}\nnpu_ms_p50={:.2}\nnpu_ms_p99={:.2}\n",
+            "fps={:.1}\nlost={}\nold_mask={}\nadded_ms_p50={:.1}\nadded_ms_p99={:.1}\ntotal_ms_p50={:.1}\nnpu_ms_p50={:.2}\nnpu_ms_p99={:.2}\nview={:.3},{:.3},{:.3}\n",
             t.frames as f32 / secs,
             t.lost,
             t.stale,
@@ -403,6 +403,9 @@ impl Status {
             quantile(&mut t.total, 50),
             quantile(&mut t.npu, 50),
             quantile(&mut t.npu, 99),
+            s.framer.view.x,
+            s.framer.view.y,
+            s.framer.view.size,
         );
         self.write(state, s.engine, &s.error, &more);
         s.stats = Stats {

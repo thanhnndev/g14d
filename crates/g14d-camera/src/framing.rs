@@ -69,25 +69,23 @@ pub const FULL: View = View {
     size: 1.0,
 };
 
-/// The head's share of the shown height, and how far down its centre sits.
-const HEAD: f32 = 0.30;
+/// The head's share of the shown height, how far down its centre sits, and the share it never exceeds.
+const HEAD: f32 = 0.45;
 const CENTRE: f32 = 0.45;
-const LARGEST: f32 = 0.50;
-/// Never show less than this much of the picture (1.5 times zoom).
+const LARGEST: f32 = 0.70;
+/// The view's size: at most 1.5 times zoom, and always some zoom, because the full picture has no room to move in.
 const CLOSEST: f32 = 0.67;
-/// Stiffness of the glide (about 2 s to arrive), and how long the head's position is averaged, in seconds.
-const GLIDE: f32 = 2.6;
-const CALM: f32 = 0.35;
+const WIDEST: f32 = 0.80;
+/// Stiffness of the glide (about 1.5 s to arrive), and how long the head's position is averaged, in seconds.
+const GLIDE: f32 = 3.4;
+const CALM: f32 = 0.25;
 
 impl View {
     fn on(h: Head) -> View {
-        // A head off the middle can only be centred by a view small enough to move there. Zooming in for that stops
-        // where the head fills `LARGEST` of the height: a wide view matters more than an exact centre.
-        let centred = 2.0 * h.x.min(1.0 - h.x);
+        // Only the head's size decides the zoom, not where it is: moving sideways pans and does not zoom.
         let size = (h.h / HEAD)
-            .min(centred)
-            .max(h.h / LARGEST)
-            .clamp(CLOSEST, 1.0);
+            .clamp(CLOSEST, WIDEST)
+            .max((h.h / LARGEST).min(1.0));
         let edge = size / 2.0;
         View {
             x: h.x.clamp(edge, 1.0 - edge),
@@ -167,19 +165,19 @@ impl Framer {
                     (t.x - a.x).abs().max((t.y - a.y).abs()) > place * a.size
                         || (t.size / a.size).ln().abs() > size
                 };
-                self.away = if off(g, 0.07, 0.18) {
+                self.away = if off(g, 0.05, 0.18) {
                     self.away + dt
                 } else {
                     0.0
                 };
-                self.aside = if off(g, 0.035, 0.1) {
+                self.aside = if off(g, 0.025, 0.1) {
                     self.aside + dt
                 } else {
                     0.0
                 };
                 // Once it moves it follows all the way, and rests when it has arrived.
                 self.following = self.away > 0.25
-                    || self.aside > 2.5
+                    || self.aside > 1.2
                     || self.following && off(self.view, 0.015, 0.04);
                 if self.following {
                     self.goal = t;
@@ -317,9 +315,17 @@ mod tests {
             h: 0.42,
         };
         let p = View::on(h).place(h);
-        assert!(p.x > 0.4 && p.h <= LARGEST + 0.01, "{p:?}");
+        assert!((p.x - 0.5).abs() < 0.06 && p.h <= LARGEST + 0.01, "{p:?}");
+        // The usual seat at a laptop, a head half as tall as the picture: there is room to follow it.
+        let at = |x| View::on(Head { x, h: 0.5, ..h });
+        assert!((at(0.42).place(Head { x: 0.42, ..h }).x - 0.5).abs() < 0.01);
+        assert!(at(0.58).x - at(0.42).x > 0.15 && at(0.58).size == at(0.42).size);
         // With room around it, it is centred.
-        let h = Head { h: 0.25, ..h };
+        let h = Head {
+            x: 0.4,
+            h: 0.25,
+            ..h
+        };
         assert!((View::on(h).place(h).x - 0.5).abs() < 0.01);
     }
 

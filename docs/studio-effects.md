@@ -54,13 +54,13 @@ write. About 65 MB of the RSS is the open NPU context.
 - **Framing** reads the head from the person mask, so it needs no second network. Against YuNet on 112 recorded frames:
   found in all of them, centre off by 0.2 % of the face width (median), p5 −10 %, p95 +7 %. Cost 0.01 ms plus 1.3 ms
   to cut and scale. The webcam opens at 1080p so that there are pixels to cut from.
-- **Framing is calm** (second version, after live use: the first zoomed too far and moved too hard). Zoom is at most
-  1.5×, the head fills at most half of the height, and zooming in only to reach the centre stops there. The head's
-  position is averaged over 0.35 s, the glide takes about 2 s, and small offsets are corrected only after 2.5 s. With
-  simulated heads (`examples/framing-motion.rs`), first → second version: someone who shifts seat: peak pan 0.57 → 0.20
-  picture widths/s, acceleration 5.0 → 0.94; sitting close and swaying: the view moves 86 → 5 % of the time; near the
-  edge: zoom 1.88 → 1.25×. The price: near the edge the head stays about 0.19 widths off centre (was 0.03), and
-  someone walking is followed with more delay.
+- **Framing is calm** (third version, after live use). The first zoomed up to 2× and moved hard; the second showed the
+  full picture for a head half as tall as it, the usual seat at a laptop, so it never moved. Now the head's size alone
+  sets the zoom, 1.25× to 1.5× (less only for a head over 56 % of the picture), so there is always room to pan and
+  moving sideways does not zoom. The glide takes about 1.5 s; small offsets are corrected after 1.2 s. With simulated
+  heads (`examples/framing-motion.rs`), first → third version: shifting seat: peak pan 0.57 → 0.28 picture widths/s,
+  acceleration 5.0 → 1.7; sitting close and swaying: the view moves 86 → 8 % of the time; near the edge: zoom 1.88 →
+  1.25×, but the head stays 0.19 widths off centre (was 0.03). `view=` in the camera's status shows centre and size.
 - **Portrait light** lifts the face by 25 of 255 (median, strength 50 %) when its brightness is 84; background, black
   and white do not change. 0.4 ms.
 - **Mirror** swaps left and right for the applications too (`g14 camera mirror on`); off by default.

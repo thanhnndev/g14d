@@ -5,7 +5,21 @@ use g14d_camera::framing::{FULL, Framer, Head};
 type Path = fn(f32) -> (f32, f32, f32);
 
 fn main() {
-    let cases: [(&str, Path); 5] = [
+    let cases: [(&str, Path); 7] = [
+        ("laptop seat, still", |t| {
+            (0.46 + 0.005 * (t * 1.9).sin(), 0.55, 0.5)
+        }),
+        ("laptop seat, shifts", |t| {
+            (
+                if ((t / 5.0) as usize).is_multiple_of(2) {
+                    0.42
+                } else {
+                    0.58
+                },
+                0.55,
+                0.5,
+            )
+        }),
         ("sits close, sways", |t| {
             (0.42 + 0.02 * (t * 1.9).sin(), 0.55, 0.45)
         }),

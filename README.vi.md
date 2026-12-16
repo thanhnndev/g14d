@@ -10,10 +10,11 @@ g14d làm những phần OEM mà Windows có **và asusctl không có**:
 |---|---|---|
 | Loa | Dựng lại đáp ứng loa Dolby Atmos đã đo (EQ, virtualizer, dialog enhancer, leveler, limiter) bằng PipeWire filter-chain, đủ 19 preset đã đo | Chạy được: kiểm tra offline đạt, đang chạy trên máy của tác giả, đang nghe thử |
 | Mic | Chống ồn thời gian thực trên NPU (DPDFNet2, chọn bằng benchmark), dự phòng CPU; nguồn "G14 Mic" | Chạy được trên máy của tác giả; chưa đánh giá bằng tai |
+| Camera | "G14 Camera", camera ảo có làm mờ nền, tự căn khung, ánh sáng chân dung và gương; tìm người trên NPU; webcam chỉ bật khi có app đang dùng | Chạy được trên máy tác giả (30 fps ở 720p); chưa thử Zoom, Discord và khi chạy pin; cần [cài thêm bằng tay](docs/studio-effects.md#setup) |
 | Mở khoá bằng khuôn mặt | Đăng nhập bằng camera IR cho greetd, màn hình khoá, sudo và polkit; nhận diện chạy trên NPU; mật khẩu vẫn là dự phòng | Chạy được cho tác giả, mỗi kiểu mặt một mẫu (có kính / không kính); gói root riêng `g14d-face` |
 | Màn hình | Profile màu theo app: đổi ICC factory của GameVisual và chế độ HDR khi app tương ứng được focus | Chạy được trên máy tác giả qua IPC của Umbriel (ICC cần tắt HDR; đổi HDR tối màn hình ~1,2 s); chưa so ICC với Windows bằng mắt |
 
-Trạng thái: **alpha, mới thử trên một máy.** Bản release mới nhất: [v0.1.0](https://github.com/thanhnndev/g14d/releases/tag/v0.1.0). Kế hoạch và thứ tự làm nằm trong [ROADMAP.md](ROADMAP.md).
+Trạng thái: **alpha, mới thử trên một máy.** Bản release mới nhất: [v0.2.0](https://github.com/thanhnndev/g14d/releases/tag/v0.2.0). Kế hoạch và thứ tự làm nằm trong [ROADMAP.md](ROADMAP.md).
 
 ## Ứng dụng
 

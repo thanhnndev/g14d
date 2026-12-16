@@ -11,10 +11,11 @@ It covers the OEM extras that kept this laptop on Windows **and that asusctl doe
 |---|---|---|
 | Speakers | Rebuilds the measured Dolby Atmos speaker response (EQ, virtualizer, dialog enhancer, leveler, limiter) as a PipeWire filter chain, 19 measured presets | Working: offline checks pass, running on the owner's laptop, listening test in progress |
 | Microphone | Real-time noise suppression on the NPU (DPDFNet2, chosen by benchmark), CPU fallback; "G14 Mic" source | Working on the owner's laptop; quality by ear not checked yet |
+| Camera | "G14 Camera", a virtual camera with background blur, automatic framing, portrait light and mirror; the person is found on the NPU; the webcam opens only while an app reads it | Working on the owner's laptop (30 fps at 720p); Zoom, Discord and battery not tested; needs a [manual setup](docs/studio-effects.md#setup) |
 | Face unlock | IR-camera face login for greetd, lock screen, sudo and polkit; detection and recognition on the NPU; password stays as fallback | Working for the owner, one face per look (glasses / no glasses); separate root package `g14d-face` |
 | Display | Per-app colour profiles: switch the factory GameVisual ICC and HDR mode when a matching app is focused | Working on the owner's laptop through Umbriel's IPC (ICC needs HDR off; an HDR switch blanks ~1.2 s); ICCs not yet compared with Windows by eye |
 
-Status: **alpha, tested on one laptop.** Latest release: [v0.1.0](https://github.com/thanhnndev/g14d/releases/tag/v0.1.0). The plan and its order are in [ROADMAP.md](ROADMAP.md).
+Status: **alpha, tested on one laptop.** Latest release: [v0.2.0](https://github.com/thanhnndev/g14d/releases/tag/v0.2.0). The plan and its order are in [ROADMAP.md](ROADMAP.md).
 
 ## The app
 
@@ -70,6 +71,7 @@ crates/
   g14d-denoise/  mic noise-suppression engines behind one trait (NPU, CPU)
   g14d-npu/      shared XDNA2 layer: NPU host, MLIR helpers, native aiecc + Peano toolchain, op library
   g14d-xdna/     NPU host straight on the amdxdna driver (ioctls, no XRT)
+  g14d-camera/   "G14 Camera": webcam, person mask on the NPU, blur, framing, light, v4l2loopback output
   g14d-face/     face unlock: g14d-faced service, YuNet + SFace on the NPU, setup
   pam-g14face/   PAM module that asks g14d-faced
 bench/           mic and NPU benchmarks: harness, method, results

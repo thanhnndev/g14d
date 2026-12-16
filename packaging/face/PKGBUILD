@@ -8,7 +8,7 @@
 # are full ELFs built by g14d-face-setup with aiecc + Peano (no xclbinutil). Without them the service uses the CPU.
 
 pkgname=g14d-face
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Face unlock for the ROG Zephyrus G14 (IR camera, NPU): service, PAM module, GNOME keyring tool'
 arch=('x86_64')

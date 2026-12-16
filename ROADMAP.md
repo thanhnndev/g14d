@@ -6,7 +6,7 @@ Legend: ☐ not started · ◐ in progress · ☑ done · ⚠ blocked
 
 ## Status at a glance
 
-Last reviewed 2026-12-15.
+Last reviewed 2026-12-16.
 
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
@@ -17,6 +17,7 @@ Last reviewed 2026-12-15.
 | Display | Umbriel 1.0 runtime limits measured (ICC ~40 ms only with HDR off, HDR switch blanks ~1.2 s); daemon follows focus over Umbriel's IPC and switches back (also after a crash); Display tile and dialog; `g14 display` CLI | Compare each ICC with Windows by eye; tune the 1000 ms hold with the owner | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, `g14 setup`; one-command install (`install.sh`, release bundle, `g14d-git` PKGBUILD); iced GUI: one-screen dashboard with dialogs, ROG look, drawn with wgpu on the Radeon iGPU (~2 ms a frame); tray and Noctalia plugin | Tray on a desktop without Noctalia; Noctalia from `/usr/share` untested | — |
 | Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI; **one face per look (glasses / no glasses, 2026-12-14): without glasses p50 0.61–0.67 → 0.84–0.92 with a no-glasses look added, with glasses 0.69–0.80 → 0.70–0.73 (template unchanged); one other person 0.37 and 0.39 against both looks (threshold 0.50)**; package 0.0.1-4 without XRT | Still untested: password at the greeter, lid resume, spoofs, false accepts with more people | False-accept data: other faces or a dataset download (ask first) |
+| Camera effects | Research and design: effects, output device, models, frame budget ([studio-effects.md](docs/studio-effects.md)) | Benchmark the segmentation models, then background blur end to end | The user's yes: model downloads, loading `v4l2loopback`, camera on |
 
 Installed for the owner with `./install.sh --build` (user level, `~/.local`): the `g14d` user service with "G14 Speakers"
 as the default sink and "G14 Mic" as the default source, the GUI and the Noctalia plugin. Face unlock is installed
@@ -644,6 +645,22 @@ Stage 2 — greeter + GNOME keyring (done 2026-12-13, measured at boot):
 - ☐ Test a password login (camera covered) also opens the keyring, and no faillock entry after a face login.
 - ☐ Enter is still needed: noctalia-greeter starts PAM only on submit. Starting PAM when the greeter shows needs an
   upstream change (MIT).
+
+## Phase 8 — G14 Camera: camera effects on the NPU
+
+Goal: a virtual camera "G14 Camera" with effects on the XDNA2 NPU; the real camera runs only while an app reads it.
+The mic keeps its deadline first. Design and sources: [docs/studio-effects.md](docs/studio-effects.md).
+
+- ☑ 8a. Research (2026-12-16): effects and order, `v4l2loopback` over a PipeWire node (Chrome 159 does not list the
+  node by default, measured), model shortlist, CPU budget (decode + composite prototype 5.8 ms at 720p, 10.5 ms at 1080p).
+- ☐ 8b. Segmentation: download (ask first), fp32 reference in Rust, benchmark Longpipe `small` and MediaPipe landscape,
+  int8, NPU design bit-exact against the reference.
+- ☐ 8c. Background blur end to end: crate `g14d-camera`, lazy capture, plain-image fallback; fps, latency, CPU, NPU time,
+  RSS, idle wakeups, mask quality, mic late hops.
+- ☐ 8d. D-Bus `Camera`, daemon lifecycle, saved state, `g14 camera`, GUI tile and dialog with live preview.
+- ☐ 8e. Automatic framing (YuNet on the NPU).
+- ☐ 8f. Portrait light.
+- ☐ 8g. Eye contact: research only, last.
 
 ## Housekeeping
 

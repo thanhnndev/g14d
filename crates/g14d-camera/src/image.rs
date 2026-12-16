@@ -2,22 +2,23 @@
 use crate::jpeg::Yuv;
 
 /// Area average of one plane down to w2 × h2 (each output pixel averages the input pixels whose centre it covers).
-fn shrink(p: &[u8], w: usize, h: usize, w2: usize, h2: usize, out: &mut [f32]) {
+pub(crate) fn shrink(p: &[u8], w: usize, h: usize, w2: usize, h2: usize, out: &mut [f32]) {
     let cut = |n: usize, n2: usize| -> Vec<usize> { (0..=n2).map(|i| i * n / n2).collect() };
     let (xs, ys) = (cut(w, w2), cut(h, h2));
-    let mut acc = vec![0u32; w2];
+    // Columns first: whole rows add up fast.
+    let mut acc = vec![0u16; w];
     for (y, row) in out.chunks_mut(w2).enumerate() {
         let (y0, y1) = (ys[y], ys[y + 1].max(ys[y] + 1));
         acc.fill(0);
         for line in p[y0 * w..y1 * w].chunks(w) {
-            for (x, a) in acc.iter_mut().enumerate() {
-                let (x0, x1) = (xs[x], xs[x + 1].max(xs[x] + 1));
-                *a += line[x0..x1].iter().map(|&v| v as u32).sum::<u32>();
+            for (a, v) in acc.iter_mut().zip(line) {
+                *a += *v as u16;
             }
         }
-        for (x, (o, &a)) in row.iter_mut().zip(&acc).enumerate() {
-            let n = (xs[x + 1].max(xs[x] + 1) - xs[x]) * (y1 - y0);
-            *o = a as f32 / n as f32;
+        for (x, o) in row.iter_mut().enumerate() {
+            let (x0, x1) = (xs[x], xs[x + 1].max(xs[x] + 1));
+            let a: u32 = acc[x0..x1].iter().map(|&v| v as u32).sum();
+            *o = a as f32 / ((x1 - x0) * (y1 - y0)) as f32;
         }
     }
 }

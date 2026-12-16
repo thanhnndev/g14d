@@ -12,9 +12,10 @@ use crate::light::Light;
 use crate::mask::Smooth;
 use crate::npu::Worker;
 use crate::preview::Preview;
+use crate::sched::realtime;
 use crate::segment::SIZE;
 use crate::source::Source;
-use crate::v4l2::{self, Loopback};
+use crate::v4l2::{self, Loopback, Opens};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
@@ -423,6 +424,7 @@ impl Status {
 pub fn run(p: &Paths, mut s: Settings) -> Result<(), String> {
     let text = |e: io::Error| format!("{}: {e}", p.output.display());
     let mut lb = Loopback::open(&p.output, p.size.0, p.size.1, FPS).map_err(text)?;
+    let mut opens = Opens::new(&p.output).map_err(text)?;
     let mut preview = Preview::new(p.preview.as_deref()).map_err(|e| format!("preview: {e}"))?;
     let status = Status {
         path: p.status.clone(),
@@ -440,17 +442,29 @@ pub fn run(p: &Paths, mut s: Settings) -> Result<(), String> {
             (None, true) => Some(retry.saturating_duration_since(Instant::now())),
             (None, false) => None,
         };
-        let [event, input, client] = poll(
+        let [event, input, client, opened] = poll(
             [
                 (lb.as_raw_fd(), libc::POLLPRI),
                 (0, libc::POLLIN),
                 (preview.as_raw_fd(), libc::POLLIN),
+                (opens.as_raw_fd(), libc::POLLIN),
             ],
             wait,
         )
         .map_err(|e| e.to_string())?;
         if event && let Some(r) = lb.reader(Some(Duration::ZERO)).map_err(text)? {
+            if r && !reader {
+                lb.black().map_err(text)?;
+            }
             reader = r;
+        }
+        if opened {
+            opens.clear();
+            // The driver hands a new reader the newest frame it has at once. Left from the last blanking, it would be
+            // minutes old, and a program that goes by time stamps fills the gap with black.
+            if !reader {
+                lb.blank().map_err(text)?;
+            }
         }
         if client {
             preview.accept();
@@ -468,6 +482,7 @@ pub fn run(p: &Paths, mut s: Settings) -> Result<(), String> {
         }
         if !(reader || preview.watched()) {
             if session.take().is_some() {
+                realtime(false);
                 lb.blank().map_err(text)?;
                 // SAFETY: no preconditions. Gives the frames' memory back while we sleep.
                 unsafe { libc::malloc_trim(0) };
@@ -482,6 +497,7 @@ pub fn run(p: &Paths, mut s: Settings) -> Result<(), String> {
             match Session::open(&s, p) {
                 Ok(n) => {
                     session = Some(n);
+                    realtime(true);
                     status.write("on", "off", "", "");
                 }
                 Err(e) => {
@@ -513,6 +529,7 @@ pub fn run(p: &Paths, mut s: Settings) -> Result<(), String> {
                 eprintln!("g14d-camera: webcam: {e}");
                 status.write("error", "off", &format!("webcam: {e}"), "");
                 session = None;
+                realtime(false);
                 lb.blank().map_err(text)?;
                 retry = Instant::now() + RETRY;
             }

@@ -1,9 +1,11 @@
 //! V4L2 over libc, two roles: [`Capture`] reads MJPG from the webcam, [`Loopback`] feeds the v4l2loopback device the
 //! applications read, and tells when one of them starts or stops reading (no polling: the driver queues an event).
 
+use std::ffi::CString;
 use std::fs::File;
-use std::io;
-use std::os::fd::AsRawFd;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -422,15 +424,73 @@ impl Loopback {
         Ok(())
     }
 
+    /// Show one black frame, stamped now.
+    pub fn black(&mut self) -> io::Result<()> {
+        let luma = self.size * 2 / 3;
+        self.write(|b| {
+            b[..luma].fill(16);
+            b[luma..].fill(128);
+        })
+    }
+
     /// Black in every buffer, so that the next reader never sees the last frames of the previous one.
     pub fn blank(&mut self) -> io::Result<()> {
-        let luma = self.size * 2 / 3;
         for _ in 0..self.s.bufs.len() {
-            self.write(|b| {
-                b[..luma].fill(16);
-                b[luma..].fill(128);
-            })?;
+            self.black()?;
         }
         Ok(())
+    }
+}
+
+/// Tells when somebody opens a file. Readable after an open; no polling.
+pub struct Opens(File);
+
+impl AsRawFd for Opens {
+    fn as_raw_fd(&self) -> i32 {
+        self.0.as_raw_fd()
+    }
+}
+
+impl Opens {
+    pub fn new(path: &Path) -> io::Result<Opens> {
+        // SAFETY: no preconditions; the descriptor is owned by the File from here on.
+        let f = unsafe {
+            let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            File::from_raw_fd(fd)
+        };
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: a valid descriptor and a C string.
+        if unsafe { libc::inotify_add_watch(f.as_raw_fd(), path.as_ptr(), libc::IN_OPEN) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Opens(f))
+    }
+
+    /// Forget the opens so far.
+    pub fn clear(&mut self) {
+        let mut b = [0u8; 4096];
+        while self.0.read(&mut b).is_ok_and(|n| n > 0) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_are_seen_once() {
+        let path = std::env::temp_dir().join(format!("g14d-opens-{}", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let mut o = Opens::new(&path).unwrap();
+        let seen = |o: &Opens| wait(o.as_raw_fd(), libc::POLLIN, Some(Duration::ZERO)).unwrap();
+        assert!(!seen(&o));
+        let _ = File::open(&path).unwrap();
+        assert!(seen(&o));
+        o.clear();
+        assert!(!seen(&o));
+        std::fs::remove_file(path).unwrap();
     }
 }

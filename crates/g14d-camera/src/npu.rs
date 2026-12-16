@@ -148,6 +148,7 @@ impl Worker {
                         return;
                     }
                 };
+                crate::sched::realtime(true);
                 for rgb in jobs_in {
                     let r = s.run(&rgb).map(|mask| Mask {
                         mask,

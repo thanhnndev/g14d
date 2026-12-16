@@ -40,6 +40,15 @@ write. About 65 MB of the RSS is the open NPU context.
 - **The mic comes first.** 5 × 30 s recording from G14 Mic with the camera at 30 fps: **0 late hops**. Opening the mic
   costs 2 late hops with the camera on and cost 3 without it, so that is not the camera's doing. One late hop showed
   up in an earlier series while a full release build ran on all cores.
+- **A busy machine** (2026-12-16, another program on 20 of 24 threads, 1080p frames replayed, all effects). The NPU
+  still took 3 ms; the CPU part waited for its turn. Normal priority: 16–21 fps, 52–62 ms added. Nice −10: 20–23 fps,
+  43–53 ms. Realtime: 30 fps, 0 lost, 21–25 ms. So the two threads that make a frame are realtime (RR 5, below all
+  audio) while the camera is on (`src/sched.rs`). This needs a realtime limit (`ulimit -r`); without one the camera
+  works as before.
+- **The first frame** (2026-12-16). v4l2loopback hands a new reader the newest frame it holds, which was the black one
+  from the last time the camera went off, with that time's stamp. Programs that go by time stamps filled the gap with
+  black (`ffmpeg -t 10` stopped after 1 s with one real picture). Now an inotify watch tells when the device is opened,
+  and the black frame is written anew; still no wake-ups while idle.
 - **Mask quality.** int8 on the NPU against fp32: IoU median 0.994, p10 0.987 (64 recorded frames). Against MODNet, an
   independent model: Longpipe 0.962, its base tier 0.946, MediaPipe landscape 0.541.
 - **A steady mask** (`src/mask.rs`, 0.65 ms, checked with `examples/mask-check.rs`). Where the picture does not change,

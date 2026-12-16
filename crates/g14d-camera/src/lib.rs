@@ -11,6 +11,7 @@ pub mod net;
 pub mod npu;
 pub mod onnx;
 pub mod preview;
+pub mod sched;
 pub mod segment;
 pub mod service;
 pub mod source;

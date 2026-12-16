@@ -14,6 +14,7 @@ linked code or docs; *to check* is neither yet.
    `~/.local/share/g14d/camera/models/longpipe/`.
 2. Device: copy `packaging/camera/modules-load.conf` to `/etc/modules-load.d/g14d-camera.conf` and
    `packaging/camera/modprobe.conf` to `/etc/modprobe.d/g14d-camera.conf` (root), then `modprobe v4l2loopback`.
+   The device is there after a reboot (checked 2026-12-16).
 3. NPU design: `g14d-camera --setup` once (needs the aiecc + Peano toolchain, like `g14d-mic-setup`).
 
 Then pick "G14 Camera" in the app. Effects: `g14 camera`, or the Camera tile in the settings window. Config file keys:

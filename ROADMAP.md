@@ -662,6 +662,8 @@ The mic keeps its deadline first. Design and sources: [docs/studio-effects.md](d
   seven small models up to December 2026 compared, Longpipe `small` kept ([table](docs/studio-effects.md#small-models-up-to-december-2026-measured)).
 - ☑ 8d. D-Bus `Camera`, child process of the daemon, saved state, `g14 camera`, GUI tile and page with live view.
 - ☑ 8e. Automatic framing from the person mask, no second network (head centre within 0.2 % of YuNet's, median).
+  Third look with the owner (2026-12-16, approved): the head keeps 38 % of the height near and far, eased like a camera
+  operator; on the webcam a person who moved back went from a share of 0.28 to 0.36–0.38 in a few seconds.
 - ☑ 8f. Portrait light from the same mask (0.4 ms).
 - ☐ 8g. Eye contact: research only, last.
 

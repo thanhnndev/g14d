@@ -73,6 +73,8 @@ write. About 65 MB of the RSS is the open NPU context.
 - `--reconfig-teardown` made the 18-stage design hang at random (parts of up to 12 stages did not). The cause is not
   known; the design is built without it.
 - Measured with one person in one room.
+- Not protected from a full CPU: with another program on ~19 cores (load 31) all three effects ran at 9.8 fps with 107 ms
+  added, against 30 fps and 14.7 ms on the same recording before. The process has normal priority.
 - At the edge of the webcam's picture a close, large head cannot be centred: there are no pixels beyond the edge.
 
 ## 1. What Windows offers, and what to build

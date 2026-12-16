@@ -70,19 +70,20 @@ pub const FULL: View = View {
 };
 
 /// The head's share of the shown height, and how far down its centre sits.
-const HEAD: f32 = 0.38;
+const HEAD: f32 = 0.30;
 const CENTRE: f32 = 0.45;
-const LARGEST: f32 = 0.75;
-/// Never show less than this much of the picture (two times zoom).
-const CLOSEST: f32 = 0.5;
+const LARGEST: f32 = 0.50;
+/// Never show less than this much of the picture (1.5 times zoom).
+const CLOSEST: f32 = 0.67;
+/// Stiffness of the glide (about 2 s to arrive), and how long the head's position is averaged, in seconds.
+const GLIDE: f32 = 2.6;
+const CALM: f32 = 0.35;
 
 impl View {
     fn on(h: Head) -> View {
-        // A head off the middle can only be centred by a view small enough to move there, also when it is already
-        // large; but it never fills more than `LARGEST` of the height.
-        let centred = (2.0 * h.x.min(1.0 - h.x))
-            .min(h.y / CENTRE)
-            .min((1.0 - h.y) / (1.0 - CENTRE));
+        // A head off the middle can only be centred by a view small enough to move there. Zooming in for that stops
+        // where the head fills `LARGEST` of the height: a wide view matters more than an exact centre.
+        let centred = 2.0 * h.x.min(1.0 - h.x);
         let size = (h.h / HEAD)
             .min(centred)
             .max(h.h / LARGEST)
@@ -111,8 +112,12 @@ pub struct Framer {
     pub view: View,
     speed: [f32; 3],
     goal: View,
+    /// The head, averaged over the last moments.
+    calm: Option<Head>,
     /// Seconds the head has been away from the goal, or missing.
     away: f32,
+    /// The same for a small offset, which may stay longer before it is corrected.
+    aside: f32,
     following: bool,
     lost: f32,
 }
@@ -123,7 +128,9 @@ impl Default for Framer {
             view: FULL,
             speed: [0.0; 3],
             goal: FULL,
+            calm: None,
             away: 0.0,
+            aside: 0.0,
             following: false,
             lost: 0.0,
         }
@@ -139,30 +146,48 @@ impl Framer {
                 self.lost += dt;
                 if self.lost > 2.0 {
                     self.goal = FULL;
+                    self.calm = None;
                 }
             }
             Some(h) => {
                 self.lost = 0.0;
-                let t = View::on(h);
+                let k = 1.0 - (-dt / CALM).exp();
+                let c = self.calm.get_or_insert(h);
+                for (a, b) in [
+                    (&mut c.x, h.x),
+                    (&mut c.y, h.y),
+                    (&mut c.w, h.w),
+                    (&mut c.h, h.h),
+                ] {
+                    *a += (b - *a) * k;
+                }
+                let t = View::on(*c);
                 let g = self.goal;
                 let off = |a: View, place: f32, size: f32| {
                     (t.x - a.x).abs().max((t.y - a.y).abs()) > place * a.size
                         || (t.size / a.size).ln().abs() > size
                 };
-                self.away = if off(g, 0.04, 0.14) {
+                self.away = if off(g, 0.07, 0.18) {
                     self.away + dt
                 } else {
                     0.0
                 };
+                self.aside = if off(g, 0.035, 0.1) {
+                    self.aside + dt
+                } else {
+                    0.0
+                };
                 // Once it moves it follows all the way, and rests when it has arrived.
-                self.following = self.away > 0.25 || self.following && off(self.view, 0.015, 0.04);
+                self.following = self.away > 0.25
+                    || self.aside > 2.5
+                    || self.following && off(self.view, 0.015, 0.04);
                 if self.following {
                     self.goal = t;
                 }
             }
         }
-        // Critically damped spring, about 0.9 s to arrive.
-        const W: f32 = 6.0;
+        // Critically damped spring.
+        const W: f32 = GLIDE;
         let v = [&mut self.view.x, &mut self.view.y, &mut self.view.size];
         let goal = [self.goal.x, self.goal.y, self.goal.size];
         for ((p, s), g) in v.into_iter().zip(&mut self.speed).zip(goal) {
@@ -260,7 +285,7 @@ mod tests {
             h: 0.25,
         };
         let (mut last, mut step) = (f.view, 0.0f32);
-        for _ in 0..120 {
+        for _ in 0..240 {
             let v = f.step(Some(h), true, 1.0 / 30.0);
             let e = v.size / 2.0;
             assert!(v.x - e > -1e-5 && v.x + e < 1.0 + 1e-5 && v.y + e < 1.0 + 1e-5);
@@ -284,7 +309,7 @@ mod tests {
 
     #[test]
     fn centres_a_large_head_too() {
-        // Close to the camera and off to the side: at full size there would be no room to move.
+        // Close to the camera and off to the side: the view moves towards it without growing the head too much.
         let h = Head {
             x: 0.36,
             y: 0.55,
@@ -292,11 +317,10 @@ mod tests {
             h: 0.42,
         };
         let p = View::on(h).place(h);
-        assert!(
-            (p.x - 0.5).abs() < 0.01 && (p.y - CENTRE).abs() < 0.01,
-            "{p:?}"
-        );
-        assert!(p.h <= LARGEST + 0.01);
+        assert!(p.x > 0.4 && p.h <= LARGEST + 0.01, "{p:?}");
+        // With room around it, it is centred.
+        let h = Head { h: 0.25, ..h };
+        assert!((View::on(h).place(h).x - 0.5).abs() < 0.01);
     }
 
     #[test]

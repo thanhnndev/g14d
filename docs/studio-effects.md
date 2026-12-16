@@ -53,10 +53,14 @@ write. About 65 MB of the RSS is the open NPU context.
 - **Blur** at 1/8 size, 1.8 ms. Only background pixels are mixed, so the person does not glow into it.
 - **Framing** reads the head from the person mask, so it needs no second network. Against YuNet on 112 recorded frames:
   found in all of them, centre off by 0.2 % of the face width (median), p5 −10 %, p95 +7 %. Cost 0.01 ms plus 1.3 ms
-  to cut and scale. Zoom is at most 2×, and the webcam opens at 1080p so that there are pixels to cut from. The view
-  zooms in as far as centring needs, until the head fills 75 % of the height (the first version did not, and a person
-  close to the camera stayed off centre). On the same recording the face is at x 0.50 (p5 0.40, p95 0.64) and y 0.63 of
-  the view. A face low in the webcam's picture cannot be centred vertically without cutting it: tilt the screen back.
+  to cut and scale. The webcam opens at 1080p so that there are pixels to cut from.
+- **Framing is calm** (second version, after live use: the first zoomed too far and moved too hard). Zoom is at most
+  1.5×, the head fills at most half of the height, and zooming in only to reach the centre stops there. The head's
+  position is averaged over 0.35 s, the glide takes about 2 s, and small offsets are corrected only after 2.5 s. With
+  simulated heads (`examples/framing-motion.rs`), first → second version: someone who shifts seat: peak pan 0.57 → 0.20
+  picture widths/s, acceleration 5.0 → 0.94; sitting close and swaying: the view moves 86 → 5 % of the time; near the
+  edge: zoom 1.88 → 1.25×. The price: near the edge the head stays about 0.19 widths off centre (was 0.03), and
+  someone walking is followed with more delay.
 - **Portrait light** lifts the face by 25 of 255 (median, strength 50 %) when its brightness is 84; background, black
   and white do not change. 0.4 ms.
 - **Mirror** swaps left and right for the applications too (`g14 camera mirror on`); off by default.

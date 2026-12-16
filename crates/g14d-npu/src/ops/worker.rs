@@ -1250,7 +1250,7 @@ impl Task {
     }
     /// A chain of buffer descriptors. The repeats are the descriptors' iteration dimension: each descriptor steps once
     /// per run of the chain (`repeat_count` + 1 runs).
-    fn text(&self, args: &[(&'static str, usize)]) -> String {
+    pub(super) fn text(&self, args: &[(&'static str, usize)]) -> String {
         let mut s = format!("aiex.dma_configure_task_for @{} {{\n", self.fifo);
         for (i, &(a, off, len)) in self.pieces.iter().enumerate() {
             let (name, total) = args[a];

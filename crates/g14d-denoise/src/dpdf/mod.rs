@@ -1,6 +1,6 @@
 //! DPDFNet2 (Ceva, Apache-2.0): 48 kHz full-band, 10 ms hop, 50 ms latency. The model is read from the released
 //! streaming ONNX file and run layer by layer in plain Rust ([`model`]); with the `npu` feature the whole network
-//! runs on the XDNA2 NPU instead ([`npu`], three dispatches per hop) and only the features and the deep filter stay
+//! runs on the XDNA2 NPU instead ([`npu`], one dispatch per hop) and only the features and the deep filter stay
 //! on the CPU.
 //!
 //! [`Dpdfnet`] is not real-time safe (it allocates, and an NPU hop waits for the device): run it on a worker thread,
@@ -165,8 +165,14 @@ impl Dpdfnet {
     /// Run on the NPU from the next hop on (state starts over).
     #[cfg(feature = "npu")]
     pub fn open_npu(&mut self, b: &Builds) -> Result<()> {
-        let p = npu::NpuHop::open(&self.model, b)?;
-        self.npu = Some(Box::new(p));
+        match npu::NpuHop::open(&self.model, b) {
+            Ok(p) => self.npu = Some(Box::new(p)),
+            // after an update the designs of the version before may still be all there is
+            Err(e) => {
+                self.open_npu_parts(b).map_err(|_| e.clone())?;
+                eprintln!("g14d-denoise: {e}; using the older, slower ones: run g14d-mic-setup");
+            }
+        }
         self.reset();
         Ok(())
     }

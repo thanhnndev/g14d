@@ -310,3 +310,71 @@ impl Session {
         r
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::worker::{End, Fifo};
+    use super::*;
+
+    fn stage(ins: &[usize], outs: &[usize]) -> Design {
+        let fifo = |&bytes: &usize, from, to| Fifo {
+            bytes,
+            count: 1,
+            from,
+            to: vec![to],
+        };
+        let mut d = Design::default();
+        let core = End::Worker(0);
+        d.fifos.extend(ins.iter().map(|b| fifo(b, End::Host, core)));
+        d.fifos
+            .extend(outs.iter().map(|b| fifo(b, core, End::Host)));
+        d
+    }
+
+    fn piece(from: Option<(usize, usize)>, off: usize, len: usize) -> Piece {
+        Piece { from, off, len }
+    }
+
+    #[test]
+    fn fed_inputs_read_the_earlier_stage() {
+        // the second stage: one input out of two parts of the first one's output, one half from the host
+        let mut p = Program {
+            stages: vec![stage(&[256], &[960]), stage(&[448, 192], &[64])],
+            feeds: vec![
+                Feed {
+                    stage: 1,
+                    fifo: 0,
+                    pieces: vec![piece(Some((0, 1)), 0, 128), piece(Some((0, 1)), 192, 128)],
+                    repeat: 2,
+                    step: 512,
+                },
+                Feed {
+                    stage: 1,
+                    fifo: 1,
+                    pieces: vec![piece(None, 0, 128), piece(Some((0, 1)), 64, 128)],
+                    repeat: 1,
+                    step: 0,
+                },
+            ],
+        };
+        let l = p.layout();
+        assert_eq!(l.ins, vec![((0, 0), 0..320), ((1, 1), 320..576)]);
+        assert_eq!(l.outs, vec![((0, 1), 576..1600), ((1, 2), 1600..1728)]);
+        assert_eq!(l.io_bytes, 1728);
+        let io = p.host_io(1, &l);
+        assert_eq!(io.tasks[0].pieces, vec![(IO, 576, 128), (IO, 768, 128)]);
+        assert_eq!(io.tasks[1].pieces, vec![(IO, 320, 128), (IO, 640, 128)]);
+        let t = io.tasks[0].text(&io.args);
+        assert!(
+            t.contains("offset = 768 len = 128 sizes = [2, 1, 1, 128] strides = [512,"),
+            "{t}"
+        );
+        assert!(
+            t.contains("aie.next_bd ^bb1") && t.ends_with("{repeat_count = 1 : i32}"),
+            "{t}"
+        );
+        // reading a stage that has not run yet is refused
+        p.feeds[0].pieces[0].from = Some((1, 2));
+        assert!(std::panic::catch_unwind(|| p.host_io(1, &l)).is_err());
+    }
+}

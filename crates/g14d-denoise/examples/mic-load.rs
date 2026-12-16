@@ -5,7 +5,7 @@
 //!   G14D_NPU_CACHE=… cargo run --release -p g14d-denoise --features npu --example mic-load -- \
 //!       [--secs 10] [--rounds 2] [--hop-rr 10] [--only threaded|hop] [idle|cpu|mem|both]…
 //!
-//! Loads: `cpu` = `openssl speed -multi 20` (ChaCha20, no memory traffic), `mem` = 24 × `dd` of /dev/zero in 64 MiB
+//! Loads: `cpu` = 20 × `openssl speed` (ChaCha20, no memory traffic), `mem` = 24 × `dd` of /dev/zero in 64 MiB
 //! blocks (memory bandwidth and every thread), `both` = the two together. They are stopped after each case.
 use g14d_denoise::dpdf::{Builds, Dpdfnet};
 use g14d_denoise::rt::{Active, Config, Engine, Threaded};
@@ -23,16 +23,24 @@ impl Load {
             c.args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0); // openssl forks: stop the whole group
+                .stderr(Stdio::null());
+            // SAFETY: one system call: the load stops with this program, also when it is killed.
+            unsafe {
+                c.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    Ok(())
+                })
+            };
             c.spawn().unwrap_or_else(|e| panic!("{cmd}: {e}"))
         };
         let mut v = vec![];
         if matches!(kind, "cpu" | "both") {
-            let a = [
-                "speed", "-seconds", "600", "-multi", "20", "-evp", "chacha20",
-            ];
-            v.push(spawn("openssl", &a));
+            for _ in 0..20 {
+                v.push(spawn(
+                    "openssl",
+                    &["speed", "-seconds", "600", "-evp", "chacha20"],
+                ));
+            }
         }
         if matches!(kind, "mem" | "both") {
             for _ in 0..24 {
@@ -46,8 +54,7 @@ impl Load {
 impl Drop for Load {
     fn drop(&mut self) {
         for c in &mut self.0 {
-            // SAFETY: a signal to the process group made for this child.
-            unsafe { libc::kill(-(c.id() as i32), libc::SIGKILL) };
+            let _ = c.kill();
             let _ = c.wait();
         }
     }

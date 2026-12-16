@@ -1,5 +1,5 @@
-//! DPDFNet2 on the NPU (`g14d_npu::ops`). The shipped path is three dispatches per hop: [`NpuEnc`], [`NpuRnns`],
-//! [`NpuMidDec`]; the single-stage designs ([`NpuMid`], [`NpuRnn`], [`NpuDec`]) are kept for per-stage checks.
+//! DPDFNet2 on the NPU (`g14d_npu::ops`). What runs is [`NpuHop`]: one dispatch per hop, with the designs of
+//! [`NpuEnc`], [`NpuRnns`] and [`NpuMidDec`] (a dispatch each, the reference for it) as its stages; the single-stage designs ([`NpuMid`], [`NpuRnn`], [`NpuDec`]) are kept for per-stage checks.
 //!
 //! First stage written: the embedding GRU and both decoder heads on the NPU, built from `g14d_npu::ops` (three workers, one core
 //! each; 2.3 M bf16 weights streamed every hop; GRU states stay on the cores):

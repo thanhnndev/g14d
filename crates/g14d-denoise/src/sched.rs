@@ -22,3 +22,21 @@ pub fn realtime(on: bool) -> bool {
     // SAFETY: the calling thread and a valid parameter.
     unsafe { libc::sched_setscheduler(0, policy, &p) == 0 }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn there_and_back() {
+        // SAFETY: the calling thread.
+        let policy = || unsafe { libc::sched_getscheduler(0) };
+        if realtime(true) {
+            assert_eq!(policy(), libc::SCHED_RR | libc::SCHED_RESET_ON_FORK);
+            let child = std::thread::spawn(|| unsafe { libc::sched_getscheduler(0) });
+            assert_eq!(child.join().unwrap(), libc::SCHED_OTHER);
+        }
+        realtime(false);
+        assert_eq!(policy() & !libc::SCHED_RESET_ON_FORK, libc::SCHED_OTHER);
+    }
+}

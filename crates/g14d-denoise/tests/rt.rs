@@ -347,3 +347,46 @@ fn failed_open_not_retried_per_hop() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(t.status().open_attempts(), n + 1);
 }
+
+/// Hops that come back late are played at the level the model left, not as a burst of the noise it removes.
+#[test]
+fn late_hops_stay_quiet() {
+    let Some(path) = model() else {
+        eprintln!("skipped: no model file");
+        return;
+    };
+    let mut t = Threaded::new(Config {
+        model: path,
+        npu_cache: PathBuf::from("/nonexistent"),
+        engine: Engine::Cpu,
+        enabled: true,
+        strength: 1.0,
+    });
+    let mut r = 0x1234_5678u32;
+    let mut noise = || -> [f32; FRAME] {
+        std::array::from_fn(|_| {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            0.1 * (r as f32 / u32::MAX as f32 - 0.5)
+        })
+    };
+    let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+    let mut o = [0f32; FRAME];
+    for _ in 0..300 {
+        t.run(&noise(), &mut o);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(t.status().active(), Active::Cpu);
+    // 8 hops at once: the worker cannot have the last ones back
+    let (late0, mut out) = (t.status().late_hops(), Vec::new());
+    for _ in 0..8 {
+        t.run(&noise(), &mut o);
+        out.extend_from_slice(&o);
+    }
+    let late = t.status().late_hops() - late0;
+    let (out, input) = (rms(&out), rms(&noise()));
+    eprintln!("late hops {late}, level {out:.5} (input {input:.5})");
+    assert!(late >= 3, "{late}");
+    assert!(out < 0.5 * input, "late hops let the noise through");
+}

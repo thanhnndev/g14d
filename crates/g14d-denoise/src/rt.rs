@@ -3,10 +3,10 @@
 //!
 //! Timing. Hop k is handed to the worker in the callback that completes it; its output is played `extra` samples
 //! later than the model alone would (`extra` = one hop + max(callback size, one hop) + [`SLACK`]), so the worker always
-//! has at least one callback period plus `SLACK`, and at least two hops, to deliver it. A hop that is not back in time is replaced by the
-//! input, delayed to line up exactly (counted in [`Status::late_hops`]); the model keeps its state either way, so
-//! the next hops are processed again. While disabled, starting or after an error, the output is that same delayed
-//! input: the node keeps one fixed latency, so switching never jumps in time.
+//! has at least one callback period plus `SLACK`, and at least two hops, to deliver it. A hop that is not back in
+//! time is replaced by the input, delayed to line up exactly and turned down as much as the model turned down the hops
+//! before it (see [`LateGain`]; counted in [`Status::late_hops`]). While disabled, starting or after an error, the
+//! output is the delayed input as it is: the node keeps one fixed latency, so switching never jumps in time.
 #[cfg(feature = "npu")]
 use crate::dpdf;
 use crate::dpdf::{Dpdfnet, FRAME as HOP, LATENCY};
@@ -270,6 +270,50 @@ struct Shared {
     stop: AtomicBool,
 }
 
+/// How loud the delayed input is played in a late hop: at the level ratio (processed / input, at most 1) of the last
+/// hop that came back in time. The plain input made every late hop a burst of the noise the model had been removing
+/// (+19 dB against the processed sound); scaled it stays at that level, with no loss in SI-SDR, and silence would cut
+/// speech (docs/npu-dpdfnet.md). The ratio goes stale, so in a long stall the gain returns to 1: held for
+/// [`LateGain::HOLD`] hops, then over [`LateGain::RETURN`] hops.
+struct LateGain {
+    gain: f32,
+    /// Late hops in a row.
+    run: u32,
+    /// Energy of the hop being played, processed and input.
+    wet: f32,
+    dry: f32,
+}
+
+impl LateGain {
+    const HOLD: u32 = 5;
+    const RETURN: u32 = 20;
+    const NEW: LateGain = LateGain {
+        gain: 1.0,
+        run: 0,
+        wet: 0.0,
+        dry: 0.0,
+    };
+    /// A hop starts: the gain to play it at if it is `late`.
+    fn start(&mut self, late: bool) -> f32 {
+        // the hop before, if it was played processed (digital silence says nothing: keep the gain)
+        if self.dry > 1e-9 {
+            self.gain = (self.wet / self.dry).sqrt().min(1.0);
+        }
+        (self.wet, self.dry) = (0.0, 0.0);
+        if !late {
+            self.run = 0;
+            return 1.0;
+        }
+        let back = self.run.saturating_sub(Self::HOLD) as f32 / Self::RETURN as f32;
+        self.run = self.run.saturating_add(1);
+        self.gain + (1.0 - self.gain) * back.min(1.0)
+    }
+    fn on_time(&mut self, wet: f32, dry: f32) {
+        self.wet += wet * wet;
+        self.dry += dry * dry;
+    }
+}
+
 /// The audio-thread side. `run` never blocks, never allocates and never takes a lock.
 pub struct Threaded {
     sh: Arc<Shared>,
@@ -284,6 +328,9 @@ pub struct Threaded {
     /// Processed output not played yet: the current hop and its sequence number.
     wet: [f32; HOP],
     wet_seq: Option<u64>,
+    late: LateGain,
+    /// The gain of the current hop when it is late.
+    late_gain: f32,
     /// Index of the next output sample in the processed stream (input sample index − `extra`).
     out_pos: i64,
     in_pos: i64,
@@ -340,6 +387,8 @@ impl Threaded {
             dry_pos: 0,
             wet: [0.0; HOP],
             wet_seq: None,
+            late: LateGain::NEW,
+            late_gain: 1.0,
             out_pos: 0,
             in_pos: 0,
             extra: 2 * HOP + SLACK,
@@ -373,6 +422,8 @@ impl Threaded {
         self.epoch += 1;
         self.seq_in = self.epoch << 40;
         self.wet_seq = None;
+        self.late = LateGain::NEW;
+        self.late_gain = 1.0;
         self.in_pos = 0;
         self.out_pos = -(self.extra as i64);
         self.dry.fill(0.0);
@@ -398,6 +449,11 @@ impl Threaded {
         // hops go to the worker also while it is off (starting, or asleep with the NPU released: a hop wakes it)
         let feed = st.enabled() && st.active() != Active::Failed;
         let strength = st.strength();
+        if !on {
+            // starts over at the plain input
+            self.late = LateGain::NEW;
+            self.late_gain = 1.0;
+        }
         let delay = LATENCY + self.extra; // dry lines up with the processed stream
         let mut fed = false;
         for i in 0..n {
@@ -422,7 +478,7 @@ impl Threaded {
                 self.seq_in += 1;
             }
             self.in_pos += 1;
-            // output: processed sample `out_pos` if its hop is back, else the delayed input
+            // output: processed sample `out_pos` if its hop is back, else the delayed input at the last gain
             let p = self.out_pos;
             self.out_pos += 1;
             let mut y = dry;
@@ -445,14 +501,19 @@ impl Threaded {
                         }
                         break;
                     }
+                    self.late_gain = self.late.start(self.wet_seq.is_none());
                     if self.wet_seq.is_none() {
                         self.sh.status.late.fetch_add(1, Ordering::Relaxed);
                     }
                     self.sh.wanted.store(k + 1, Ordering::Relaxed);
                 }
-                if self.wet_seq == Some(k) {
-                    y = strength * self.wet[j] + (1.0 - strength) * dry;
-                }
+                let wet = if self.wet_seq == Some(k) {
+                    self.late.on_time(self.wet[j], dry);
+                    self.wet[j]
+                } else {
+                    self.late_gain * dry
+                };
+                y = strength * wet + (1.0 - strength) * dry;
             }
             output[i] = y;
         }
@@ -537,6 +598,7 @@ fn open_npu(_: &mut Dpdfnet, _: &Config) -> crate::onnx::Result<()> {
 pub const NPU_IDLE: Duration = Duration::from_secs(3);
 
 fn work(sh: Arc<Shared>, cfg: Config) {
+    keep_heap_trimmable();
     let st = &sh.status;
     let mut model: Option<Dpdfnet> = None;
     let mut gen_seen = u64::MAX;
@@ -653,11 +715,45 @@ fn work(sh: Arc<Shared>, cfg: Config) {
     }
 }
 
+/// Keep glibc's trim threshold at its default, 128 KiB. glibc raises it after every large `free`, and `malloc_trim`
+/// does not give back the free top of a thread's arena, so after a few model loads up to 10 MB stayed resident while
+/// idle (25 MB when the plugin was dropped with the model loaded). With it fixed, under 1 MB stays.
+fn keep_heap_trimmable() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: a valid parameter and value; mallopt takes the allocator's own locks.
+    unsafe {
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+    }
+}
+
 /// Return freed heap pages to the system (glibc keeps them in its arenas otherwise).
 fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim has no preconditions.
     unsafe {
         libc::malloc_trim(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LateGain;
+
+    #[test]
+    fn late_gain_holds_then_returns() {
+        let mut g = LateGain::NEW;
+        // nothing processed yet: the plain input
+        assert_eq!(g.start(true), 1.0);
+        g.start(false);
+        (0..480).for_each(|_| g.on_time(0.01, 0.1));
+        let late: Vec<f32> = (0..40).map(|_| g.start(true)).collect();
+        let hold = LateGain::HOLD as usize;
+        assert!(late[..=hold].iter().all(|v| (v - 0.1).abs() < 1e-3));
+        assert!(late.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(late[hold + LateGain::RETURN as usize], 1.0);
+        // back in time, then late again: held again; louder than the input never counts
+        g.start(false);
+        (0..480).for_each(|_| g.on_time(0.2, 0.1));
+        assert_eq!(g.start(true), 1.0);
     }
 }

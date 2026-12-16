@@ -546,6 +546,14 @@ fn work(sh: Arc<Shared>, cfg: Config) {
     // NPU released while idle; reopened on the next hop
     let mut asleep = false;
     let mut last_hop = std::time::Instant::now();
+    // realtime only with an engine open and hops coming: never while a model loads or while nothing records
+    let mut rt = false;
+    let mut realtime = |on: bool| {
+        if rt != on {
+            crate::sched::realtime(on);
+            rt = on;
+        }
+    };
     // idle: drop the whole model (NPU contexts and the ~14 MB of weights) and give the freed heap back, so the
     // PipeWire process returns to its never-used size; the next hop reloads it (~9 ms + the NPU open)
     let release = |model: &mut Option<Dpdfnet>| {
@@ -559,6 +567,7 @@ fn work(sh: Arc<Shared>, cfg: Config) {
     };
     while !sh.stop.load(Ordering::Acquire) {
         if !st.enabled() {
+            realtime(false);
             if active != Active::Off {
                 active = Active::Off;
                 st.active.store(Active::Off as u8, Ordering::Relaxed);
@@ -581,6 +590,7 @@ fn work(sh: Arc<Shared>, cfg: Config) {
         let g = st.generation.load(Ordering::Relaxed);
         if g != gen_seen || active == Active::Off {
             gen_seen = g;
+            realtime(false);
             st.active.store(Active::Off as u8, Ordering::Relaxed);
             active = open(&cfg, st.engine(), st, &mut model);
             if let Some(m) = model.as_mut() {
@@ -594,6 +604,7 @@ fn work(sh: Arc<Shared>, cfg: Config) {
             .as_mut()
             .filter(|_| matches!(active, Active::Npu | Active::Cpu))
         else {
+            realtime(false);
             // failed: wait for a new setting. Not retried on hops: `active` stays Failed (only Off or a new
             // generation reopens), and `Threaded::run` feeds no hops while Failed
             while sh.to_worker.pop(&mut x).is_some() {}
@@ -603,6 +614,7 @@ fn work(sh: Arc<Shared>, cfg: Config) {
         let Some(seq) = sh.to_worker.pop(&mut x) else {
             let idle = last_hop.elapsed();
             if idle >= NPU_IDLE {
+                realtime(false);
                 // nothing records: release the NPU (the CPU engine has nothing to release) and park until a hop
                 release(&mut model);
                 asleep = true;
@@ -614,6 +626,7 @@ fn work(sh: Arc<Shared>, cfg: Config) {
             continue;
         };
         last_hop = std::time::Instant::now();
+        realtime(true);
         if seq >> 40 != epoch {
             // the audio side restarted its stream: this is its first hop
             epoch = seq >> 40;

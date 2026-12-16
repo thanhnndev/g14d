@@ -52,14 +52,10 @@ pub struct Layout {
 const IO: usize = 0;
 const W: usize = 1;
 
-/// aiecc flags of a program.
-pub fn flags() -> Vec<String> {
-    std::env::var("G14D_PROG_FLAGS")
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(String::from)
-        .collect()
-}
+/// aiecc flags of a program: switching stages with explicit register and memory writes takes 0.35 ms per switch less
+/// than a PDI load by the firmware (DPDFNet2: 4.9 against 5.95 ms a dispatch). Every variant with
+/// `--reconfig-teardown` hung in the second dispatch, and control packets (`--load-pdi-to-ctrl-pkt`) took 5.2 ms.
+pub const FLAGS: &[&str] = &["--expand-load-pdis"];
 
 impl Program {
     fn size(&self, (s, f): (usize, usize)) -> usize {
@@ -210,14 +206,12 @@ impl Program {
             .cloned()
             .map(|(src, obj, defs)| super::cache::Object { src, obj, defs })
             .collect();
-        let flags = flags();
-        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
-        let key = super::cache::key(&mlir, &objects, super::KERNEL_SOURCES, &flags);
+        let key = super::cache::key(&mlir, &objects, super::KERNEL_SOURCES, FLAGS);
         let build = |d: &std::path::Path| {
             let tc = tc.expect("only called with a toolchain");
             compile_kernels(&kernels, d, tc)?;
             std::fs::write(d.join("design.mlir"), &mlir).map_err(|e| e.to_string())?;
-            tc.build_full_elf_with(d, "design.mlir", ELF_FILE, &flags)
+            tc.build_full_elf_with(d, "design.mlir", ELF_FILE, FLAGS)
                 .map(|_| ())
         };
         let dir = super::cache::get(

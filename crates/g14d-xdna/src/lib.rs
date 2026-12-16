@@ -644,7 +644,11 @@ enum Pack {
         buf_args: Vec<usize>,
     },
     /// AIE2P full ELF: patched control code, PDIs in DEV buffers, `ERT_START_NPU_PREEMPT_ELF`.
-    Elf { elf: FullElf, _pdis: Vec<Bo> },
+    Elf {
+        elf: FullElf,
+        pdis: Vec<Bo>,
+        packets: Option<Bo>,
+    },
 }
 
 /// A loaded design with its data buffers. Load once, dispatch many times.
@@ -741,8 +745,21 @@ impl Design {
             b.sync_to_device()?;
             pdis.push(b);
         }
+        let packets = match &elf.packets[..] {
+            [] => None,
+            p => {
+                let mut b = Bo::new(&dev, p.len(), BoKind::Data)?;
+                b.as_mut_slice().copy_from_slice(p);
+                b.sync_to_device()?;
+                Some(b)
+            }
+        };
         let instr = Bo::new(&dev, elf.ctrl.len(), BoKind::Dev)?;
-        Design::finish(dev, ctx, instr, Pack::Elf { elf, _pdis: pdis })
+        let handle = packets.as_ref().map(|b| b.handle);
+        let pack = Pack::Elf { elf, pdis, packets };
+        let mut d = Design::finish(dev, ctx, instr, pack)?;
+        d.arg_handles.extend(handle);
+        Ok(d)
     }
 
     fn finish(dev: Device, ctx: HwCtx, instr: Bo, pack: Pack) -> Result<Design> {
@@ -810,21 +827,31 @@ impl Design {
 
     /// Full ELF: copy the control code, patch PDI and buffer addresses (as XRT's `symbol_patcher`), sync it.
     fn patch_ctrl(&mut self) -> Result<()> {
-        let Pack::Elf { elf, _pdis } = &self.pack else {
+        let Pack::Elf { elf, pdis, packets } = &self.pack else {
             return Ok(());
         };
         let addrs: Vec<u64> = self.bufs.iter().map(|b| b.xdna_addr).collect();
         let code = self.instr.as_mut_slice();
         code.copy_from_slice(&elf.ctrl);
-        let word =
-            |code: &[u8], at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        let shim48 = |code: &mut [u8], offset: usize, a: u64| {
+            if offset + 12 > code.len() || !offset.is_multiple_of(4) {
+                return Err(Error::msg("ELF patch past the control code"));
+            }
+            let w = &mut code[offset..offset + 12];
+            let mut bd = [0, 4, 8].map(|i| u32::from_le_bytes(w[i..i + 4].try_into().unwrap()));
+            elf::patch_shim48(&mut bd, a);
+            for (c, v) in w.chunks_mut(4).zip(bd) {
+                c.copy_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        };
         for p in &elf.patches {
             match *p {
                 elf::Patch::Pdi { offset, pdi } => {
                     if offset + 8 > code.len() {
                         return Err(Error::msg("ELF patch past the control code"));
                     }
-                    let a = _pdis[pdi].xdna_addr;
+                    let a = pdis[pdi].xdna_addr;
                     code[offset..offset + 4].copy_from_slice(&(a as u32).to_le_bytes());
                     code[offset + 4..offset + 8].copy_from_slice(&((a >> 32) as u32).to_le_bytes());
                 }
@@ -836,18 +863,13 @@ impl Design {
                     let Some(&a) = addrs.get(arg) else {
                         continue; // argument not given: left as is (XRT leaves an unset argument unpatched)
                     };
-                    if offset + 12 > code.len() || offset % 4 != 0 {
-                        return Err(Error::msg("ELF patch past the control code"));
-                    }
-                    let mut bd = [
-                        word(code, offset),
-                        word(code, offset + 4),
-                        word(code, offset + 8),
-                    ];
-                    elf::patch_shim48(&mut bd, a.wrapping_add(addend as u64));
-                    for (i, w) in bd.iter().enumerate() {
-                        code[offset + 4 * i..offset + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
-                    }
+                    shim48(code, offset, a.wrapping_add(addend as u64))?;
+                }
+                elf::Patch::Packets { offset, addend } => {
+                    let Some(b) = packets else {
+                        return Err(Error::msg("ELF: control packets used, none given"));
+                    };
+                    shim48(code, offset, b.xdna_addr.wrapping_add(addend as u64))?;
                 }
             }
         }

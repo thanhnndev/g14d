@@ -12,6 +12,7 @@
 pub mod dpdf;
 pub mod onnx;
 pub mod rt;
+mod sched;
 
 /// The native NPU build tools (mlir-aie `aiecc` + Peano), for building designs at install time.
 #[cfg(feature = "npu")]

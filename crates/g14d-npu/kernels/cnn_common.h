@@ -55,9 +55,35 @@ struct Modes {
 };
 
 // Columns W..WP-1 are padding with unspecified content: make them zero.
-template <int W, int WP, int G> inline void zero_right(int8_t *row) {
-  if constexpr (W < WP)
-    for (int g = 0; g < G; g++)
-      for (int p = W; p < WP; p++)
-        *(uint64_t *)(row + g * WP * 8 + p * 8) = 0;
+template <int W, int WP, int G> inline __attribute__((always_inline)) void zero_right(int8_t *row) {
+  constexpr int N = WP - W;
+  if constexpr (N > 0) {
+    static_assert(N < 8);
+    int8_t *p = row + W * 8;
+    AIE_PREPARE_FOR_PIPELINING
+    for (int g = 0; g < G; g++) {
+      int8_t *q = p;
+      if constexpr (N & 1)
+        *(v2int32 *)q = v2int32{0, 0}, q += 8;
+      if constexpr (N & 2)
+        aie::store_v(q, aie::zeros<int8, 16>()), q += 16;
+      if constexpr (N & 4)
+        aie::store_v(q, aie::zeros<int8, 32>());
+      p += WP * 8;
+    }
+  }
+}
+
+// f<first, last>(x) for x = 0..N-1, the ends apart so that the loop between has no branches.
+template <int N, typename F> inline __attribute__((always_inline)) void ends(F f) {
+  if constexpr (N == 1) {
+    f.template operator()<true, true>(0);
+  } else {
+    f.template operator()<true, false>(0);
+    if constexpr (N > 2)
+      AIE_PREPARE_FOR_PIPELINING
+      for (int x = 1; x < N - 1; x++)
+        f.template operator()<false, false>(x);
+    f.template operator()<false, true>(N - 1);
+  }
 }

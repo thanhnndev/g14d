@@ -1,4 +1,4 @@
-//! `npu-check [steps per stage] [first..end stage]`: build the segmentation body for the NPU, compare it bit for bit with
+//! `npu-check [steps per stage] [first..end stage] [dispatches]`: build the segmentation body for the NPU, compare it bit for bit with
 //! the integer reference on noise, and time it.
 use g14d_camera::net::QNet;
 use g14d_camera::segment::Model;
@@ -63,7 +63,9 @@ fn main() {
             got.len()
         );
     }
-    let mut ms: Vec<f32> = (0..500)
+    let runs: usize = arg(3).map_or(500, |v| v.parse().unwrap());
+    let first: Vec<u8> = d.buffer(cnn::OUT).to_vec();
+    let mut ms: Vec<f32> = (0..runs)
         .map(|i| {
             let t = Instant::now();
             d.dispatch(1, 4, 2000)
@@ -71,6 +73,13 @@ fn main() {
             t.elapsed().as_secs_f32() * 1e3
         })
         .collect();
+    if d.buffer(cnn::OUT) != first {
+        println!("OUTPUT CHANGED");
+    }
     ms.sort_by(f32::total_cmp);
-    println!("dispatch p50 {:.3} ms, p99 {:.3} ms", ms[250], ms[495]);
+    println!(
+        "dispatch p50 {:.3} ms, p99 {:.3} ms",
+        ms[runs / 2],
+        ms[runs * 99 / 100]
+    );
 }

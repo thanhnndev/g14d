@@ -66,11 +66,11 @@ extern "C" void CNN_SYMBOL(int8_t *r0, int8_t *r1, int8_t *r2, int8_t *r3, int8_
       wv[i] = aie::load_v<64>(w + i * 64).template cast_to<int32>();
     A64 seed;
     seed.from_vector(t.b, 0);
-    AIE_PREPARE_FOR_PIPELINING
-    for (int x = 0; x < WPO / 8; x++) {
+    ends<WPO / 8>([&]<bool first, bool last>(int x) __attribute__((always_inline)) {
       A64 acc = seed;
       const int at0 = g * WP * 8 + x * S * 64;
-      const bool first = x == 0, two = x * S + 1 < XB, last = x * S + S >= XB;
+      // With stride 2 and an odd number of input blocks, the last output block has only one.
+      constexpr bool two = !last || XB % 2 == 0;
 #pragma clang loop unroll(full)
       for (int ky = 0; ky < K; ky++) {
         const int8_t *a = rows[ky] + at0;
@@ -95,6 +95,6 @@ extern "C" void CNN_SYMBOL(int8_t *r0, int8_t *r1, int8_t *r2, int8_t *r3, int8_
         }
       }
       aie::store_v(out + g * WPO * 8 + x * 64, requant(acc, t, q));
-    }
+    });
   }
 }

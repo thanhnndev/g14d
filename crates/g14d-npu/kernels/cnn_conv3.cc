@@ -28,7 +28,7 @@ extern "C" void CNN_SYMBOL(int8_t *r0, int8_t *r1, int8_t *r2, const int8_t *__r
 #pragma clang loop unroll(full)
     for (int j = 0; j < NO; j++)
       t[j] = tail(tails + (og + j) * 64);
-    for (int x = 0; x < XB; x++) {
+    ends<XB>([&]<bool first, bool last>(int x) __attribute__((always_inline)) {
       MMUL acc[NO];
 #pragma clang loop unroll(full)
       for (int j = 0; j < NO; j++) {
@@ -36,7 +36,6 @@ extern "C" void CNN_SYMBOL(int8_t *r0, int8_t *r1, int8_t *r2, const int8_t *__r
         s.from_vector(t[j].b, 0);
         acc[j] = s;
       }
-      const bool first = x == 0, last = x == XB - 1;
       for (int ky = lo; ky < hi; ky++) {
         const int8_t *a = rows[ky] + x * 64;
         const int8_t *w = prm + (og * 3 + ky) * IG * 192;
@@ -61,6 +60,6 @@ extern "C" void CNN_SYMBOL(int8_t *r0, int8_t *r1, int8_t *r2, const int8_t *__r
 #pragma clang loop unroll(full)
       for (int j = 0; j < NO; j++)
         aie::store_v(out + (og + j) * WP * 8 + x * 64, requant(acc[j].to_accum(), t[j], q));
-    }
+    });
   }
 }

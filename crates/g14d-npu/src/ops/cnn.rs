@@ -12,7 +12,7 @@
 //! [`conv`] and [`up2`] are the integer reference the kernels match bit for bit (CHW layout).
 
 use super::cache::Object;
-use super::chain::{CNN_KERNEL_SOURCES, RECONFIG_FLAGS, rshift_round};
+use super::chain::{CNN_KERNEL_SOURCES, rshift_round};
 use crate::mlir::{Chain, bd, contiguous, core_attrs, memref};
 use crate::toolchain::Toolchain;
 use std::collections::BTreeMap;
@@ -162,6 +162,11 @@ pub fn forward(shapes: &[Shape], steps: &[Step], x: Vec<i8>) -> Vec<Vec<i8>> {
     }
     t
 }
+
+/// aiecc flags. Not `--reconfig-teardown` ([`super::chain::RECONFIG_FLAGS`]): with it the 18-stage segmentation design
+/// hung at random within a few dispatches (2026-12-16; its parts of up to 12 stages did not). FIFO indices are kept at
+/// run time (`--dynamic-objFifos`), so a row window may end a channel block at any depth.
+const FLAGS: &[&str] = &["--expand-load-pdis", "--dynamic-objFifos"];
 
 /// Bytes a core's buffers may use (64 KiB less the stack and kernel statics), and cores per stage (one column).
 const CORE_BUDGET: usize = 59 * 1024;
@@ -1044,20 +1049,11 @@ impl Plan {
         root: &Path,
         tc: Option<&Toolchain>,
     ) -> Result<PathBuf, String> {
-        let flags: Vec<&str> = RECONFIG_FLAGS
-            .iter()
-            .copied()
-            .chain(["--dynamic-objFifos"])
-            .collect();
-        let env = std::env::var("CNN_FLAGS").ok();
-        let flags = env
-            .as_ref()
-            .map_or(flags, |f| f.split_whitespace().collect());
         super::chain::cached_build_with(
             &self.mlir(part),
             &self.objects(defs),
             CNN_KERNEL_SOURCES,
-            &flags,
+            FLAGS,
             root,
             tc,
         )

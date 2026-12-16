@@ -17,7 +17,7 @@ pub struct Smooth(Vec<u8>);
 
 impl Smooth {
     /// Mix in a new mask: small changes are mostly noise and follow slowly, large ones are movement and follow at once.
-    pub fn add(&mut self, new: &[u8]) -> &[u8] {
+    pub fn add(&mut self, new: &[u8]) {
         if self.0.len() != new.len() {
             self.0 = new.to_vec();
         }
@@ -26,6 +26,8 @@ impl Smooth {
             let k = (d.abs() * 4 + 96).min(256);
             *m = (*m as i32 + ((d * k + 128) >> 8)) as u8;
         }
+    }
+    pub fn get(&self) -> &[u8] {
         &self.0
     }
     pub fn reset(&mut self) {
@@ -339,8 +341,10 @@ mod tests {
     fn smoothing_follows_movement() {
         let mut s = Smooth::default();
         s.add(&[0, 100, 255]);
-        assert_eq!(s.add(&[255, 100, 0]), [255, 100, 0]);
-        let m = s.add(&[245, 104, 0]).to_vec();
+        s.add(&[255, 100, 0]);
+        assert_eq!(s.get(), [255, 100, 0]);
+        s.add(&[245, 104, 0]);
+        let m = s.get();
         assert!(m[0] > 248 && m[1] < 104, "{m:?}");
     }
 }

@@ -362,6 +362,13 @@ pub struct Loopback {
     size: usize,
 }
 
+impl AsRawFd for Loopback {
+    /// POLLPRI: [`Loopback::reader`] has news.
+    fn as_raw_fd(&self) -> i32 {
+        self.s.fd()
+    }
+}
+
 impl Loopback {
     pub fn open(path: &Path, w: usize, h: usize, fps: u32) -> io::Result<Loopback> {
         let s = Stream::open(path, OUTPUT, (w as u32, h as u32, YU12), fps)?;

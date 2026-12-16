@@ -214,18 +214,18 @@ distributed through memtiles or shared shim channels.
 ```
 mic (or InputDevice) ──passive capture──▶ filter-chain child of g14d ──▶ "G14 Mic" (Audio/Source)
                                             └ LADSPA g14d_denoise (crate g14d-mic)
-                                                └ g14d_denoise::rt::Threaded ─ worker ─ NPU (3 dispatches) │ CPU
+                                                └ g14d_denoise::rt::Threaded ─ worker ─ NPU (1 dispatch) │ CPU
 ```
 
 - **Engine.** `g14d_denoise::dpdf::Dpdfnet` loads the ONNX file (`$XDG_DATA_HOME/g14d/models/dpdfnet2_48khz_hr.onnx`),
   checks every weight size, and runs a hop on the CPU (vectorized, AVX2+FMA when present: 136 dB vs ORT, ~2 ms/hop)
   or the NPU (`open_npu`; designs from `$XDG_DATA_HOME/g14d/npu/designs`, keyed by MLIR + kernel sources through
   `g14d_npu::ops::cache`, the cache face unlock uses too).
-- **Designs at install time.** `g14d-mic-setup` builds the three designs with aiecc + Peano (about 150 s) and runs one
+- **Designs at install time.** `g14d-mic-setup` builds the program with aiecc + Peano (about 75 s) and runs one
   hop. The plugin never compiles: no designs means the CPU.
 - **Real time.** `rt::Threaded`: the audio callback copies samples into lock-free rings and back; the worker runs the
   model. Added latency = model latency (2400) + HOP + max(quantum, HOP) + `SLACK` (one hop): 80 ms at a 256
-  quantum, 91 ms at 1024, 113 ms at 2048. A hop that is not back in time is replaced by the delayed input (counted as `FallbackCount`); an NPU
+  quantum, 91 ms at 1024, 113 ms at 2048. A hop that is not back in time is replaced by the delayed input at the last gain (counted as `FallbackCount`); an NPU
   dispatch error switches to the CPU for good (`LastError` says why).
 - **Plugin.** Mono, 48 kHz (other rates pass through). Controls `Enabled`, `Engine` (0 auto, 1 NPU, 2 CPU), `Strength`
   (wet/dry). A non-RT thread writes a status file every 100 ms (`$G14D_MIC_STATUS`).
@@ -341,3 +341,71 @@ reloads it (~9 ms) and opens the NPU (~50 ms); those first hops pass through as 
 | capturing (NPU open) | 110.6–116.1 MB | 110.7–116.1 MB |
 | 6 s after each stop, run 1 | 10.3, 20.6, 20.5, 20.6, 42.8 MB | **10.3, 10.3, 10.3, 10.7, 10.3 MB** |
 | 6 s after each stop, run 2 | 10.4, 20.7, 42.9, 21.1, 20.6 MB | **10.2, 10.6, 10.6, 10.2, 10.2 MB** |
+
+## Keeping up under load: one program, realtime worker (2026-12-16)
+
+With the machine loaded the mic missed its deadline (at a 1024 quantum 31 ms for the two or three hops of a callback). All
+numbers here are from `examples/mic-load.rs`: blocks fed like PipeWire does, loads `cpu` = 20 × `openssl speed`,
+`mem` = 24 × `dd` in 64 MiB blocks, `both`.
+
+| Load | Before: late hops | p50 / p99 | After: late hops | p50 / p99 / max |
+|---|---|---|---|---|
+| idle | 0 of 800 | 6.64 / 8.82 ms | **0 of 1501** | 5.03 / 6.40 / 12.45 ms |
+| cpu | 2 of 800 | 8.09 / 9.21 ms | **0 of 1501** | 5.14 / 6.59 / 7.06 ms |
+| mem | 707 of 800 | 13.87 / 18.20 ms | **0 of 1501** | 6.76 / 8.63 / 11.37 ms |
+| both | 566 of 800 | 10.55 / 16.63 ms | **0 of 1501** | 6.14 / 7.77 / 9.32 ms |
+
+Live, a private filter-chain on the internal mic recorded to `/dev/null`: 0 late of 1500 in each of the four cases
+(the plugin before: cpu 0, mem 705, both 244 of 1000).
+
+**Where the time went.** Not mainly in streaming the weights from DDR. The sum of the three dispatches (p50), each
+design run back to back against the three in turn: idle 4.3 → 6.2 ms, cpu 5.5 → 8.3 ms, mem 4.9 → 8.0 ms. Changing the
+design costs 2–3 ms a hop, and each dispatch also costs the worker a wakeup and the conversion of every tensor that
+goes from one design to the next.
+
+**One program** (`g14d_npu::ops::program`, `dpdf::npu::NpuHop`). The three designs are three stages of one full ELF: one
+hardware context, one dispatch. A stage reads the outputs of earlier stages where they were written in DDR, through
+chained shim buffer descriptors. The output is bit for bit that of the three designs (30,000 hops with a reset, 0 of
+14.4 M samples differ: `examples/npu-parity.rs`), so the quality numbers above hold. Flags, p50 of a dispatch:
+
+| Switching stages by | p50 |
+|---|---|
+| PDI load by the firmware (no flag) | 5.95 ms |
+| register writes, `--expand-load-pdis` (**used**) | **4.91 ms** |
+| control packets, `--load-pdi-to-ctrl-pkt` without teardown | 5.23 ms |
+| anything with `--reconfig-teardown` | hangs at the dispatch |
+
+The program has its own cache key: **`g14d-mic-setup` has to run again after the update** (75 s). Until then the plugin
+uses the three older designs if they are there (6.4 ms a hop idle) and says so on stderr.
+
+**Realtime worker** (`sched.rs`). While hops come the worker runs at SCHED_RR 10: above the camera (5), below PipeWire
+(83). It is at normal priority while it opens the model, while disabled and 3 s after the last hop. Both changes are
+needed: the program alone was late in 373 (mem) and 257 (both) of 601 hops.
+
+**What a late hop plays** (`rt::LateGain`). It used to play the delayed input: a burst of the noise the model had been
+removing. Simulated on 20 VCTK café files with the CPU model (SI-SDR; level of the late hops against the same hops on
+time; on time 17.95 dB):
+
+| Late hops | Input | Input × last gain | Silence | Last gain, then back |
+|---|---|---|---|---|
+| 1 %, single | 17.71, +18.9 dB | 17.89, +0.5 dB | 16.11 | 17.89, +0.5 dB |
+| 20 %, three in a row | 15.96, +12.2 dB | 16.21, +0.7 dB | 8.14 | 16.21, +0.7 dB |
+| 20 %, 40 in a row | 17.27, +8.6 dB | 16.70, +0.9 dB | — | 17.18, +4.7 dB |
+
+(Silence at 20 % is from an earlier run of the simulation, in which the input scored 15.66.) The last column is what
+runs: the level ratio of the last hop that was on time, held for 5 late hops, then back to the plain input over the next
+20, because in a long stall an old gain cuts speech. DNSMOS was not run on these.
+
+**Idle.** 0 context switches of the whole filter-chain in 20 s, 10.2 MB after use as before, 95 MB while capturing
+(108 MB before). One more fix was needed: glibc raises its trim threshold after large frees and `malloc_trim` leaves the
+free top of a thread's arena, which kept up to 10 MB in an idle worker. The worker now pins the threshold at its default
+(128 KiB).
+
+**Limit.** With the memory load *and* G14 Camera running (frames replayed from JPEG files,
+`cargo run --release -p g14d-camera --example replay-load`), some hops are still late: live 12 (mem) and 3 (both) of 1000,
+and 37 and 1 of 1501 in two longer runs with `mem`. The dispatch then stalls for 52–64 ms, seen only while the camera
+runs at realtime priority. The driver's kernel worker runs at normal priority, so starvation is likely, but that is not
+proven (it needs a root trace). The camera itself drops to 17 fps under the memory load, with the old mic code too;
+beside the mic without that load it holds 29–30 fps.
+
+Not measured: battery power and late hops on battery, the XRT fallback host (not built here).

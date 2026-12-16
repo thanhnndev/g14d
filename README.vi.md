@@ -74,7 +74,7 @@ cd packaging/arch && makepkg -si
 ```
 
 G14 Mic chạy trên NPU qua driver `amdxdna` có sẵn trong kernel; không cần AMD XRT để chạy. Chạy `g14d-mic-setup` một
-lần (khoảng 3 phút) để build design NPU (bằng toolchain aiecc + Peano, không cần XRT). Chưa có design thì mic chạy
+lần, và chạy lại sau khi cập nhật (khoảng 75 giây), để build design NPU (bằng toolchain aiecc + Peano, không cần XRT). Chưa có design thì mic chạy
 trên CPU. Model DPDFNet2 không đi kèm; trình cài sẽ báo chỗ đặt file. Mở khoá bằng khuôn mặt là gói root
 riêng: xem [packaging/face](packaging/face/README.md).
 

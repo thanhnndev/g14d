@@ -37,7 +37,7 @@ fn main() {
             let t = i as f32 / 48_000.0;
             let f = 140.0 + 60.0 * (2.1 * t).sin();
             let v: f32 = (1..12)
-                .map(|h| (6.2832 * f * h as f32 * t).sin() / h as f32)
+                .map(|h| (std::f32::consts::TAU * f * h as f32 * t).sin() / h as f32)
                 .sum();
             let on = if (3.3 * t).sin() > -0.2 { 0.12 } else { 0.0 };
             on * v + 0.05 * (r as f32 / u32::MAX as f32 - 0.5)

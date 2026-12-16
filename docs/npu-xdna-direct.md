@@ -98,7 +98,8 @@ registration, memory topology, connectivity: the instruction buffer is a `DEV` B
 - The pending-queue thread per hardware queue (we submit from the caller's thread; one in-flight command per
   design is all g14d uses).
 - C++ exceptions, the INI config reader, trace points, BO dumps, the buffer cache, `xrt::ext::bo`, ELFIO,
-  preemption save/restore buffers and control packets (none of our ELFs has them).
+  preemption save/restore buffers (none of our ELFs has them). Control packets were added on 2026-12-16 to measure
+  them for DPDFNet2; no shipped design uses them.
 - Build-time dependencies: no C++ compiler, no XRT headers, no `xrt-plugin-amdxdna` build.
 
 ## Full-ELF designs (face, `ops::chain`)
@@ -134,10 +135,10 @@ and restore buffers 0, instruction size, sizes 0, 0 properties), then argument 0
 
 - The XRT recipe flow (`validate.xclbin` + `nop.elf`), used only by the `npu-dispatch` example; `host::Design::
   xclbin_elf` needs the `xrt` feature.
-- ELF features none of our designs use: preemption save/restore, control packets, scratch pads, relocation types
+- ELF features none of our designs use: preemption save/restore, scratch pads, relocation types
   other than 5 and 8, more than one sub-kernel per kernel (rejected with a clear error).
-- Command chains (`ERT_CMD_CHAIN`, up to 64 commands in one submission): possible later for DPDFNet2's 3 dispatches
-  per hop; the packet format is in the BTF (`struct amdxdna_cmd_chain`).
+- Command chains (`ERT_CMD_CHAIN`, up to 64 commands in one submission): not needed for DPDFNet2, one dispatch per hop since
+  2026-12-16; the packet format is in the BTF (`struct amdxdna_cmd_chain`).
 
 ## The switch in g14d-npu
 

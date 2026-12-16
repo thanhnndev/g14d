@@ -6,6 +6,7 @@
 //! With both features built in, `xdna` is used unless `G14D_NPU_HOST=xrt` is set in the environment (read at each
 //! load). The API is the one `xrt::Design` had: load, add data buffers in argument order, dispatch.
 use std::fmt;
+use std::ops::Range;
 use std::path::Path;
 
 /// Error from the host (driver, XRT or file).
@@ -137,6 +138,26 @@ impl Design {
     /// Sync the buffers in `to_device` (bit i = buffer i), dispatch, wait, sync the buffers in `from_device` back.
     pub fn dispatch(&mut self, to_device: u64, from_device: u64, timeout_ms: u32) -> Result<()> {
         each!(&mut self.0, d => d.dispatch(to_device, from_device, timeout_ms).map_err(Error::from))
+    }
+
+    /// [`Self::dispatch`] with only parts of the buffers synced: (buffer, bytes), ends on 64-byte boundaries. XRT
+    /// syncs the whole buffers.
+    pub fn dispatch_ranges(
+        &mut self,
+        to_device: &[(usize, Range<usize>)],
+        from_device: &[(usize, Range<usize>)],
+        timeout_ms: u32,
+    ) -> Result<()> {
+        match &mut self.0 {
+            #[cfg(feature = "xdna")]
+            Inner::Xdna(d) => Ok(d.dispatch_ranges(to_device, from_device, timeout_ms)?),
+            #[cfg(feature = "xrt")]
+            Inner::Xrt(d) => {
+                let mask =
+                    |v: &[(usize, Range<usize>)]| v.iter().fold(0u64, |m, (i, _)| m | 1 << i);
+                Ok(d.dispatch(mask(to_device), mask(from_device), timeout_ms)?)
+            }
+        }
     }
 }
 

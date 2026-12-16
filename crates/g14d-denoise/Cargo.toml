@@ -20,3 +20,11 @@ npu-xrt = ["npu", "g14d-npu/xrt"]
 [[example]]
 name = "npu-pace"
 required-features = ["npu"]
+
+[[example]]
+name = "mic-load"
+required-features = ["npu"]
+
+[[example]]
+name = "npu-parity"
+required-features = ["npu"]

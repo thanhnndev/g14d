@@ -142,7 +142,9 @@ fi
 if [ ! -f "$DATA_HOME/g14d/models/dpdfnet2_48khz_hr.onnx" ]; then
   echo "note: for noise suppression on \"G14 Mic\", put dpdfnet2_48khz_hr.onnx (DPDFNet2, Apache-2.0) in $DATA_HOME/g14d/models/"
 elif [ ! -d "$DATA_HOME/g14d/npu/designs" ] && [ -x "$PREFIX/bin/g14d-mic-setup" ]; then
-  echo "note: run \`$PREFIX/bin/g14d-mic-setup\` once (about 3 min) to run noise suppression on the NPU instead of the CPU"
+  echo "note: run \`$PREFIX/bin/g14d-mic-setup\` once (about 75 s) to run noise suppression on the NPU instead of the CPU"
+elif [ -x "$PREFIX/bin/g14d-mic-setup" ]; then
+  echo "note: run \`$PREFIX/bin/g14d-mic-setup\` after an update: it rebuilds the NPU design of G14 Mic when it changed (about 75 s), else it ends at once"
 fi
 # G14 Camera needs a person model, the v4l2loopback device and its NPU design.
 if [ ! -f "$DATA_HOME/g14d/camera/models/longpipe/matting_landscape.onnx" ]; then

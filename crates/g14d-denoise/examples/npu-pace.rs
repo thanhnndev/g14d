@@ -1,5 +1,5 @@
 //! Time each NPU hop of DPDFNet2 when hops come like PipeWire's (two or three every 21.3 ms block), split into the
-//! three dispatches and the host work.
+//! dispatch and the host work (`G14D_NPU_VERBOSE=1`).
 //!
 //!   G14D_NPU_CACHE=… cargo run --release -p g14d-denoise --features npu --example npu-pace [seconds]
 use std::time::{Duration, Instant};

@@ -10,6 +10,7 @@ pub mod dprnn;
 pub mod gru;
 pub mod gru_seq;
 pub mod linear;
+pub mod program;
 pub mod worker;
 
 use std::path::PathBuf;

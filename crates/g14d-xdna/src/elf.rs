@@ -6,7 +6,8 @@
 //! - the control code of a kernel is its group's `.ctrltext*` sections, concatenated;
 //! - PDIs are `.pdi.*` sections, keyed by name (every section of that name, concatenated);
 //! - `.rela.dyn` entries patch the control code: type 5 (`shim_dma_48`) adds a buffer argument's address to a
-//!   shim DMA buffer descriptor, type 8 (`address_64`) writes a PDI's device address;
+//!   shim DMA buffer descriptor, type 8 (`address_64`) writes a PDI's device address; the argument may also be the
+//!   symbol `control-packet`, the buffer with the group's `.ctrldata*` section;
 //! - `.note.xrt.configuration` holds the partition size in columns.
 use crate::{Error, Result};
 
@@ -32,6 +33,8 @@ pub enum Patch {
     },
     /// Write the device address of PDI `pdi` (an index into [`FullElf::pdis`]) at `offset`.
     Pdi { offset: usize, pdi: usize },
+    /// Add the address of the control packets ([`FullElf::packets`]) + `addend` into the shim BD at `offset`.
+    Packets { offset: usize, addend: u32 },
 }
 
 /// One kernel of a full ELF, ready to load.
@@ -44,6 +47,9 @@ pub struct FullElf {
     /// (section name, bytes) of every PDI the control code loads.
     pub pdis: Vec<(String, Vec<u8>)>,
     pub patches: Vec<Patch>,
+    /// Control packets (`aiecc --load-pdi-to-ctrl-pkt`): configuration the control code streams into the array with
+    /// shim DMAs. Empty when the design has none.
+    pub packets: Vec<u8>,
     /// ELF ABI major version ≥ 1: XRT then sends the preempt payload layout.
     pub group_elf: bool,
 }
@@ -207,6 +213,7 @@ impl FullElf {
 
         // control code of the group, and where each member section starts in it
         let mut ctrl = Vec::new();
+        let mut packets = Vec::new();
         let mut starts = std::collections::HashMap::new();
         for &m in &members {
             let s = secs
@@ -215,6 +222,11 @@ impl FullElf {
             if s.name.starts_with(".ctrltext") {
                 starts.insert(m, ctrl.len());
                 ctrl.extend_from_slice(s.data);
+            } else if s.name.starts_with(".ctrldata") {
+                if !packets.is_empty() {
+                    return Err(Error::msg("ELF: several .ctrldata sections in one kernel"));
+                }
+                packets = s.data.to_vec();
             }
         }
         if ctrl.is_empty() {
@@ -246,6 +258,9 @@ impl FullElf {
                     )));
                 }
                 match ty {
+                    R_SHIM_DMA_48 if sym.name == "control-packet" => {
+                        patches.push(Patch::Packets { offset, addend });
+                    }
                     R_SHIM_DMA_48 => {
                         let arg = sym.name.parse::<usize>().map_err(|_| {
                             Error::msg(format!(
@@ -304,6 +319,7 @@ impl FullElf {
             ctrl,
             pdis,
             patches,
+            packets,
             group_elf,
         })
     }

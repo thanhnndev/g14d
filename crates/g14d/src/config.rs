@@ -205,6 +205,49 @@ impl MicSettings {
     }
 }
 
+/// "G14 Camera" settings from the config file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraSettings {
+    /// Offer the virtual camera at all (`camera.enabled`, default true). Without the v4l2loopback device nothing runs.
+    pub run: bool,
+    /// Picture size (`camera.size`): `1280x720` (default) or `1920x1080`.
+    pub size: String,
+    /// The process (`camera.program`); default `g14d-camera` next to the g14d binary.
+    pub program: PathBuf,
+}
+
+impl CameraSettings {
+    pub fn from_map(m: &BTreeMap<String, String>) -> Result<Self, String> {
+        let get = |k: &str| m.get(k).cloned();
+        let run = match get("camera.enabled").as_deref() {
+            None | Some("true") => true,
+            Some("false") => false,
+            Some(v) => {
+                return Err(format!("camera.enabled: expected true or false, got `{v}`"));
+            }
+        };
+        let size = get("camera.size").unwrap_or_else(|| "1280x720".into());
+        if !["1280x720", "1920x1080"].contains(&size.as_str()) {
+            return Err(format!(
+                "camera.size: expected 1280x720 or 1920x1080, got `{size}`"
+            ));
+        }
+        Ok(Self {
+            run,
+            size,
+            program: get("camera.program").map_or_else(
+                || {
+                    env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.join("g14d-camera")))
+                        .unwrap_or_else(|| "g14d-camera".into())
+                },
+                PathBuf::from,
+            ),
+        })
+    }
+}
+
 /// Per-app display profile settings from the config file (the rules themselves are in the state file, set over D-Bus).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplaySettings {
@@ -310,6 +353,15 @@ mod tests {
         let m = parse("mic.enabled = false\nmic.plugin = /x/p.so").unwrap();
         let s = MicSettings::from_map(&m).unwrap();
         assert_eq!((s.run, s.plugin), (false, PathBuf::from("/x/p.so")));
+    }
+
+    #[test]
+    fn camera_defaults_and_overrides() {
+        let d = CameraSettings::from_map(&BTreeMap::new()).unwrap();
+        assert!(d.run && d.program.ends_with("g14d-camera"));
+        assert_eq!(d.size, "1280x720");
+        assert!(CameraSettings::from_map(&parse("camera.size = 4k").unwrap()).is_err());
+        assert!(CameraSettings::from_map(&parse("camera.enabled = 1").unwrap()).is_err());
     }
 
     #[test]

@@ -10,9 +10,10 @@ arch=(x86_64)
 url="https://github.com/thanhnndev/g14d"
 license=(MIT)
 # The NPU is driven through the in-kernel amdxdna driver (g14d-xdna): no XRT at build or run time.
-depends=(gcc-libs glibc pipewire wireplumber libpulse wayland libxkbcommon)
+depends=(gcc-libs glibc libjpeg-turbo pipewire wireplumber libpulse wayland libxkbcommon)
 makedepends=(cargo git)
 optdepends=(
+  'v4l2loopback-dkms: the G14 Camera device (the CachyOS kernel has the module built in)'
   'asusctl: ASUS controls in the settings window and the panel (asusd)'
   'noctalia: the g14d bar panel'
 )
@@ -50,7 +51,7 @@ check() {
 package() {
   cd "$_pkgname"
   local b
-  for b in g14d g14 g14d-gui g14d-tray g14d-shell g14d-mic-setup; do
+  for b in g14d g14 g14d-gui g14d-tray g14d-shell g14d-mic-setup g14d-camera; do
     install -Dm755 "target/release/$b" "$pkgdir/usr/bin/$b"
   done
   install -Dm644 target/release/libg14d_dsp.so "$pkgdir/usr/lib/ladspa/libg14d_dsp.so"

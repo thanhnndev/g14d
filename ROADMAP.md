@@ -6,7 +6,7 @@ Legend: ☐ not started · ◐ in progress · ☑ done · ⚠ blocked
 
 ## Status at a glance
 
-Last reviewed 2026-12-15.
+Last reviewed 2026-12-16.
 
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
@@ -17,6 +17,7 @@ Last reviewed 2026-12-15.
 | Display | Umbriel 1.0 runtime limits measured (ICC ~40 ms only with HDR off, HDR switch blanks ~1.2 s); daemon follows focus over Umbriel's IPC and switches back (also after a crash); Display tile and dialog; `g14 display` CLI | Compare each ICC with Windows by eye; tune the 1000 ms hold with the owner | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, `g14 setup`; one-command install (`install.sh`, release bundle, `g14d-git` PKGBUILD); iced GUI: one-screen dashboard with dialogs, ROG look, drawn with wgpu on the Radeon iGPU (~2 ms a frame); tray and Noctalia plugin | Tray on a desktop without Noctalia; Noctalia from `/usr/share` untested | — |
 | Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI; **one face per look (glasses / no glasses, 2026-12-14): without glasses p50 0.61–0.67 → 0.84–0.92 with a no-glasses look added, with glasses 0.69–0.80 → 0.70–0.73 (template unchanged); one other person 0.37 and 0.39 against both looks (threshold 0.50)**; package 0.0.1-4 without XRT | Still untested: password at the greeter, lid resume, spoofs, false accepts with more people | False-accept data: other faces or a dataset download (ask first) |
+| Camera effects | **"G14 Camera": background blur, automatic framing, portrait light at 30 fps, person found on the NPU (2.6 ms a frame, int8 IoU 0.994 to fp32), 11–14 ms added, 27–32 % of one core, 0 % and no NPU context while nobody reads, 0 late mic hops in 5 × 30 s**; D-Bus `Camera`, `g14 camera`, GUI tile and page ([studio-effects.md](docs/studio-effects.md)) | Zoom and Discord by hand; apps that only use the PipeWire camera portal; power on battery; disc-shaped blur | — |
 
 Installed for the owner with `./install.sh --build` (user level, `~/.local`): the `g14d` user service with "G14 Speakers"
 as the default sink and "G14 Mic" as the default source, the GUI and the Noctalia plugin. Face unlock is installed
@@ -644,6 +645,27 @@ Stage 2 — greeter + GNOME keyring (done 2026-12-13, measured at boot):
 - ☐ Test a password login (camera covered) also opens the keyring, and no faillock entry after a face login.
 - ☐ Enter is still needed: noctalia-greeter starts PAM only on submit. Starting PAM when the greeter shows needs an
   upstream change (MIT).
+
+## Phase 8 — G14 Camera: camera effects on the NPU
+
+Goal: a virtual camera "G14 Camera" with effects on the XDNA2 NPU; the real camera runs only while an app reads it.
+The mic keeps its deadline first. Design and sources: [docs/studio-effects.md](docs/studio-effects.md).
+
+- ☑ 8a. Research (2026-12-16): effects and order, `v4l2loopback` over a PipeWire node (Chrome 159 does not list the
+  node by default, measured), model shortlist, CPU budget (decode + composite prototype 5.8 ms at 720p, 10.5 ms at 1080p).
+- ☑ 8b. Segmentation (2026-12-16): Longpipe `small` chosen on recorded frames (IoU to MODNet 0.962, MediaPipe 0.541);
+  int8 body on the NPU in one 2.5 ms dispatch, bit-exact with the Rust reference, IoU 0.994 to fp32; new CNN planner
+  `g14d_npu::ops::cnn`; fp32 ends on the CPU, 0.95 ms.
+- ☑ 8c. Background blur (2026-12-16): crate `g14d-camera`; 30 fps at 720p, 11 ms added, 27 % of one core, NPU 2.6 ms a
+  frame; idle 0 wakeups and no NPU context; 0 late mic hops in 5 × 30 s.
+  Steadier mask (2026-12-16): flicker in still places 0.0011 → 0.0003, bags and chairs behind the person blurred;
+  seven small models up to December 2026 compared, Longpipe `small` kept ([table](docs/studio-effects.md#small-models-up-to-december-2026-measured)).
+- ☑ 8d. D-Bus `Camera`, child process of the daemon, saved state, `g14 camera`, GUI tile and page with live view.
+- ☑ 8e. Automatic framing from the person mask, no second network (head centre within 0.2 % of YuNet's, median).
+  Third look with the owner (2026-12-16, approved): the head keeps 38 % of the height near and far, eased like a camera
+  operator; on the webcam a person who moved back went from a share of 0.28 to 0.36–0.38 in a few seconds.
+- ☑ 8f. Portrait light from the same mask (0.4 ms).
+- ☐ 8g. Eye contact: research only, last.
 
 ## Housekeeping
 

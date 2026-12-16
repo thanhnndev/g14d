@@ -144,6 +144,10 @@ if [ ! -f "$DATA_HOME/g14d/models/dpdfnet2_48khz_hr.onnx" ]; then
 elif [ ! -d "$DATA_HOME/g14d/npu/designs" ] && [ -x "$PREFIX/bin/g14d-mic-setup" ]; then
   echo "note: run \`$PREFIX/bin/g14d-mic-setup\` once (about 3 min) to run noise suppression on the NPU instead of the CPU"
 fi
+# G14 Camera needs a person model, the v4l2loopback device and its NPU design.
+if [ ! -f "$DATA_HOME/g14d/camera/models/longpipe/matting_landscape.onnx" ]; then
+  echo "note: for background blur on \"G14 Camera\", see docs/studio-effects.md (Setup): model file, v4l2loopback, g14d-camera --setup"
+fi
 if command -v umbriel >/dev/null && ! grep -qs 'thanhnn' "$CONFIG_HOME/umbriel/config.toml"; then
   echo "note: for the quick-settings popover on Umbriel, append $DATA_HOME/g14d/umbriel/g14d.toml to ~/.config/umbriel/config.toml"
 fi

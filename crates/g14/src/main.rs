@@ -6,6 +6,7 @@ use g14d_core::filter_chain::{Target, controls, props_json, render, switch_steps
 use std::process::ExitCode;
 use zbus::proxy;
 
+mod camera;
 mod display;
 mod face;
 
@@ -59,6 +60,18 @@ fn main() -> ExitCode {
     match args.as_slice() {
         ["face", rest @ ..] => match face::run(rest) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("g14: {e}");
+                ExitCode::FAILURE
+            }
+        },
+
+        ["camera", rest @ ..] => match camera::run(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) if e.starts_with("usage:") => {
+                eprintln!("{e}");
+                ExitCode::from(2)
+            }
             Err(e) => {
                 eprintln!("g14: {e}");
                 ExitCode::FAILURE
@@ -196,7 +209,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("{USAGE}{}{}", face::USAGE, display::USAGE);
+            eprintln!("{USAGE}{}{}{}", face::USAGE, display::USAGE, camera::USAGE);
             ExitCode::from(2)
         }
     }

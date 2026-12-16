@@ -8,7 +8,8 @@
 //! * Images may be transposed (rows ↔ columns): the narrow side then becomes the width, which packs better on the NPU.
 
 use crate::graph::Graph;
-use g14d_npu::ops::chain::rshift_round;
+pub use g14d_npu::ops::cnn::{Conv as QConv, Op as QOp, Shape, Step as QStep};
+use g14d_npu::ops::cnn::{cat, taps};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,9 +44,6 @@ pub struct Step {
     /// Tensor indices; tensor 0 is the input, step i makes tensor i + 1.
     pub inputs: Vec<usize>,
 }
-
-/// (channels, height, width)
-pub type Shape = (usize, usize, usize);
 
 #[derive(Debug, Clone)]
 pub struct Net {
@@ -311,35 +309,6 @@ impl Net {
     }
 }
 
-fn cat<T: Copy>(inputs: &[usize], t: &[Vec<T>]) -> Vec<T> {
-    inputs.iter().flat_map(|&i| t[i].iter().copied()).collect()
-}
-
-/// Visit every (output row, output column range, input start, kernel tap) of a convolution's plane.
-fn taps(
-    (k, stride, pad): (usize, usize, [usize; 4]),
-    (h, w): (usize, usize),
-    (ho, wo): (usize, usize),
-    mut f: impl FnMut(usize, usize, std::ops::Range<usize>, usize),
-) {
-    for tap in 0..k * k {
-        let (ky, kx) = (tap / k, tap % k);
-        let x0 = pad[1].saturating_sub(kx).div_ceil(stride);
-        let x1 = ((w + pad[1] - kx - 1) / stride + 1).min(wo);
-        for yo in 0..ho {
-            let y = yo * stride + ky;
-            if y >= pad[0] && y - pad[0] < h && x0 < x1 {
-                f(
-                    tap,
-                    yo * wo,
-                    x0..x1,
-                    (y - pad[0]) * w + x0 * stride + kx - pad[1],
-                );
-            }
-        }
-    }
-}
-
 fn conv(c: &Conv, x: &[f32], h: usize, w: usize, (co, ho, wo): Shape) -> Vec<f32> {
     let hw = ho * wo;
     let mut y = vec![0.0f32; co * hw];
@@ -383,33 +352,6 @@ fn conv(c: &Conv, x: &[f32], h: usize, w: usize, (co, ho, wo): Shape) -> Vec<f32
         }
     });
     y
-}
-
-/// Integer convolution: `y = sat8((acc·m + 2^(S−1)) >> S)`, `m = mp` when `acc ≥ 0`, else `mn`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct QConv {
-    pub k: usize,
-    pub stride: usize,
-    pub pad: [usize; 4],
-    pub depthwise: bool,
-    pub w: Vec<i8>,
-    pub b: Vec<i32>,
-    pub mp: Vec<i16>,
-    pub mn: Vec<i16>,
-    pub shift: i32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum QOp {
-    Conv(QConv),
-    /// `y = (9a + 3b + 3c + d + 8) >> 4`, coordinates clamped.
-    Up2,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct QStep {
-    pub op: QOp,
-    pub inputs: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -555,22 +497,37 @@ impl QNet {
 
     /// Every tensor, the input included.
     pub fn forward(&self, x: Vec<i8>) -> Vec<Vec<i8>> {
-        let mut t = vec![x];
-        for (k, s) in self.steps.iter().enumerate() {
-            let x = cat(&s.inputs, &t);
-            let (_, h, w) = self.shapes[s.inputs[0]];
-            t.push(match &s.op {
-                QOp::Up2 => x.chunks(h * w).flat_map(|p| up2(p, h, w)).collect(),
-                QOp::Conv(c) => qconv(c, &x, h, w, self.shapes[k + 1]),
-            });
-        }
-        t
+        g14d_npu::ops::cnn::forward(&self.shapes, &self.steps, x)
     }
 }
+
+/// A channel with much smaller weights than the rest keeps this fraction of the largest gain at least: the gains share
+/// one shift to 16 bits, and the spread costs the largest its precision.
+const SPREAD: f32 = 1.0 / 32.0;
 
 fn quantise(c: &Conv, si: &[f32], so: &[f32]) -> QConv {
     let (co, kk) = (c.b.len(), c.k * c.k);
     let per = c.w.len() / co;
+    let real: Vec<Vec<f32>> = (0..co)
+        .map(|o| {
+            c.w[o * per..][..per]
+                .iter()
+                .enumerate()
+                .map(|(j, v)| v * si[if c.depthwise { o } else { j / kk }])
+                .collect()
+        })
+        .collect();
+    let mut gain: Vec<f32> = real
+        .iter()
+        .zip(so)
+        .map(|(w, so)| w.iter().fold(0.0f32, |a, v| a.max(v.abs())) / 127.0 / so)
+        .collect();
+    let top = gain.iter().fold(0.0f32, |a, &v| a.max(v));
+    gain.iter_mut().for_each(|g| *g = g.max(top * SPREAD));
+    let low = gain.iter().fold(top, |a, &v| a.min(v));
+    // After `pre`, the smallest gain still reaches 127 within i16; `shift` then keeps every multiplier in i16.
+    let pre = (127.5 / 32767.0 / low).log2().ceil().max(0.0) as i32;
+    let shift = (32767.0 / (top * (pre as f32).exp2())).log2().floor() as i32;
     let mut q = QConv {
         k: c.k,
         stride: c.stride,
@@ -578,98 +535,18 @@ fn quantise(c: &Conv, si: &[f32], so: &[f32]) -> QConv {
         depthwise: c.depthwise,
         w: Vec::with_capacity(c.w.len()),
         b: Vec::with_capacity(co),
-        mp: Vec::with_capacity(co),
-        mn: Vec::with_capacity(co),
-        shift: 0,
+        m: Vec::with_capacity(co),
+        pre,
+        shift,
+        relu: c.act != Act::Linear,
     };
-    let mut gain = Vec::with_capacity(co);
     for o in 0..co {
-        let real: Vec<f32> = c.w[o * per..][..per]
-            .iter()
-            .enumerate()
-            .map(|(j, v)| v * si[if c.depthwise { o } else { j / kk }])
-            .collect();
-        let sw = real.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-12) / 127.0;
-        q.w.extend(real.iter().map(|v| (v / sw).round() as i8));
+        let sw = gain[o] * so[o];
+        q.w.extend(real[o].iter().map(|v| (v / sw).round() as i8));
         q.b.push((c.b[o] / sw).round().clamp(-1e9, 1e9) as i32);
-        gain.push(sw / so[o]);
-    }
-    let top = gain.iter().fold(0.0f32, |a, &v| a.max(v));
-    // The largest shift that keeps every multiplier in i16.
-    q.shift = ((32767.0 / top).log2().floor() as i32).clamp(1, 40);
-    for g in gain {
-        let m = (g as f64 * (q.shift as f64).exp2()).round() as i16;
-        q.mp.push(m);
-        q.mn.push(if c.act == Act::Linear { m } else { 0 });
+        q.m.push((gain[o] as f64 * ((pre + shift) as f64).exp2()).round() as i16);
     }
     q
-}
-
-pub fn qconv(c: &QConv, x: &[i8], h: usize, w: usize, (co, ho, wo): Shape) -> Vec<i8> {
-    let hw = ho * wo;
-    let cin = x.len() / (h * w);
-    let mut y = vec![0i8; co * hw];
-    let one = |o: usize, out: &mut [i8]| {
-        let mut acc = vec![c.b[o]; hw];
-        let ins = if c.depthwise { o..o + 1 } else { 0..cin };
-        for i in ins {
-            let plane = &x[i * h * w..][..h * w];
-            let kw = if c.depthwise { o } else { o * cin + i } * c.k * c.k;
-            taps(
-                (c.k, c.stride, c.pad),
-                (h, w),
-                (ho, wo),
-                |tap, row, r, from| {
-                    let v = c.w[kw + tap] as i32;
-                    if v != 0 {
-                        let src = plane[from..].iter().step_by(c.stride);
-                        for (a, b) in acc[row + r.start..row + r.end].iter_mut().zip(src) {
-                            *a += v * *b as i32;
-                        }
-                    }
-                },
-            );
-        }
-        for (d, a) in out.iter_mut().zip(acc) {
-            let m = if a >= 0 { c.mp[o] } else { c.mn[o] } as i64;
-            *d = rshift_round(a as i64 * m, c.shift).clamp(-128, 127) as i8;
-        }
-    };
-    let per = co.div_ceil(8);
-    std::thread::scope(|s| {
-        for (j, part) in y.chunks_mut(per * hw).enumerate() {
-            let one = &one;
-            s.spawn(move || {
-                for (i, out) in part.chunks_mut(hw).enumerate() {
-                    one(j * per + i, out);
-                }
-            });
-        }
-    });
-    y
-}
-
-pub fn up2(p: &[i8], h: usize, w: usize) -> Vec<i8> {
-    // For output i: the near input (weight 3) and the far one (weight 1).
-    let near = |i: usize, n: usize| {
-        let a = i / 2;
-        let b = if i % 2 == 0 {
-            a.saturating_sub(1)
-        } else {
-            (a + 1).min(n - 1)
-        };
-        (a, b)
-    };
-    let mut y = Vec::with_capacity(4 * h * w);
-    for i in 0..2 * h {
-        let (a, b) = near(i, h);
-        for j in 0..2 * w {
-            let (c, d) = near(j, w);
-            let v = |r: usize, s: usize| p[r * w + s] as i32;
-            y.push(((9 * v(a, c) + 3 * v(a, d) + 3 * v(b, c) + v(b, d) + 8) >> 4) as i8);
-        }
-    }
-    y
 }
 
 /// Undo [`Net::fuse_last_upsample`]: [c·4][h][w] → [c][2h][2w].

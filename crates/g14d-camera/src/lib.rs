@@ -4,4 +4,5 @@ pub mod image;
 pub mod jpeg;
 pub mod net;
 pub mod onnx;
+pub mod segment;
 pub mod v4l2;

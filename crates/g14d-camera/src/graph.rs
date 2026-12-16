@@ -84,14 +84,24 @@ impl Graph {
 
     /// fp32 forward pass; `tap` sees every step's output.
     pub fn run_with(&self, x: Vec<f32>, tap: impl FnMut(&Step, &Tensor)) -> Result<Tensor, String> {
-        self.forward(0, HashMap::from([(self.input.as_str(), x)]), tap)
+        self.forward(
+            0..self.steps.len(),
+            HashMap::from([(self.input.as_str(), x)]),
+            tap,
+        )
+    }
+
+    /// The output of step `last`, running only up to it.
+    pub fn run_to(&self, last: usize, x: Vec<f32>) -> Result<Tensor, String> {
+        let part = HashMap::from([(self.input.as_str(), x)]);
+        self.forward(0..last + 1, part, |_, _| {})
     }
 
     /// Run the steps after `last`, whose output is `y`, on image `x`.
     pub fn resume(&self, last: usize, y: Vec<f32>, x: Vec<f32>) -> Result<Tensor, String> {
         let name = self.steps[last].node.outputs[0].as_str();
         self.forward(
-            last + 1,
+            last + 1..self.steps.len(),
             HashMap::from([(self.input.as_str(), x), (name, y)]),
             |_, _| {},
         )
@@ -99,7 +109,7 @@ impl Graph {
 
     fn forward(
         &self,
-        first: usize,
+        part: std::ops::Range<usize>,
         given: HashMap<&str, Vec<f32>>,
         mut tap: impl FnMut(&Step, &Tensor),
     ) -> Result<Tensor, String> {
@@ -117,7 +127,13 @@ impl Graph {
                 (k, Tensor::f(dims.clone(), x))
             })
             .collect();
-        for (k, s) in self.steps.iter().enumerate().skip(first) {
+        for (k, s) in self
+            .steps
+            .iter()
+            .enumerate()
+            .take(part.end)
+            .skip(part.start)
+        {
             let t = {
                 let ins: Vec<Option<&Tensor>> = s
                     .node
@@ -135,7 +151,12 @@ impl Graph {
             }
             live.insert(&s.node.outputs[0], t);
         }
-        live.remove(self.output.as_str())
+        let out = if part.end == self.steps.len() {
+            &self.output
+        } else {
+            &self.steps[part.end - 1].node.outputs[0]
+        };
+        live.remove(out.as_str())
             .ok_or_else(|| "the output was not computed".into())
     }
 

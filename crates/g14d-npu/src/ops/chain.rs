@@ -28,6 +28,15 @@ pub const KERNEL_SOURCES: &[(&str, &str)] = &[
     ("upadd_i8.cc", include_str!("../../kernels/upadd_i8.cc")),
 ];
 
+/// Kernel sources of [`super::cnn`], apart for the same reason.
+pub const CNN_KERNEL_SOURCES: &[(&str, &str)] = &[
+    ("cnn_common.h", include_str!("../../kernels/cnn_common.h")),
+    ("cnn_pw.cc", include_str!("../../kernels/cnn_pw.cc")),
+    ("cnn_conv3.cc", include_str!("../../kernels/cnn_conv3.cc")),
+    ("cnn_dw.cc", include_str!("../../kernels/cnn_dw.cc")),
+    ("cnn_up2.cc", include_str!("../../kernels/cnn_up2.cc")),
+];
+
 /// aiecc flags for chained designs: each stage switch becomes explicit writes plus a teardown of the previous stage,
 /// instead of a firmware PDI load and reset (SFace 6.96 → 4.67 ms, bit-exact; docs/face-unlock.md).
 pub const RECONFIG_FLAGS: &[&str] = &["--expand-load-pdis", "--reconfig-teardown"];
@@ -40,10 +49,21 @@ pub fn build(
     dir: &std::path::Path,
     tc: &crate::toolchain::Toolchain,
 ) -> Result<std::path::PathBuf, String> {
+    build_with(mlir, objects, KERNEL_SOURCES, flags, dir, tc)
+}
+
+fn build_with(
+    mlir: &str,
+    objects: &[super::cache::Object],
+    sources: &[(&str, &str)],
+    flags: &[&str],
+    dir: &std::path::Path,
+    tc: &crate::toolchain::Toolchain,
+) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("design.mlir"), mlir).map_err(|e| e.to_string())?;
     let src = dir.join("src");
-    write_kernel_sources(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+    write_sources(sources, &src).map_err(|e| format!("{}: {e}", src.display()))?;
     let src = &src;
     std::thread::scope(|s| {
         let jobs: Vec<_> = objects
@@ -66,8 +86,22 @@ pub fn cached_build(
     root: &std::path::Path,
     tc: Option<&crate::toolchain::Toolchain>,
 ) -> Result<std::path::PathBuf, String> {
-    let key = super::cache::key(mlir, objects, KERNEL_SOURCES, flags);
-    let b = tc.map(|tc| move |d: &std::path::Path| build(mlir, objects, flags, d, tc).map(|_| ()));
+    cached_build_with(mlir, objects, KERNEL_SOURCES, flags, root, tc)
+}
+
+/// [`cached_build`] from other kernel `sources`.
+pub fn cached_build_with(
+    mlir: &str,
+    objects: &[super::cache::Object],
+    sources: &[(&str, &str)],
+    flags: &[&str],
+    root: &std::path::Path,
+    tc: Option<&crate::toolchain::Toolchain>,
+) -> Result<std::path::PathBuf, String> {
+    let key = super::cache::key(mlir, objects, sources, flags);
+    let b = tc.map(|tc| {
+        move |d: &std::path::Path| build_with(mlir, objects, sources, flags, d, tc).map(|_| ())
+    });
     let dir = super::cache::get(
         root,
         &key,
@@ -80,8 +114,12 @@ pub fn cached_build(
 
 /// Write [`KERNEL_SOURCES`] into `dir`.
 pub fn write_kernel_sources(dir: &std::path::Path) -> std::io::Result<()> {
+    write_sources(KERNEL_SOURCES, dir)
+}
+
+fn write_sources(sources: &[(&str, &str)], dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    for (name, text) in KERNEL_SOURCES {
+    for (name, text) in sources {
         std::fs::write(dir.join(name), text)?;
     }
     Ok(())

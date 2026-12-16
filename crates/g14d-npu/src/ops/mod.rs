@@ -4,6 +4,7 @@
 //! `docs/npu-architecture.md` and the review notes; this module grows op by op, each tested on the NPU.
 pub mod cache;
 pub mod chain;
+pub mod cnn;
 pub mod conv;
 pub mod dprnn;
 pub mod gru;

@@ -1,47 +1,16 @@
-//! `quantise <frames dir>`: Longpipe with its body in int8, against itself in fp32, on recorded frames (calibrated on
-//! the even ones, measured on the odd ones).
-use g14d_camera::graph::Graph;
+//! `quantise <frames dir> [scales file]`: Longpipe with its body in int8, against itself in fp32, on recorded frames
+//! (calibrated on the even ones, measured on the odd ones). Writes the chosen scales to the file.
+use g14d_camera::image;
 use g14d_camera::jpeg::{Decoder, Yuv};
-use g14d_camera::net::{Calibration, Net, QNet, Ranges, pixels, transpose};
-use g14d_camera::{image, onnx};
+use g14d_camera::net::{Calibration, QNet, Ranges};
+use g14d_camera::segment::{Model, SIZE};
 
 fn main() {
     let dir = std::env::args().nth(1).unwrap();
     let home = std::env::var("HOME").unwrap();
     let path = home + "/.local/share/g14d/camera/models/longpipe/matting_landscape.onnx";
-    let g = Graph::new(
-        onnx::load(&std::fs::read(path).unwrap()).unwrap(),
-        &[1, 3, 224, 384],
-    )
-    .unwrap();
-    let find = |op: &str, dims: &[usize]| {
-        g.steps
-            .iter()
-            .position(|s| s.node.op == op && s.dims[1..] == *dims)
-            .unwrap()
-    };
-    let (first, last) = (6, find("Relu", &[2, 112, 192]));
-    let mut net = Net::lower(&g, first, last, true).unwrap();
-    net.fuse_last_upsample().unwrap();
-    for (k, s) in net.steps.iter().enumerate() {
-        let what = match &s.op {
-            g14d_camera::net::Op::Conv(c) => format!(
-                "{}x{} s{} {} {:?} {:?}",
-                c.k,
-                c.k,
-                c.stride,
-                if c.depthwise { "dw" } else { "full" },
-                c.act,
-                c.pad
-            ),
-            _ => "up2".into(),
-        };
-        println!(
-            "{k:2} {what:40} {:?} -> {:?}",
-            s.inputs.iter().map(|&t| net.shapes[t]).collect::<Vec<_>>(),
-            net.shapes[k + 1]
-        );
-    }
+    let m = Model::load(&std::fs::read(path).unwrap()).unwrap();
+    let net = &m.net;
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -52,20 +21,9 @@ fn main() {
     for p in files.iter().step_by(12) {
         let mut f = Yuv::default();
         d.decode(&std::fs::read(p).unwrap(), &mut f).unwrap();
-        let mut keep = Vec::new();
-        let rgb = image::rgb(&f, 384, 224);
-        let out = g
-            .run_with(rgb.clone(), |s, t| {
-                if std::ptr::eq(s, &g.steps[first - 1]) {
-                    keep.push(t.floats().to_vec());
-                }
-            })
-            .unwrap();
-        data.push((
-            transpose(&keep[0], (32, 56, 96)),
-            rgb,
-            out.floats().to_vec(),
-        ));
+        let rgb = image::rgb(&f, SIZE.1, SIZE.0);
+        let out = m.graph.run(rgb.clone()).unwrap().floats().to_vec();
+        data.push((m.front(&rgb).unwrap(), rgb, out));
     }
     let mut max = vec![0.0f32; net.shapes.len()];
     let cal: Vec<Vec<Vec<f32>>> = data
@@ -78,15 +36,12 @@ fn main() {
             *m = x.iter().fold(*m, |a, v| a.max(v.abs()));
         }
     }
-    let mut r = Ranges::new(&net, max);
-    cal.iter().for_each(|t| r.add(&net, t));
+    let mut r = Ranges::new(net, max);
+    cal.iter().for_each(|t| r.add(net, t));
     let score = |name: &str, f: &dyn Fn(&[f32]) -> Vec<f32>| {
         let (mut iou, mut mad, mut worst) = (Vec::new(), 0.0, 0.0f32);
         for (x, rgb, alpha) in data.iter().skip(1).step_by(2) {
-            let y = pixels(&f(x), *net.shapes.last().unwrap());
-            let y = transpose(&y, (2, 192, 112));
-            let a = g.resume(last, y, rgb.clone()).unwrap();
-            let a = a.floats();
+            let a = m.back(&f(x), rgb).unwrap();
             let (mut i, mut u, mut s) = (0, 0, 0.0);
             for (p, q) in a.iter().zip(alpha) {
                 i += (*p > 0.5 && *q > 0.5) as usize;
@@ -109,16 +64,29 @@ fn main() {
             mad / (data.len() / 2) as f32
         );
     };
+    let int8 = |q: &QNet, x: &[f32]| q.output(q.forward(q.input(x)).last().unwrap());
     score("fp32, last upsample fused", &|x| {
         net.forward(x.to_vec()).pop().unwrap()
     });
     for per_channel in [false, true] {
         for clip in [0.0, 1e-5, 1e-4, 1e-3] {
-            let q = QNet::new(&net, &r, Calibration { clip, per_channel });
+            let q = QNet::new(net, &r, Calibration { clip, per_channel });
             score(
                 &format!("int8 clip {clip:e} per-channel {per_channel}"),
-                &|x| q.output(q.forward(q.input(x)).last().unwrap()),
+                &|x| int8(&q, x),
             );
         }
+    }
+    if let Some(to) = std::env::args().nth(2) {
+        let c = Calibration {
+            clip: 1e-4,
+            per_channel: false,
+        };
+        let q = QNet::new(net, &r, c);
+        let text: String = q.scales.iter().map(|s| format!("{}\n", s[0])).collect();
+        std::fs::write(to, text).unwrap();
+    } else {
+        let q = m.quantised().unwrap();
+        score("int8, committed scales", &|x| int8(&q, x));
     }
 }

@@ -3,11 +3,15 @@
 //! within a few pixels of its edge. Leak: background shown sharp (mask over 0.5 where MODNet says under 0.05).
 use g14d_camera::graph::{Graph, bilinear};
 use g14d_camera::jpeg::{Decoder, Yuv};
+use g14d_camera::mask::Smooth;
 use g14d_camera::npu::Segmenter;
 use g14d_camera::segment::SIZE;
 use g14d_camera::{image, onnx};
 use std::path::Path;
 
+/// Input of the medium tier.
+const MH: usize = 320;
+const MW: usize = 512;
 const N: usize = SIZE.0 * SIZE.1;
 const W: usize = SIZE.1;
 const H: usize = SIZE.0;
@@ -36,31 +40,10 @@ fn boxed(x: &[f32], r: usize) -> Vec<f32> {
     pass(&pass(x, W, H), H, W)
 }
 
-fn guided(m: &[f32], g: &[f32], r: usize, eps: f32) -> Vec<f32> {
-    let mul = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).collect::<Vec<_>>();
-    let (mg, mm) = (boxed(g, r), boxed(m, r));
-    let (gg, gm) = (boxed(&mul(g, g), r), boxed(&mul(g, m), r));
-    let a: Vec<f32> = (0..N)
-        .map(|i| (gm[i] - mg[i] * mm[i]) / (gg[i] - mg[i] * mg[i] + eps))
-        .collect();
-    let b: Vec<f32> = (0..N).map(|i| mm[i] - a[i] * mg[i]).collect();
-    let (a, b) = (boxed(&a, r), boxed(&b, r));
-    (0..N)
-        .map(|i| (a[i] * g[i] + b[i]).clamp(0.0, 1.0))
-        .collect()
-}
-
 fn old(p: &[f32], m: &[f32], _: &[f32]) -> Vec<f32> {
     p.iter()
         .zip(m)
         .map(|(p, m)| p + (m - p) * ((m - p).abs() * 4.0 + 0.375).min(1.0))
-        .collect()
-}
-
-/// Follow the new mask where the picture moves, hold where it does not.
-fn gated(p: &[f32], m: &[f32], motion: &[f32], base: f32, gain: f32) -> Vec<f32> {
-    (0..N)
-        .map(|i| p[i] + (m[i] - p[i]) * (base + gain * (motion[i] - 0.008).max(0.0)).min(1.0))
         .collect()
 }
 
@@ -77,32 +60,31 @@ fn main() {
         &g14d_npu::ops::cache::root(),
     )
     .unwrap();
+    // The next larger tier of the same network, if it is there.
+    let medium = std::fs::read(dir.clone() + "longpipe-medium/matting_landscape.onnx")
+        .ok()
+        .map(|b| Graph::new(onnx::load(&b).unwrap(), &[1, 3, MH, MW]).unwrap());
+    let (mut smooth, mut smooth2) = (Smooth::default(), Smooth::default());
     let mut files: Vec<_> = std::fs::read_dir(&a[0])
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
     files.sort();
     let curve = |m: &f32| ((m - 0.06) * 1.133).clamp(0.0, 1.0);
-    let tight = |m: &f32| ((m - 0.25) * 1.6).clamp(0.0, 1.0);
     let names = [
-        "raw",
-        "old smoothing",
-        "gated .10",
-        "gated .05",
-        "guided 4",
-        "guided 8",
-        "gated+guided 4",
-        "gated+guided 8",
-        "gated+tight",
-        "gated+guided 4+tight",
+        "network",
+        "per pixel",
+        "mask::Smooth",
+        "medium network",
+        "medium, mask::Smooth",
     ];
     let mut state: Vec<Vec<f32>> = vec![vec![]; names.len()];
     let mut shown: Vec<Vec<f32>> = vec![vec![]; names.len()];
     let (mut flick, mut edge, mut leak, mut lose) = (
-        vec![0.0f64; 10],
-        vec![0.0f64; 10],
-        vec![0usize; 10],
-        vec![0usize; 10],
+        vec![0.0f64; names.len()],
+        vec![0.0f64; names.len()],
+        vec![0usize; names.len()],
+        vec![0usize; names.len()],
     );
     let (mut still, mut en, mut bg, mut fg) = (0usize, 0usize, 0usize, 0usize);
     let mut last: Vec<f32> = vec![];
@@ -135,21 +117,19 @@ fn main() {
         if state[0].is_empty() {
             state.fill(raw.clone());
         }
-        let g4 = guided(&raw, &luma, 4, 1e-3);
-        let g8 = guided(&raw, &luma, 8, 1e-3);
-        let ten = gated(&state[2], &raw, &motion, 0.10, 12.0);
-        let five = gated(&state[3], &raw, &motion, 0.05, 12.0);
+        smooth.add(&s.run(&rgb).unwrap(), &rgb);
+        let big = medium.as_ref().map_or(vec![0.0; N], |g| {
+            let m = g.run(image::rgb(&f, MW, MH)).unwrap();
+            bilinear(m.floats(), MH, MW, H, W)
+        });
+        let b: Vec<u8> = big.iter().map(|v| (v * 255.0) as u8).collect();
+        smooth2.add(&b, &rgb);
         let now = vec![
             raw.clone(),
             old(&state[1], &raw, &motion),
-            ten.clone(),
-            five,
-            g4.clone(),
-            g8,
-            guided(&ten, &luma, 4, 1e-3),
-            guided(&ten, &luma, 8, 1e-3),
-            ten.clone(),
-            guided(&ten, &luma, 4, 1e-3),
+            smooth.get().iter().map(|v| *v as f32 / 255.0).collect(),
+            big,
+            smooth2.get().iter().map(|v| *v as f32 / 255.0).collect(),
         ];
         let mut still_px = vec![];
         if !last.is_empty() {
@@ -157,11 +137,7 @@ fn main() {
             still += still_px.len();
         }
         for (v, n) in now.iter().enumerate() {
-            let out: Vec<f32> = if v >= 8 {
-                n.iter().map(tight).collect()
-            } else {
-                n.iter().map(curve).collect()
-            };
+            let out: Vec<f32> = n.iter().map(curve).collect();
             if !shown[v].is_empty() {
                 flick[v] += still_px
                     .iter()
@@ -197,7 +173,7 @@ fn main() {
                 lose[v] += (0..N).filter(|&i| r[i] > 0.95 && o[i] < 0.5).count();
             }
             if let Some(dir) = a.get(1) {
-                let pick: Vec<&[f32]> = vec![&shown[1], &shown[9], &r];
+                let pick: Vec<&[f32]> = vec![&shown[2], &shown[4], &r];
                 let mut out = format!("P6\n{} {H}\n255\n", W * 4).into_bytes();
                 for y in 0..H {
                     for t in 0..4 {
@@ -214,10 +190,10 @@ fn main() {
             }
         }
     }
-    println!("{:22} flicker  edge error  leak %   lost %", "");
+    println!("{:30} flicker  edge error  leak %   lost %", "");
     for v in 0..names.len() {
         println!(
-            "{:22} {:.5}  {:.4}      {:.3}    {:.3}",
+            "{:30} {:.5}  {:.4}      {:.3}    {:.3}",
             names[v],
             flick[v] / still as f64,
             edge[v] / en as f64,

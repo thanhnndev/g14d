@@ -23,9 +23,10 @@ fn main() {
     let mut g = Yuv::default();
     time("decode", &mut || d.decode(&jpeg, &mut g).unwrap());
     time("rgb", &mut || drop(image::rgb(&f, SIZE.1, SIZE.0)));
-    let mut s = blur::Smooth::default();
+    let mut s = g14d_camera::mask::Smooth::default();
+    let small = image::rgb(&f, SIZE.1, SIZE.0);
     time("smooth", &mut || {
-        s.add(&mask);
+        s.add(&mask, &small);
     });
     time("plain", &mut || blur::plain(&f, &mut out));
     time("blur", &mut || blur::blur(&f, Some(&mask), 0.5, &mut out));

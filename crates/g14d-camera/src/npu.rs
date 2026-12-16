@@ -121,6 +121,8 @@ impl Segmenter {
 pub struct Mask {
     pub mask: Vec<u8>,
     pub npu: Duration,
+    /// The picture it was made from.
+    pub rgb: Vec<f32>,
 }
 
 /// The segmenter on its own thread, at most one image at a time. Dropping it closes the NPU.
@@ -147,7 +149,11 @@ impl Worker {
                     }
                 };
                 for rgb in jobs_in {
-                    let r = s.run(&rgb).map(|mask| Mask { mask, npu: s.npu });
+                    let r = s.run(&rgb).map(|mask| Mask {
+                        mask,
+                        npu: s.npu,
+                        rgb,
+                    });
                     let failed = r.is_err();
                     if out.send(r).is_err() || failed {
                         return;

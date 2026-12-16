@@ -5,7 +5,7 @@ use g14d_camera::jpeg::{Decoder, Yuv};
 use g14d_camera::light::Light;
 use g14d_camera::npu::Segmenter;
 use g14d_camera::segment::SIZE;
-use g14d_camera::{blur::Smooth, image};
+use g14d_camera::{image, mask::Smooth};
 use std::path::Path;
 use std::time::Instant;
 /// The frame at half size at the bottom of the picture, `at` (0..1) from the left, its edges drawn out: a person
@@ -65,7 +65,8 @@ fn main() {
             };
             f = far(&f, at);
         }
-        smooth.add(&s.run(&image::rgb(&f, SIZE.1, SIZE.0)).unwrap());
+        let rgb = image::rgb(&f, SIZE.1, SIZE.0);
+        smooth.add(&s.run(&rgb).unwrap(), &rgb);
         let t = Instant::now();
         let h = framing::head(smooth.get());
         th += t.elapsed().as_secs_f64();

@@ -4,11 +4,12 @@
 //! Settings come as `key=value` lines on stdin (end of file: quit); state goes to the status file, rewritten once a
 //! second while the camera is on and on every change.
 
-use crate::blur::{self, Smooth};
+use crate::blur;
 use crate::framing::{self, FULL, Framer};
 use crate::image;
 use crate::jpeg::{Decoder, Yuv};
 use crate::light::Light;
+use crate::mask::Smooth;
 use crate::npu::Worker;
 use crate::preview::Preview;
 use crate::segment::SIZE;
@@ -238,7 +239,7 @@ impl Session {
         }
         match got {
             Ok(Some(m)) => {
-                self.smooth.add(&m.mask);
+                self.smooth.add(&m.mask, &m.rgb);
                 self.stats.npu.push(m.npu.as_secs_f32() * 1e3);
                 self.has_mask = true;
                 self.age = 0;

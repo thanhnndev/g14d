@@ -41,6 +41,12 @@ write. About 65 MB of the RSS is the open NPU context.
   up in an earlier series while a full release build ran on all cores.
 - **Mask quality.** int8 on the NPU against fp32: IoU median 0.994, p10 0.987 (64 recorded frames). Against MODNet, an
   independent model: Longpipe 0.962, its base tier 0.946, MediaPipe landscape 0.541.
+- **A steady mask** (`src/mask.rs`, 0.65 ms, checked with `examples/mask-check.rs`). Where the picture does not change,
+  a new mask is followed slowly; where it does, at once. Parts that are small beside the person, joined to them by a
+  thin bridge at most and not moving (a bag, a chair) are background. On 739 frames of a desk with a bag behind the
+  person, against the plain per-pixel smoothing before it: flicker in still places 0.00112 → 0.00026, background shown
+  sharp 1.48 → 0.73 %, edge error unchanged (0.101 → 0.103). Costs: after a fast turn the old outline can show for a
+  few frames, and a hand held still that does not touch the body in the picture is blurred after some seconds.
 - **The network.** 42 steps in 18 stages (`g14d_npu::ops::cnn`), one dispatch of 2.5 ms p50, 2.8 ms p99, bit-exact
   with the Rust reference on all 18 tensors it leaves in memory; 12,000 dispatches without a hang. The two outermost
   parts stay fp32 on the CPU, 0.95 ms together.
@@ -67,6 +73,7 @@ write. About 65 MB of the RSS is the open NPU context.
 - `--reconfig-teardown` made the 18-stage design hang at random (parts of up to 12 stages did not). The cause is not
   known; the design is built without it.
 - Measured with one person in one room.
+- At the edge of the webcam's picture a close, large head cannot be centred: there are no pixels beyond the edge.
 
 ## 1. What Windows offers, and what to build
 
@@ -139,6 +146,31 @@ The quality figures come from different datasets and cannot be compared with eac
 **To benchmark: Longpipe `small` and MediaPipe landscape**, with MODNet as an independent reference. Expected winner
 is Longpipe: finer mask (224×384 against 144×256), probably no squeeze-excite or hard-swish, which suits int8, and it
 has a separate optical-flow head for temporal stability. That is a guess until section 5 is measured.
+
+### Small models up to December 2026, measured
+
+Run on two recordings of this webcam (739 and 769 frames) at each model's own size; masks compared at 640×360. No model
+has ground truth here: the reference is the per-pixel median of the models of the other families (Longpipe tiers, RVM,
+PP-MattingV2, MODNet), every 8th frame. Numbers are desk recording / movement recording.
+
+| Model | Licence | Size | Flicker ×1000 | Edge error | Background kept % | Person lost % | CPU, 4 threads |
+|---|---|---|---|---|---|---|---|
+| **Longpipe `small`, 224×384 (in use)** | MIT | 3.6 MB | 1.69 / 1.08 | 0.096 / 0.121 | 0.57 / 0.15 | 0.33 / 1.17 | 8 ms |
+| Longpipe `medium`, 320×512 | MIT | 13 MB | 1.12 / 0.92 | 0.080 / 0.110 | 0.67 / 0.23 | 0.24 / 0.47 | 11 ms |
+| [LiteMatte](https://github.com/discipulab/LiteMatte) (December 2026), 96×176, own smoothing | MIT | 3 MB | 0.90 / 5.18 | 0.212 / 0.152 | 0.04 / 1.80 | 3.14 / 0.75 | 20 ms (PyTorch) |
+| [PP-MattingV2](https://github.com/yakhyo/ppmatting), 288×512 | Apache-2.0 | 36 MB | 1.36 / 2.67 | 0.108 / 0.087 | 0.79 / 0.30 | 0.87 / 0.65 | 36 ms |
+| [RVM](https://github.com/PeterL1n/RobustVideoMatting) MobileNetV3, 288×512 | **GPL-3.0** | 15 MB | 0.53 / 0.80 | 0.094 / 0.079 | 0.01 / 0.02 | 2.03 / 0.20 | 51 ms |
+| MODNet, 288×512 | Apache-2.0 | 26 MB | 1.32 / 2.11 | 0.105 / 0.104 | 0.03 / 0.06 | 4.00 / 3.68 | 64 ms |
+| MediaPipe landscape, 144×256 | Apache-2.0 | 0.25 MB | 3.51 / 30.8 | 0.168 / 0.160 | 0.22 / 8.36 | 7.74 / 2.08 | 5 ms |
+
+- Longpipe `small` stays. RVM is the steadiest, thanks to its memory between frames, but its licence does not fit an
+  MIT project. LiteMatte is too coarse at the edge.
+- `medium` is the one step up: with the same mask processing its edge error is 0.090 against 0.103, for 414 M instead
+  of 226 M multiply-accumulates. That difference is hard to see in the cut-outs, and the NPU time it needs is shared
+  with the mic, so it was not ported.
+- Large 2026 video models (MatAnyone 2, VideoMaMa++, SAM2Matting) were not tried: built for offline quality on a GPU.
+- A [November 2026 comparison for video calls](https://arxiv.org/abs/2611.14558) judges by eye only, without accuracy
+  numbers; it also puts RVM and MODNet first for soft edges.
 
 ## 4. Frame budget at 30 fps (33.3 ms)
 

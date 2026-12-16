@@ -6,6 +6,7 @@ pub mod graph;
 pub mod image;
 pub mod jpeg;
 pub mod light;
+pub mod mask;
 pub mod net;
 pub mod npu;
 pub mod onnx;

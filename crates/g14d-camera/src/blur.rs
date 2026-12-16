@@ -1,4 +1,4 @@
-//! Background blur: the mask smoothed over time, a wide Gaussian at 1/8 of the size that only mixes background
+//! Background blur: a wide Gaussian at 1/8 of the size that only mixes background
 //! pixels (so the person does not glow into it), and the blend, straight to the limited-range 4:2:0 the output wants.
 //!
 //! Planes are expanded sideways once per coarse row; every output row is then a vertical mix of two such rows, which
@@ -10,30 +10,6 @@ use crate::segment::SIZE;
 
 /// Coarse pixels are this many image pixels wide and high.
 const CELL: usize = 8;
-
-/// The mask of the frames so far, 0 (background) to 255.
-#[derive(Default)]
-pub struct Smooth(Vec<u8>);
-
-impl Smooth {
-    /// Mix in a new mask: small changes are mostly noise and follow slowly, large ones are movement and follow at once.
-    pub fn add(&mut self, new: &[u8]) {
-        if self.0.len() != new.len() {
-            self.0 = new.to_vec();
-        }
-        for (m, n) in self.0.iter_mut().zip(new) {
-            let d = *n as i32 - *m as i32;
-            let k = (d.abs() * 4 + 96).min(256);
-            *m = (*m as i32 + ((d * k + 128) >> 8)) as u8;
-        }
-    }
-    pub fn get(&self) -> &[u8] {
-        &self.0
-    }
-    pub fn reset(&mut self) {
-        self.0.clear();
-    }
-}
 
 /// Coarse rows widened to the output's width; an output row is a mix of two of them.
 pub(crate) struct Rows {
@@ -373,16 +349,5 @@ mod tests {
         f.y.fill(0);
         blur(&f, None, 1.0, &mut a);
         assert_eq!(a[640], 16);
-    }
-
-    #[test]
-    fn smoothing_follows_movement() {
-        let mut s = Smooth::default();
-        s.add(&[0, 100, 255]);
-        s.add(&[255, 100, 0]);
-        assert_eq!(s.get(), [255, 100, 0]);
-        s.add(&[245, 104, 0]);
-        let m = s.get();
-        assert!(m[0] > 248 && m[1] < 104, "{m:?}");
     }
 }

@@ -658,6 +658,8 @@ The mic keeps its deadline first. Design and sources: [docs/studio-effects.md](d
   `g14d_npu::ops::cnn`; fp32 ends on the CPU, 0.95 ms.
 - ☑ 8c. Background blur (2026-12-16): crate `g14d-camera`; 30 fps at 720p, 11 ms added, 27 % of one core, NPU 2.6 ms a
   frame; idle 0 wakeups and no NPU context; 0 late mic hops in 5 × 30 s.
+  Steadier mask (2026-12-16): flicker in still places 0.0011 → 0.0003, bags and chairs behind the person blurred;
+  seven small models up to December 2026 compared, Longpipe `small` kept ([table](docs/studio-effects.md#small-models-up-to-december-2026-measured)).
 - ☑ 8d. D-Bus `Camera`, child process of the daemon, saved state, `g14 camera`, GUI tile and page with live view.
 - ☑ 8e. Automatic framing from the person mask, no second network (head centre within 0.2 % of YuNet's, median).
 - ☑ 8f. Portrait light from the same mask (0.4 ms).

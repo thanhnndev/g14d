@@ -393,8 +393,9 @@ impl Status {
             .since
             .map_or(1.0, |t| t.elapsed().as_secs_f32())
             .max(0.001);
+        let head = s.framer.head.map_or((0.0, 0.0, 0.0), |h| (h.x, h.y, h.h));
         let more = format!(
-            "fps={:.1}\nlost={}\nold_mask={}\nadded_ms_p50={:.1}\nadded_ms_p99={:.1}\ntotal_ms_p50={:.1}\nnpu_ms_p50={:.2}\nnpu_ms_p99={:.2}\nview={:.3},{:.3},{:.3}\n",
+            "fps={:.1}\nlost={}\nold_mask={}\nadded_ms_p50={:.1}\nadded_ms_p99={:.1}\ntotal_ms_p50={:.1}\nnpu_ms_p50={:.2}\nnpu_ms_p99={:.2}\nview={:.3},{:.3},{:.3}\nhead={:.3},{:.3},{:.3}\n",
             t.frames as f32 / secs,
             t.lost,
             t.stale,
@@ -406,6 +407,9 @@ impl Status {
             s.framer.view.x,
             s.framer.view.y,
             s.framer.view.size,
+            head.0,
+            head.1,
+            head.2,
         );
         self.write(state, s.engine, &s.error, &more);
         s.stats = Stats {

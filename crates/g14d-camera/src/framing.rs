@@ -69,23 +69,32 @@ pub const FULL: View = View {
     size: 1.0,
 };
 
-/// The head's share of the shown height, how far down its centre sits, and the share it never exceeds.
-const HEAD: f32 = 0.45;
+/// What framing keeps constant: the head's share of the shown height (hair to chin), near or far, and how far down its
+/// centre sits. The zoom is only the result.
+const HEAD: f32 = 0.38;
 const CENTRE: f32 = 0.45;
-const LARGEST: f32 = 0.70;
-/// The view's size: at most 1.5 times zoom, and always some zoom, because the full picture has no room to move in.
-const CLOSEST: f32 = 0.67;
-const WIDEST: f32 = 0.80;
-/// Stiffness of the glide (about 1.5 s to arrive), and how long the head's position is averaged, in seconds.
-const GLIDE: f32 = 3.4;
+/// Close to the camera the head is larger than that already; the share it may grow to when zooming in to centre it.
+const LARGEST: f32 = 0.58;
+/// Smallest part of the picture shown: 2.5 times zoom, 432 of the webcam's 1080 lines.
+const CLOSEST: f32 = 0.40;
+/// The camera operator: stiffness of the pan and of the slower zoom, seconds the head's position and speed are averaged over, seconds to
+/// ease into a move, and how far ahead of a walking person to aim.
+const GLIDE: f32 = 4.0;
+const ZOOM: f32 = 2.5;
 const CALM: f32 = 0.25;
+const EASE: f32 = 0.25;
+const AHEAD: f32 = 0.7;
+/// A hand at the head makes it look larger for a moment; its size is averaged over this many seconds.
+const SIZED: f32 = 1.2;
 
 impl View {
     fn on(h: Head) -> View {
-        // Only the head's size decides the zoom, not where it is: moving sideways pans and does not zoom.
+        // A head off the middle can only be centred by a view small enough to move there.
+        let centred = 2.0 * h.x.min(1.0 - h.x);
         let size = (h.h / HEAD)
-            .clamp(CLOSEST, WIDEST)
-            .max((h.h / LARGEST).min(1.0));
+            .min(centred)
+            .max(h.h / LARGEST)
+            .clamp(CLOSEST, 1.0);
         let edge = size / 2.0;
         View {
             x: h.x.clamp(edge, 1.0 - edge),
@@ -108,10 +117,16 @@ impl View {
 /// Follows the head: stays still for small movements, then glides.
 pub struct Framer {
     pub view: View,
+    /// The head of the last frame.
+    pub head: Option<Head>,
     speed: [f32; 3],
     goal: View,
     /// The head, averaged over the last moments.
     calm: Option<Head>,
+    /// Its averaged speed sideways, per second.
+    walk: f32,
+    /// The goal, eased into.
+    aim: View,
     /// Seconds the head has been away from the goal, or missing.
     away: f32,
     /// The same for a small offset, which may stay longer before it is corrected.
@@ -124,9 +139,12 @@ impl Default for Framer {
     fn default() -> Self {
         Framer {
             view: FULL,
+            head: None,
             speed: [0.0; 3],
             goal: FULL,
             calm: None,
+            walk: 0.0,
+            aim: FULL,
             away: 0.0,
             aside: 0.0,
             following: false,
@@ -138,6 +156,7 @@ impl Default for Framer {
 impl Framer {
     /// One frame of `dt` seconds. `on` false glides back to the full picture.
     pub fn step(&mut self, head: Option<Head>, on: bool, dt: f32) -> View {
+        self.head = head;
         match head {
             _ if !on => self.goal = FULL,
             None => {
@@ -145,21 +164,32 @@ impl Framer {
                 if self.lost > 2.0 {
                     self.goal = FULL;
                     self.calm = None;
+                    self.walk = 0.0;
                 }
             }
             Some(h) => {
                 self.lost = 0.0;
                 let k = 1.0 - (-dt / CALM).exp();
                 let c = self.calm.get_or_insert(h);
-                for (a, b) in [
-                    (&mut c.x, h.x),
-                    (&mut c.y, h.y),
-                    (&mut c.w, h.w),
-                    (&mut c.h, h.h),
+                let before = c.x;
+                let slow = 1.0 - (-dt / SIZED).exp();
+                for (a, b, k) in [
+                    (&mut c.x, h.x, k),
+                    (&mut c.y, h.y, k),
+                    (&mut c.w, h.w, slow),
+                    (&mut c.h, h.h, slow),
                 ] {
                     *a += (b - *a) * k;
                 }
-                let t = View::on(*c);
+                let q = 1.0 - (-dt / (2.0 * CALM)).exp();
+                self.walk += ((c.x - before) / dt - self.walk) * q;
+                // Small sways are not walking.
+                let walk = self.walk.signum() * (self.walk.abs() - 0.03).max(0.0);
+                let ahead = (walk * AHEAD).clamp(-0.12, 0.12);
+                let t = View::on(Head {
+                    x: (c.x + ahead).clamp(0.0, 1.0),
+                    ..*c
+                });
                 let g = self.goal;
                 let off = |a: View, place: f32, size: f32| {
                     (t.x - a.x).abs().max((t.y - a.y).abs()) > place * a.size
@@ -184,12 +214,27 @@ impl Framer {
                 }
             }
         }
-        // Critically damped spring.
-        const W: f32 = GLIDE;
+        // Ease into the move, then a critically damped spring: no jump in speed or in acceleration.
+        let k = 1.0 - (-dt / EASE).exp();
+        for (a, g) in [
+            (&mut self.aim.x, self.goal.x),
+            (&mut self.aim.y, self.goal.y),
+            (&mut self.aim.size, self.goal.size),
+        ] {
+            *a += (g - *a) * k;
+            if (g - *a).abs() < 1e-4 {
+                *a = g;
+            }
+        }
         let v = [&mut self.view.x, &mut self.view.y, &mut self.view.size];
-        let goal = [self.goal.x, self.goal.y, self.goal.size];
-        for ((p, s), g) in v.into_iter().zip(&mut self.speed).zip(goal) {
-            let a = W * W * (g - *p) - 2.0 * W * *s;
+        let goal = [self.aim.x, self.aim.y, self.aim.size];
+        for (((p, s), g), w) in v
+            .into_iter()
+            .zip(&mut self.speed)
+            .zip(goal)
+            .zip([GLIDE, GLIDE, ZOOM])
+        {
+            let a = w * w * (g - *p) - 2.0 * w * *s;
             *s += a * dt;
             *p += *s * dt;
             if (g - *p).abs() < 2e-4 && s.abs() < 1e-3 {
@@ -267,6 +312,11 @@ mod tests {
         assert!((h.x * 384.0 - 150.0).abs() < 3.0, "{h:?}");
         assert!((h.y * 224.0 - 90.0).abs() < 8.0, "{h:?}");
         assert!((h.h * 224.0 - 65.0).abs() < 12.0, "{h:?}");
+        // From far away to close: the size is right, so the share can be.
+        for hw in [22.0, 28.0, 40.0, 70.0] {
+            let h = head(&person(200.0, 90.0, hw)).unwrap();
+            assert!((h.h * 224.0 / (hw * 1.3) - 1.0).abs() < 0.2, "{hw}: {h:?}");
+        }
         assert_eq!(head(&vec![0; SIZE.0 * SIZE.1]), None);
         // The whole picture is person: still an answer inside it.
         let h = head(&vec![255; SIZE.0 * SIZE.1]).unwrap();
@@ -299,7 +349,7 @@ mod tests {
             assert_eq!(f.step(Some(Head { x, ..h }), true, 1.0 / 30.0), last);
         }
         // Nobody there: back to the full picture.
-        for _ in 0..200 {
+        for _ in 0..300 {
             f.step(None, true, 1.0 / 30.0);
         }
         assert_eq!(f.view, FULL);
@@ -307,26 +357,32 @@ mod tests {
 
     #[test]
     fn centres_a_large_head_too() {
-        // Close to the camera and off to the side: the view moves towards it without growing the head too much.
+        // Close to the camera and off to the side: centred as far as the head's share allows.
         let h = Head {
-            x: 0.36,
+            x: 0.42,
             y: 0.55,
             w: 0.2,
-            h: 0.42,
+            h: 0.5,
         };
         let p = View::on(h).place(h);
-        assert!((p.x - 0.5).abs() < 0.06 && p.h <= LARGEST + 0.01, "{p:?}");
-        // The usual seat at a laptop, a head half as tall as the picture: there is room to follow it.
-        let at = |x| View::on(Head { x, h: 0.5, ..h });
-        assert!((at(0.42).place(Head { x: 0.42, ..h }).x - 0.5).abs() < 0.01);
-        assert!(at(0.58).x - at(0.42).x > 0.15 && at(0.58).size == at(0.42).size);
-        // With room around it, it is centred.
-        let h = Head {
-            x: 0.4,
-            h: 0.25,
-            ..h
-        };
-        assert!((View::on(h).place(h).x - 0.5).abs() < 0.01);
+        assert!((p.x - 0.5).abs() < 0.03 && p.h <= LARGEST + 0.01, "{p:?}");
+    }
+
+    #[test]
+    fn near_or_far_the_head_has_the_same_share() {
+        for h in [0.16, 0.2, 0.25, 0.3, 0.36] {
+            let h = Head {
+                x: 0.5,
+                y: 0.45,
+                w: 0.1,
+                h,
+            };
+            let p = View::on(h).place(h);
+            assert!(
+                (p.h - HEAD).abs() < 0.01 && (p.x - 0.5).abs() < 0.01,
+                "{p:?}"
+            );
+        }
     }
 
     #[test]

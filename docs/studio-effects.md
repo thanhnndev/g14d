@@ -54,13 +54,14 @@ write. About 65 MB of the RSS is the open NPU context.
 - **Framing** reads the head from the person mask, so it needs no second network. Against YuNet on 112 recorded frames:
   found in all of them, centre off by 0.2 % of the face width (median), p5 −10 %, p95 +7 %. Cost 0.01 ms plus 1.3 ms
   to cut and scale. The webcam opens at 1080p so that there are pixels to cut from.
-- **Framing is calm** (third version, after live use). The first zoomed up to 2× and moved hard; the second showed the
-  full picture for a head half as tall as it, the usual seat at a laptop, so it never moved. Now the head's size alone
-  sets the zoom, 1.25× to 1.5× (less only for a head over 56 % of the picture), so there is always room to pan and
-  moving sideways does not zoom. The glide takes about 1.5 s; small offsets are corrected after 1.2 s. With simulated
-  heads (`examples/framing-motion.rs`), first → third version: shifting seat: peak pan 0.57 → 0.28 picture widths/s,
-  acceleration 5.0 → 1.7; sitting close and swaying: the view moves 86 → 8 % of the time; near the edge: zoom 1.88 →
-  1.25×, but the head stays 0.19 widths off centre (was 0.03). `view=` in the camera's status shows centre and size.
+- **Framing keeps the head's share of the picture**: 38 % of the height, hair to chin, from near to far (zoom up to 2.5×,
+  a head of 15 % of the webcam's picture). A head that is larger already is shown as wide as possible; zooming in to
+  centre it stops at 58 %. The view moves like a camera operator: it ignores small sways, eases in and out (no jump in
+  speed or acceleration), aims a little ahead of someone walking, and zooms slower than it pans. The head's size is
+  averaged over 1.2 s, because a hand at the head makes it look larger for a moment; on the webcam that made the zoom
+  wander between 1.0× and 1.3×. Simulated heads (`examples/framing-motion.rs`), first version → now: shifting seat:
+  acceleration 5.0 → 1.4 picture widths/s²; sitting close and swaying: the view moves 86 → 13 % of the time.
+  `view=` and `head=` in the status file show both.
 - **Portrait light** lifts the face by 25 of 255 (median, strength 50 %) when its brightness is 84; background, black
   and white do not change. 0.4 ms.
 - **Mirror** swaps left and right for the applications too (`g14 camera mirror on`); off by default.

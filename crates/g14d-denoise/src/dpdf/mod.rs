@@ -59,7 +59,8 @@ impl Builds<'_> {
     }
 }
 
-/// The three NPU designs of one model.
+/// The network as three NPU designs, each with its own context and dispatch, and the host in between: how it ran
+/// before [`npu::NpuHop`]. Kept as the reference for it ([`Dpdfnet::open_npu_parts`]).
 #[cfg(feature = "npu")]
 pub struct NpuParts {
     pub enc: npu::NpuEnc,
@@ -118,7 +119,9 @@ pub struct Dpdfnet {
     /// The enhanced spectrum of the hop.
     enh: Vec<f32>,
     #[cfg(feature = "npu")]
-    npu: Option<Box<NpuParts>>,
+    npu: Option<Box<npu::NpuHop>>,
+    #[cfg(feature = "npu")]
+    parts: Option<Box<NpuParts>>,
 }
 
 impl Dpdfnet {
@@ -150,6 +153,8 @@ impl Dpdfnet {
             enh: vec![0.0; 2 * NB],
             #[cfg(feature = "npu")]
             npu: None,
+            #[cfg(feature = "npu")]
+            parts: None,
         })
     }
 
@@ -160,8 +165,17 @@ impl Dpdfnet {
     /// Run on the NPU from the next hop on (state starts over).
     #[cfg(feature = "npu")]
     pub fn open_npu(&mut self, b: &Builds) -> Result<()> {
-        let p = NpuParts::open(&self.model, b)?;
+        let p = npu::NpuHop::open(&self.model, b)?;
         self.npu = Some(Box::new(p));
+        self.reset();
+        Ok(())
+    }
+
+    /// [`Self::open_npu`] with the three designs of [`NpuParts`]: the same output, slower.
+    #[cfg(feature = "npu")]
+    pub fn open_npu_parts(&mut self, b: &Builds) -> Result<()> {
+        let p = NpuParts::open(&self.model, b)?;
+        self.parts = Some(Box::new(p));
         self.reset();
         Ok(())
     }
@@ -171,6 +185,7 @@ impl Dpdfnet {
         #[cfg(feature = "npu")]
         {
             self.npu = None;
+            self.parts = None;
         }
         self.reset();
     }
@@ -178,7 +193,7 @@ impl Dpdfnet {
     pub fn on_npu(&self) -> bool {
         #[cfg(feature = "npu")]
         {
-            self.npu.is_some()
+            self.npu.is_some() || self.parts.is_some()
         }
         #[cfg(not(feature = "npu"))]
         {
@@ -196,21 +211,27 @@ impl Dpdfnet {
         }
         self.stft.rfft(&self.frame, &mut self.spec);
         #[cfg(feature = "npu")]
-        let hooks = match self.npu.as_deref_mut() {
-            Some(p) => model::Hooks {
+        let hooks = match (self.npu.as_deref_mut(), self.parts.as_deref_mut()) {
+            (Some(w), _) => model::Hooks {
+                whole: Some(w),
+                ..Default::default()
+            },
+            (_, Some(p)) => model::Hooks {
                 enc: Some(&mut p.enc),
                 rnns: Some(&mut p.rnns),
                 mid_dec: Some(&mut p.mid_dec),
                 ..Default::default()
             },
-            None => model::Hooks::default(),
+            _ => model::Hooks::default(),
         };
         #[cfg(not(feature = "npu"))]
         let hooks = model::Hooks::default();
         self.model
             .hop_mid(&mut self.st, &self.spec, hooks, &mut self.enh);
         #[cfg(feature = "npu")]
-        if let Some(e) = self.npu.as_deref().and_then(|p| p.fail()) {
+        if let Some(e) = (self.npu.as_deref().and_then(|p| p.fail.as_deref()))
+            .or(self.parts.as_deref().and_then(|p| p.fail()))
+        {
             return Err(e.to_string());
         }
         self.spec.copy_from_slice(&self.enh);
@@ -227,8 +248,13 @@ impl Dpdfnet {
     pub fn reset(&mut self) {
         *self.st = (*self.init).clone();
         #[cfg(feature = "npu")]
-        if let Some(p) = self.npu.as_deref_mut() {
-            p.reset();
+        {
+            if let Some(p) = self.npu.as_deref_mut() {
+                p.reset();
+            }
+            if let Some(p) = self.parts.as_deref_mut() {
+                p.reset();
+            }
         }
         self.buf.fill(0.0);
         self.ola.fill(0.0);

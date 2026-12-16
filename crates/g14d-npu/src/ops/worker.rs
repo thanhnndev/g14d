@@ -730,12 +730,15 @@ impl Design {
     }
 
     pub fn mlir(&self) -> String {
+        self.mlir_with(&self.own_io())
+    }
+
+    fn mlir_with(&self, io: &HostIo) -> String {
         // kernels take the arena as a fixed nominal type (they get a bare pointer and are told offsets), and each core
         // reinterprets its own arena, of its own size, to that type
         let ar = "memref<64xi8>".to_string();
         let wt = memref(2 * CH, "i8");
         let el = |i: usize| memref(HDR + self.fifos[i].bytes, "i8");
-        let lay = self.host_layout();
         let mut m = String::new();
         let _ = writeln!(m, "module {{\n  aie.device({}) {{", self.device());
         for k in 0..self.workers.len() {
@@ -1016,95 +1019,84 @@ impl Design {
             );
         }
         // runtime sequence
-        let (ti, tw, to) = (lay.in_bytes, lay.w_bytes, lay.out_bytes);
-        let _ = writeln!(
-            m,
-            "    aie.runtime_sequence(%in: {}, %wts: {}, %out: {}) {{",
-            memref(ti, "i8"),
-            memref(tw, "i8"),
-            memref(to, "i8")
-        );
-        let mut tasks = vec![];
-        let mut t = 0;
-        let mut task = |m: &mut String, fifo: String, b: String, token: bool| {
-            t += 1;
-            let tok = if token { " {issue_token = true}" } else { "" };
+        let params: Vec<String> = io
+            .args
+            .iter()
+            .map(|(a, n)| format!("{a}: {}", memref(*n, "i8")))
+            .collect();
+        let _ = writeln!(m, "    aie.runtime_sequence({}) {{", params.join(", "));
+        for (i, t) in io.tasks.iter().enumerate() {
+            let t = t.text(&io.args);
             let _ = writeln!(
                 m,
-                "      %t{t} = aiex.dma_configure_task_for @{fifo} {{\n        {b}\n        aie.end\n      }}{tok}\n      aiex.dma_start_task(%t{t})"
+                "      %t{n} = {t}\n      aiex.dma_start_task(%t{n})",
+                n = i + 1
             );
-            t
-        };
-        for &(f, off) in &lay.ins {
-            let n = self.fifos[f].count * (HDR + self.fifos[f].bytes);
-            tasks.push((
-                task(
-                    &mut m,
-                    format!("f{f}"),
-                    bd("%in", ti, off, contiguous(n, 1)),
-                    false,
-                ),
-                false,
-            ));
         }
-        for (k, _) in self.workers.iter().enumerate() {
-            // the state payload, then the weights, through the worker's weight FIFO
-            if let Some(&(_, off, n)) = lay.states.iter().find(|s| s.0 == k) {
-                tasks.push((
-                    task(
-                        &mut m,
-                        format!("w{k}"),
-                        bd("%wts", tw, off + HDR, contiguous(n, 1)),
-                        false,
-                    ),
-                    false,
-                ));
-            }
-            if let Some(&(_, off, n)) = lay.weights.iter().find(|s| s.0 == k) {
-                tasks.push((
-                    task(
-                        &mut m,
-                        format!("w{k}"),
-                        bd("%wts", tw, off, contiguous(n, 1)),
-                        false,
-                    ),
-                    false,
-                ));
+        for (i, t) in io.tasks.iter().enumerate() {
+            if t.out {
+                let _ = writeln!(m, "      aiex.dma_await_task(%t{})", i + 1);
             }
         }
-        for &(f, off) in &lay.outs {
-            let n = self.fifos[f].count * (HDR + self.fifos[f].bytes);
-            tasks.push((
-                task(
-                    &mut m,
-                    format!("f{f}"),
-                    bd("%out", to, off, contiguous(n, 1)),
-                    true,
-                ),
-                true,
-            ));
-        }
-        for &(k, off, n) in &lay.states {
-            tasks.push((
-                task(
-                    &mut m,
-                    format!("s{k}"),
-                    bd("%wts", tw, off, contiguous(HDR + n, 1)),
-                    true,
-                ),
-                true,
-            ));
-        }
-        for &(id, out) in &tasks {
-            if out {
-                let _ = writeln!(m, "      aiex.dma_await_task(%t{id})");
-            }
-        }
-        for &(id, _) in &tasks {
-            let _ = writeln!(m, "      aiex.dma_free_task(%t{id})");
+        for i in 0..io.tasks.len() {
+            let _ = writeln!(m, "      aiex.dma_free_task(%t{})", i + 1);
         }
         let _ = writeln!(m, "    }}\n  }}\n}}");
         m
+    }
+
+    /// The runtime sequence of a design run on its own: three buffers (inputs, weights, outputs), one transfer per
+    /// FIFO.
+    fn own_io(&self) -> HostIo {
+        let lay = self.host_layout();
+        let mut tasks = vec![];
+        let size = |f: usize| self.fifos[f].count * (HDR + self.fifos[f].bytes);
+        for &(f, off) in &lay.ins {
+            tasks.push(Task::one(format!("f{f}"), 0, off, size(f), false));
+        }
+        self.weight_tasks(&lay, 1, 0, &mut tasks);
+        for &(f, off) in &lay.outs {
+            tasks.push(Task::one(format!("f{f}"), 2, off, size(f), true));
+        }
+        self.state_tasks(&lay, 1, 0, &mut tasks);
+        HostIo {
+            args: vec![
+                ("%in", lay.in_bytes),
+                ("%wts", lay.w_bytes),
+                ("%out", lay.out_bytes),
+            ],
+            tasks,
+        }
+    }
+
+    /// Per worker the state payload, then the weights, through its weight FIFO, from `base` on in argument `arg`.
+    pub(super) fn weight_tasks(
+        &self,
+        lay: &HostLayout,
+        arg: usize,
+        base: usize,
+        tasks: &mut Vec<Task>,
+    ) {
+        for k in 0..self.workers.len() {
+            if let Some(&(_, off, n)) = lay.states.iter().find(|s| s.0 == k) {
+                tasks.push(Task::one(format!("w{k}"), arg, base + off + HDR, n, false));
+            }
+            if let Some(&(_, off, n)) = lay.weights.iter().find(|s| s.0 == k) {
+                tasks.push(Task::one(format!("w{k}"), arg, base + off, n, false));
+            }
+        }
+    }
+
+    pub(super) fn state_tasks(
+        &self,
+        lay: &HostLayout,
+        arg: usize,
+        base: usize,
+        tasks: &mut Vec<Task>,
+    ) {
+        for &(k, off, n) in &lay.states {
+            tasks.push(Task::one(format!("s{k}"), arg, base + off, HDR + n, true));
+        }
     }
 
     /// A stable key for what [`Self::build`] produces: [`super::cache::key`] over the MLIR and every kernel source
@@ -1169,33 +1161,27 @@ impl Design {
     /// an entry device `@main` whose sequence `@run` configures it. A plain device in a full ELF has no PDI load in
     /// its control code (the run never starts, with XRT too); `aiex.configure` puts the load there, as for chains.
     pub fn elf_mlir(&self) -> String {
-        let m = self.mlir();
+        let io = self.own_io();
+        let mut c = crate::mlir::Chain::new();
+        let t: Vec<String> = io.args.iter().map(|(_, n)| memref(*n, "i8")).collect();
+        let names: Vec<&str> = io.args.iter().map(|a| a.0).collect();
+        c.stage("w", "s", &self.stage_device("w", &io), &names, &t);
+        let params: Vec<(&str, String)> = names.into_iter().zip(t).collect();
+        c.module("main", &self.device(), &params)
+    }
+
+    /// The device of [`Self::mlir_with`] as a stage of a [`crate::mlir::Chain`]: named, with the sequence `@s`.
+    pub(super) fn stage_device(&self, name: &str, io: &HostIo) -> String {
+        let m = self.mlir_with(io);
         let head = format!("module {{\n  aie.device({}) {{\n", self.device());
         let body = m
             .strip_prefix(&head)
             .and_then(|b| b.trim_end().strip_suffix('}'))
             .expect("worker MLIR shape");
-        let device = format!(
-            "  aie.device({}) @w {{\n{}",
+        format!(
+            "  aie.device({}) @{name} {{\n{}",
             self.device(),
             body.replacen("aie.runtime_sequence(", "aie.runtime_sequence @s(", 1)
-        );
-        let lay = self.host_layout();
-        let t = [
-            crate::mlir::memref(lay.in_bytes, "i8"),
-            crate::mlir::memref(lay.w_bytes, "i8"),
-            crate::mlir::memref(lay.out_bytes, "i8"),
-        ];
-        let mut c = crate::mlir::Chain::new();
-        c.stage("w", "s", &device, &["%in", "%wts", "%out"], &t);
-        c.module(
-            "main",
-            &self.device(),
-            &[
-                ("%in", t[0].clone()),
-                ("%wts", t[1].clone()),
-                ("%out", t[2].clone()),
-            ],
         )
     }
 
@@ -1216,13 +1202,81 @@ impl Design {
         dir: &std::path::Path,
         tc: &crate::toolchain::Toolchain,
     ) -> Result<(), String> {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let src_dir = dir.join("src");
-        super::write_kernel_sources(&src_dir).map_err(|e| e.to_string())?;
-        for (src, obj, defs) in self.kernels() {
-            tc.compile_kernel(&src_dir.join(src), &dir.join(obj), &defs)?;
-        }
+        compile_kernels(&self.kernels(), dir, tc)?;
         std::fs::write(dir.join("aie.mlir"), self.mlir()).map_err(|e| e.to_string())
+    }
+}
+
+pub(super) fn compile_kernels(
+    kernels: &[(String, String, Vec<String>)],
+    dir: &std::path::Path,
+    tc: &crate::toolchain::Toolchain,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let src_dir = dir.join("src");
+    super::write_kernel_sources(&src_dir).map_err(|e| e.to_string())?;
+    for (src, obj, defs) in kernels {
+        tc.compile_kernel(&src_dir.join(src), &dir.join(obj), defs)?;
+    }
+    Ok(())
+}
+
+/// The host side of a design's runtime sequence: its buffer arguments and the shim transfers, in order.
+pub(super) struct HostIo {
+    /// (SSA name, bytes)
+    pub(super) args: Vec<(&'static str, usize)>,
+    pub(super) tasks: Vec<Task>,
+}
+
+/// One shim transfer: the pieces (argument, offset, bytes) one after another, the whole list `repeat` times with every
+/// offset `step` bytes further on each time.
+pub(super) struct Task {
+    pub(super) fifo: String,
+    pub(super) pieces: Vec<(usize, usize, usize)>,
+    pub(super) repeat: usize,
+    pub(super) step: usize,
+    pub(super) out: bool,
+}
+
+impl Task {
+    pub(super) fn one(fifo: String, arg: usize, off: usize, len: usize, out: bool) -> Task {
+        Task {
+            fifo,
+            pieces: vec![(arg, off, len)],
+            repeat: 1,
+            step: 0,
+            out,
+        }
+    }
+    /// A chain of buffer descriptors. The repeats are the descriptors' iteration dimension: each descriptor steps once
+    /// per run of the chain (`repeat_count` + 1 runs).
+    fn text(&self, args: &[(&'static str, usize)]) -> String {
+        let mut s = format!("aiex.dma_configure_task_for @{} {{\n", self.fifo);
+        for (i, &(a, off, len)) in self.pieces.iter().enumerate() {
+            let (name, total) = args[a];
+            assert!(off + (self.repeat - 1) * self.step + len <= total);
+            let (sizes, mut strides) = contiguous(len, self.repeat);
+            strides[0] = self.step;
+            if i > 0 {
+                let _ = writeln!(s, "      ^bb{i}:");
+            }
+            let _ = writeln!(s, "        {}", bd(name, total, off, (sizes, strides)));
+            if i + 1 < self.pieces.len() {
+                let _ = writeln!(s, "        aie.next_bd ^bb{}", i + 1);
+            }
+        }
+        let _ = write!(s, "        aie.end\n      }}");
+        let mut at = vec![];
+        if self.out {
+            at.push("issue_token = true".to_string());
+        }
+        if self.repeat > 1 {
+            at.push(format!("repeat_count = {} : i32", self.repeat - 1));
+        }
+        if !at.is_empty() {
+            let _ = write!(s, " {{{}}}", at.join(", "));
+        }
+        s
     }
 }
 
@@ -1303,9 +1357,12 @@ impl Session {
             + k * (HDR + d.fifos[fifo].bytes);
         &self.design.buffer(Self::OUT)[off + HDR..off + HDR + d.fifos[fifo].bytes]
     }
-    /// Zero every worker's state (the host copy of the weight buffer never holds anything else there): the next run
-    /// syncs the weight buffer again.
+    /// Zero every worker's state: the next run syncs the weight buffer again.
     pub fn reset_state(&mut self) {
+        for &(_, off, n) in &self.layout.states {
+            // written, not only synced: a sync of lines the host has not touched leaves what the NPU wrote
+            self.design.buffer_mut(Self::W)[off..off + HDR + n].fill(0);
+        }
         self.first = true;
     }
     pub fn run(&mut self, timeout_ms: u32) -> crate::host::Result<()> {

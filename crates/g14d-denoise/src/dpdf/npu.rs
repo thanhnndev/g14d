@@ -868,41 +868,44 @@ fn get_bf16(b: &[u8], n: usize) -> Vec<f32> {
         .collect()
 }
 
-impl Enc for NpuEnc {
-    fn run(&mut self, erb_buf: &[f32], df_buf: &[f32]) -> ([Vec<f32>; 4], Vec<f32>, Vec<f32>) {
-        const NB: usize = super::model::NB;
-        const NDF: usize = 96;
-        let buf = self.s.input(5, 0, &self.d);
-        buf[..HDR].fill(0);
-        for p in 0..NDF {
-            for j in 0..24 {
+/// Element `k` of the encoders' input FIFO `fifo` (0: ERB strips, 5: DF) from the last three frames of features: per
+/// position the 3×3 taps conv0 sees, as bf16.
+fn patches(fifo: usize, k: usize, erb_buf: &[f32], df_buf: &[f32], buf: &mut [u8]) {
+    const NB: usize = super::model::NB;
+    const NDF: usize = 96;
+    buf.fill(0);
+    let rows = &mut buf[HDR..];
+    if fifo == 5 {
+        for (p, row) in rows.chunks_mut(2 * 24).enumerate() {
+            for (j, v) in row.chunks_mut(2).take(18).enumerate() {
                 let (half, t, k) = (j / 9, (j % 9) / 3, j % 3);
-                let i = p as isize + k as isize - 1;
-                let v = if j < 18 && i >= 0 && (i as usize) < NDF {
-                    df_buf[(t * 2 + half) * NDF + i as usize]
-                } else {
-                    0.0
-                };
-                let o = HDR + 2 * (p * 24 + j);
-                buf[o..o + 2].copy_from_slice(&bf16(v).to_le_bytes());
+                let i = (p + k).wrapping_sub(1);
+                if i < NDF {
+                    v.copy_from_slice(&bf16(df_buf[(t * 2 + half) * NDF + i]).to_le_bytes());
+                }
             }
         }
-        for s in 0..10 {
-            let buf = self.s.input(0, s, &self.d);
-            buf[..HDR].fill(0);
-            for r in 0..STRIP_ROWS {
-                let p = 48 * s as isize - 1 + r as isize;
-                for j in 0..16 {
-                    let (t, k) = (j / 3, j % 3);
-                    let i = p + k as isize - 1;
-                    let v = if j < 9 && p >= 0 && p < 480 && i >= 0 && i < 480 {
-                        erb_buf[t * NB + i as usize]
-                    } else {
-                        0.0
-                    };
-                    let o = HDR + 2 * (r * 16 + j);
-                    buf[o..o + 2].copy_from_slice(&bf16(v).to_le_bytes());
-                }
+        return;
+    }
+    for (r, row) in rows.chunks_mut(2 * 16).enumerate() {
+        let p = (48 * k + r).wrapping_sub(1);
+        if p >= 480 {
+            continue;
+        }
+        for (j, v) in row.chunks_mut(2).take(9).enumerate() {
+            let i = (p + j % 3).wrapping_sub(1);
+            if i < 480 {
+                v.copy_from_slice(&bf16(erb_buf[j / 3 * NB + i]).to_le_bytes());
+            }
+        }
+    }
+}
+
+impl Enc for NpuEnc {
+    fn run(&mut self, erb_buf: &[f32], df_buf: &[f32]) -> ([Vec<f32>; 4], Vec<f32>, Vec<f32>) {
+        for (f, count) in [(5, 1), (0, 10)] {
+            for k in 0..count {
+                patches(f, k, erb_buf, df_buf, self.s.input(f, k, &self.d));
             }
         }
         let t = std::time::Instant::now();
@@ -1695,5 +1698,196 @@ impl Drop for NpuMidDec {
             return;
         }
         report("mid+dec", &self.times);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The whole hop in one dispatch: the three combined designs as the stages of one program, each reading the earlier
+// stages' outputs in DDR. This is what runs; the three designs above are the reference it is checked against.
+
+use super::model::Whole;
+use g14d_npu::ops::program::{Feed, Piece, Program, Session as ProgramSession};
+
+const ENC: usize = 0;
+const RNN: usize = 1;
+const DEC: usize = 2;
+/// (stage, fifo) of what the host fills and reads.
+const ERB: (usize, usize) = (ENC, 0);
+const DF: (usize, usize) = (ENC, 5);
+const C0: (usize, usize) = (ENC, 6);
+/// The last four frames of c0, oldest first (the fifth comes from the encoders).
+const C0_HIST: (usize, usize) = (DEC, 11);
+const MASK: (usize, usize) = (DEC, 10);
+const QP: (usize, usize) = (DEC, 12);
+
+/// The program, and the FIFO of the mid stage's coefficients in its last stage.
+pub fn hop_program(m: &Model) -> Result<(Program, usize), String> {
+    let enc = enc_design(m);
+    let (de, dd) = (rnn_design(&m.dprnn_erb, 40), rnn_design(&m.dprnn_df, 48));
+    let (na, nb) = (de.fifos.len(), dd.fifos.len());
+    let (rnns, base) = Design::combine(vec![de, dd]);
+    let (rnn_in, rnn_out) = ([0, base[1]], [na - 1, base[1] + nb - 1]);
+    let (mut dec, base) = Design::combine(vec![dec_design(m), design(m)]);
+    dec.connect(base[1] + 2, 13); // the mid stage's d into the decoder
+    let mid = base[1] - 1; // one lower: FIFO 13 was removed
+    let mut stages = vec![enc, rnns, dec];
+    let cols = stages.iter().map(Design::min_columns).max().unwrap();
+    for d in &mut stages {
+        d.cap_columns(cols)?;
+    }
+    let row = 2 * 64; // bytes of a bf16 row of 64 channels
+    let (e0, e1, e2, e3, xd) = (1, 2, 3, 4, 7);
+    let part = |from, off, len| Piece {
+        from: Some(from),
+        off,
+        len,
+    };
+    let own = |off, len| Piece {
+        from: None,
+        off,
+        len,
+    };
+    let once = |stage, fifo, pieces| Feed {
+        stage,
+        fifo,
+        pieces,
+        repeat: 1,
+        step: 0,
+    };
+    let el = |rows: usize| HDR + rows * row;
+    let strip = el(STRIP_ROWS);
+    let feeds = vec![
+        // The header carries the reset flag. The first ERB core writes the header of e1 before it has read its own,
+        // so the flag does not come through with e3: take the DF path's.
+        once(
+            RNN,
+            rnn_in[0],
+            vec![part((ENC, xd), 0, HDR), part((ENC, e3), HDR, 40 * row)],
+        ),
+        once(RNN, rnn_in[1], vec![part((ENC, xd), 0, el(48))]),
+        // xe, filled up with zeros to the size of xd, then xd
+        once(
+            DEC,
+            mid,
+            vec![
+                part((RNN, rnn_out[0]), 0, el(40)),
+                own(0, 8 * row),
+                part((RNN, rnn_out[1]), 0, el(48)),
+            ],
+        ),
+        once(
+            DEC,
+            0,
+            vec![part((ENC, e3), 0, el(40)), part((ENC, e2), HDR, 80 * row)],
+        ),
+        once(DEC, 2, vec![part((ENC, e1), 0, el(160))]),
+        // The decoder's 15 strips (rows 32m-1 .. 32m+34) out of the encoder's 10 (rows 48s-1 .. 48s+50): three of
+        // them lie in two of the encoder's. The 64 bytes before the first row stand in for the header, which the
+        // decoder does not read.
+        Feed {
+            stage: DEC,
+            fifo: 8,
+            pieces: vec![
+                part((ENC, e0), 0, el(XROWS)),
+                part((ENC, e0), 32 * row, el(20)),
+                part((ENC, e0), strip + HDR + 4 * row, 16 * row),
+                part((ENC, e0), strip + 16 * row, el(XROWS)),
+            ],
+            repeat: 5,
+            step: 2 * strip,
+        },
+        once(
+            DEC,
+            C0_HIST.1,
+            vec![own(0, 4 * el(96)), part(C0, 0, el(96))],
+        ),
+    ];
+    Ok((Program { stages, feeds }, mid + 3))
+}
+
+pub struct NpuHop {
+    s: ProgramSession,
+    coefs: (usize, usize),
+    reset: bool,
+    pub times: Vec<f64>,
+    /// The first dispatch error; the outputs are not usable from then on.
+    pub fail: Option<String>,
+}
+
+impl NpuHop {
+    pub fn open(m: &Model, b: &Builds) -> Result<NpuHop, String> {
+        let (p, coefs) = hop_program(m)?;
+        let elf = p.cached_build(b.cache, b.tc)?;
+        let coefs = (DEC, coefs);
+        let s = ProgramSession::open(&p, &elf, &[C0, MASK, QP, coefs])
+            .map_err(|e| format!("NPU open: {}", e.0))?;
+        Ok(NpuHop {
+            s,
+            coefs,
+            reset: true,
+            times: vec![],
+            fail: None,
+        })
+    }
+    pub fn reset(&mut self) {
+        self.reset = true;
+        self.s.reset_state();
+        self.s.input(C0_HIST).fill(0);
+    }
+}
+
+impl Whole for NpuHop {
+    fn run(
+        &mut self,
+        erb_buf: &[f32],
+        df_buf: &[f32],
+        coefs: &mut [f32],
+        mask: &mut [f32],
+        qp: &mut [f32],
+    ) {
+        for (f, n) in [(ERB, 10), (DF, 1)] {
+            let buf = self.s.input(f);
+            let el = buf.len() / n;
+            for (k, b) in buf.chunks_mut(el).enumerate() {
+                patches(f.1, k, erb_buf, df_buf, b);
+                b[0] = u8::from(self.reset); // passed on from stage to stage with the header
+            }
+        }
+        self.reset = false;
+        let t = std::time::Instant::now();
+        if self.fail.is_none()
+            && let Err(e) = self.s.run(1000)
+        {
+            self.fail = Some(format!("NPU dispatch: {}", e.0));
+        }
+        if super::verbose() {
+            self.times.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        // rows of 64 (16) f32 values, the first `n` of each used
+        let rows = |k, w: usize, n: usize, out: &mut [f32]| {
+            let b = &self.s.output(k)[HDR..];
+            for (r, o) in b.chunks_exact(4 * w).zip(out.chunks_exact_mut(n)) {
+                for (v, o) in r.as_chunks::<4>().0.iter().zip(o) {
+                    *o = f32::from_le_bytes(*v);
+                }
+            }
+        };
+        rows(self.coefs, 64, 60, coefs);
+        rows(QP, 16, 10, qp);
+        rows(MASK, 480, 480, &mut mask[..480]);
+        mask[480] = mask[478];
+        // c0 history, one frame on
+        let hist = self.s.input(C0_HIST);
+        let el = hist.len() / 5;
+        hist.copy_within(el..4 * el, 0);
+        self.s.carry(C0, C0_HIST, 3 * el);
+    }
+}
+
+impl Drop for NpuHop {
+    fn drop(&mut self) {
+        if super::verbose() {
+            report("hop", &self.times);
+        }
     }
 }

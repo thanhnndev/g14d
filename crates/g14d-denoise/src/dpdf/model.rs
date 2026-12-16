@@ -398,9 +398,24 @@ pub trait MidDec {
         c0_hist: &[f32],
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>);
 }
+/// Replaces the whole network: the features of the last three frames (as [`Enc`]) → the DF coefficients before convp
+/// [96][10], the mask [NB] and convp's output [96][10].
+pub trait Whole {
+    fn run(
+        &mut self,
+        erb_buf: &[f32],
+        df_buf: &[f32],
+        coefs: &mut [f32],
+        mask: &mut [f32],
+        qp: &mut [f32],
+    );
+}
+
 /// Stages run elsewhere (the NPU) instead of on the CPU.
 #[derive(Default)]
 pub struct Hooks<'a> {
+    /// Everything; the others are then not called.
+    pub whole: Option<&'a mut dyn Whole>,
     pub enc: Option<&'a mut dyn Enc>,
     pub dec: Option<&'a mut dyn Dec>,
     pub rnns: Option<&'a mut dyn Rnns>,
@@ -910,6 +925,58 @@ impl Model {
         st.df_buf.copy_within(2 * NDF.., 0);
         st.df_buf[4 * NDF..].copy_from_slice(&dfin);
 
+        if let Some(w) = hooks.whole {
+            w.run(
+                &st.erb_buf,
+                &st.df_buf,
+                &mut sc.mid.coefs,
+                &mut sc.mask,
+                &mut sc.qp,
+            );
+        } else {
+            self.network(st, hooks);
+        }
+        let sc = &mut st.sc;
+        let coefs = &mut sc.mid.coefs;
+        for (a, b) in coefs.iter_mut().zip(&sc.qp) {
+            *a += b;
+        }
+
+        // ---- mask and deep filter (host) ----
+        st.mask_spec.copy_within(2 * NB.., 0);
+        st.mask_spec[4 * NB..].copy_from_slice(&sc.s);
+        for i in 0..2 * NB {
+            sc.masked[i] = st.mask_spec[i] * sc.mask[i / 2];
+        }
+        st.coefs_buf.copy_within(NDF * 10.., 0);
+        st.coefs_buf[2 * NDF * 10..].copy_from_slice(coefs);
+        st.df_spec.copy_within(2 * NB.., 0);
+        st.df_spec[8 * NB..].copy_from_slice(&sc.masked);
+        let out = &mut out[..2 * NB];
+        out.copy_from_slice(&st.df_spec[4 * NB..6 * NB]); // middle frame
+        for f in 0..NDF {
+            let (mut re, mut im) = (0.0, 0.0);
+            for t in 0..5 {
+                let (sr, si) = (
+                    st.df_spec[(t * NB + f) * 2],
+                    st.df_spec[(t * NB + f) * 2 + 1],
+                );
+                let (cr, ci) = (
+                    st.coefs_buf[f * 10 + t * 2],
+                    st.coefs_buf[f * 10 + t * 2 + 1],
+                );
+                re += sr * cr - si * ci;
+                im += sr * ci + si * cr;
+            }
+            out[2 * f] = re;
+            out[2 * f + 1] = im;
+        }
+        out.iter_mut().for_each(|v| *v /= self.wnorm);
+    }
+
+    /// The network, from the features to the coefficients, the mask and convp's output, stage by stage.
+    fn network(&self, st: &mut State, hooks: Hooks) {
+        let sc = &mut st.sc;
         // ---- encoders ----
         match hooks.enc {
             Some(e) => {
@@ -1073,40 +1140,5 @@ impl Model {
                 }
             }
         }
-        let coefs = &mut sc.mid.coefs;
-        for (a, b) in coefs.iter_mut().zip(&sc.qp) {
-            *a += b;
-        }
-
-        // ---- mask and deep filter (host) ----
-        st.mask_spec.copy_within(2 * NB.., 0);
-        st.mask_spec[4 * NB..].copy_from_slice(&sc.s);
-        for i in 0..2 * NB {
-            sc.masked[i] = st.mask_spec[i] * sc.mask[i / 2];
-        }
-        st.coefs_buf.copy_within(NDF * 10.., 0);
-        st.coefs_buf[2 * NDF * 10..].copy_from_slice(coefs);
-        st.df_spec.copy_within(2 * NB.., 0);
-        st.df_spec[8 * NB..].copy_from_slice(&sc.masked);
-        let out = &mut out[..2 * NB];
-        out.copy_from_slice(&st.df_spec[4 * NB..6 * NB]); // middle frame
-        for f in 0..NDF {
-            let (mut re, mut im) = (0.0, 0.0);
-            for t in 0..5 {
-                let (sr, si) = (
-                    st.df_spec[(t * NB + f) * 2],
-                    st.df_spec[(t * NB + f) * 2 + 1],
-                );
-                let (cr, ci) = (
-                    st.coefs_buf[f * 10 + t * 2],
-                    st.coefs_buf[f * 10 + t * 2 + 1],
-                );
-                re += sr * cr - si * ci;
-                im += sr * ci + si * cr;
-            }
-            out[2 * f] = re;
-            out[2 * f + 1] = im;
-        }
-        out.iter_mut().for_each(|v| *v /= self.wnorm);
     }
 }

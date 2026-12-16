@@ -1,13 +1,14 @@
 //! g14d: user-session daemon (no root). Runs the speaker filter-chain and serves presets on the session bus as
-//! `dev.thanhnn.G14d` (see `g14d_core::dbus`): speaker presets, mic noise suppression, and per-app display profiles
+//! `dev.thanhnn.G14d` (see `g14d_core::dbus`): speaker presets, mic noise suppression, the virtual camera, and per-app display profiles
 //! through the Umbriel compositor (ROADMAP.md).
 
+mod camera;
 mod config;
 mod display;
 mod mic;
 mod speaker;
 
-use config::{DisplaySettings, MicSettings, SpeakerSettings};
+use config::{CameraSettings, DisplaySettings, MicSettings, SpeakerSettings};
 use g14d_core::{SpeakerPreset, dbus};
 use speaker::FilterChain;
 use std::collections::BTreeMap;
@@ -191,6 +192,21 @@ fn load_mic() -> Result<mic::Mic, String> {
     ))
 }
 
+fn load_camera() -> Result<camera::Camera, String> {
+    let config_path = config::config_dir().join("config");
+    let settings_map = config::read(&config_path).map_err(|e| e.to_string())?;
+    let settings = CameraSettings::from_map(&settings_map)
+        .map_err(|e| format!("{}: {e}", config_path.display()))?;
+    let state_path = config::state_dir().join("state");
+    let state = config::read(&state_path).unwrap_or_default();
+    Ok(camera::Camera::new(
+        settings,
+        &state,
+        config::runtime_dir(),
+        state_path,
+    ))
+}
+
 fn load_display() -> Result<Option<display::Display>, String> {
     let config_path = config::config_dir().join("config");
     let settings_map = config::read(&config_path).map_err(|e| e.to_string())?;
@@ -267,6 +283,15 @@ fn main() {
     };
     mic.ensure_running();
     let mic = Arc::new(Mutex::new(mic));
+    let mut camera = match load_camera() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("g14d: {e}");
+            std::process::exit(1);
+        }
+    };
+    camera.ensure_running();
+    let camera = Arc::new(Mutex::new(camera));
     let display = match load_display() {
         Ok(d) => d,
         Err(e) => {
@@ -281,6 +306,7 @@ fn main() {
     // Restart the filter-chain if it stops (PipeWire restart, crash). The lock is held only between checks.
     let watched = Arc::clone(&speaker);
     let watched_mic = Arc::clone(&mic);
+    let watched_camera = Arc::clone(&camera);
     thread::spawn(move || {
         loop {
             thread::sleep(WATCH_INTERVAL);
@@ -292,6 +318,10 @@ fn main() {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .ensure_running();
+            watched_camera
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ensure_running();
         }
     });
 
@@ -300,7 +330,8 @@ fn main() {
             .name(dbus::NAME)
             .serve_at(dbus::PATH, Daemon)
             .serve_at(dbus::PATH, SpeakerIface(speaker))
-            .serve_at(dbus::PATH, mic::MicIface(mic));
+            .serve_at(dbus::PATH, mic::MicIface(mic))
+            .serve_at(dbus::PATH, camera::CameraIface(camera));
         if let Some(d) = display {
             builder = builder.serve_at(dbus::PATH, display::DisplayIface(d));
         }

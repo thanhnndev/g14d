@@ -1,6 +1,6 @@
 //! The settings window as one screen (approved 2026-12-13, layout A of docs/mockups/dashboard-brainstorm.html): no
 //! side menu. Top row: live readings and the performance mode. Middle row: what g14d adds (sound, microphone, face
-//! unlock). Bottom row: four small tiles with their everyday control inline. Anything set once (fan curves, power
+//! unlock). Bottom row: five small tiles with their everyday control inline. Anything set once (fan curves, power
 //! limits, lighting effects, face enrolment, engines…) opens as a dialog over the dimmed screen, with the page it
 //! used to be.
 
@@ -16,6 +16,7 @@ use iced::{Element, Fill, Length, Point, Radians, Rectangle, Renderer, Theme};
 
 use super::{App, Message, Page, Reload, speaker_controls};
 use crate::ui;
+use g14d_gui::camera::CameraWrite;
 use g14d_gui::dbus::{Profile, Write};
 use g14d_gui::face::Target;
 use g14d_gui::mic::MicWrite;
@@ -185,6 +186,7 @@ impl App {
             )
             .push(
                 row![
+                    self.camera_tile(),
                     self.battery_tile(),
                     self.gpu_tile(),
                     self.keyboard_tile(),
@@ -499,6 +501,26 @@ impl App {
         ui::panel(column![ui::label("Face unlock"), body].spacing(12))
     }
 
+    fn camera_tile(&self) -> Element<'_, Message> {
+        let mut c = column![row![
+            ui::label("Camera"),
+            space::horizontal(),
+            ui::link("Details ›", Message::Nav(Page::Camera)),
+        ]]
+        .spacing(10);
+        c = match &self.camera {
+            None => c.push(ui::note("Reading the g14d daemon…")),
+            Some(Err(_)) => c.push(ui::note("G14 Camera is not available.")),
+            Some(Ok(s)) => c.push(ui::note(s.summary())).push(
+                toggler(s.blur)
+                    .label("Blur background")
+                    .text_size(13)
+                    .on_toggle(|on| Message::CameraWrite(CameraWrite::Blur(on))),
+            ),
+        };
+        ui::panel(c)
+    }
+
     fn battery_tile(&self) -> Element<'_, Message> {
         let mut c = column![row![
             ui::label("Battery"),
@@ -623,6 +645,7 @@ impl App {
         let body: Element<'_, Message> = match (&self.asus, p) {
             (_, Page::Audio) => self.audio(),
             (_, Page::Microphone) => self.microphone(),
+            (_, Page::Camera) => self.camera_page(),
             (_, Page::FaceUnlock) => self.face_unlock(),
             (Some(a), Page::Performance) => self.performance(a),
             (Some(a), Page::Gpu) => super::gpu(a),

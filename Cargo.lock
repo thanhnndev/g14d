@@ -945,6 +945,7 @@ dependencies = [
 name = "g14d-camera"
 version = "0.1.0"
 dependencies = [
+ "g14d-face",
  "g14d-npu",
  "libc",
 ]

@@ -5,12 +5,15 @@
 //! second while the camera is on and on every change.
 
 use crate::blur::{self, Smooth};
+use crate::framing::{self, FULL, Framer};
 use crate::image;
 use crate::jpeg::{Decoder, Yuv};
+use crate::light::Light;
 use crate::npu::Worker;
 use crate::preview::Preview;
 use crate::segment::SIZE;
-use crate::v4l2::{self, Capture, Loopback};
+use crate::source::Source;
+use crate::v4l2::{self, Loopback};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
@@ -37,6 +40,11 @@ pub struct Settings {
     /// 0..1
     pub strength: f32,
     pub fallback: Fallback,
+    /// Keep the head in the middle of the picture.
+    pub framing: bool,
+    pub light: bool,
+    /// 0..1
+    pub light_strength: f32,
     /// The webcam; `None`: the first colour camera.
     pub input: Option<PathBuf>,
 }
@@ -47,6 +55,9 @@ impl Default for Settings {
             blur: true,
             strength: 0.5,
             fallback: Fallback::Plain,
+            framing: false,
+            light: false,
+            light_strength: 0.5,
             input: None,
         }
     }
@@ -61,15 +72,16 @@ impl Settings {
             "false" => Ok(false),
             _ => Err(format!("{k}: expected true or false")),
         };
+        let part = |v: &str| match v.parse::<f32>() {
+            Ok(s) if s.is_finite() => Ok(s.clamp(0.0, 1.0)),
+            _ => Err(format!("{k}: expected a number")),
+        };
         match k {
             "blur" => self.blur = on(v)?,
-            "strength" => {
-                let s: f32 = v.parse().map_err(|_| "strength: expected a number")?;
-                if !s.is_finite() {
-                    return Err("strength: expected a number".into());
-                }
-                self.strength = s.clamp(0.0, 1.0);
-            }
+            "strength" => self.strength = part(v)?,
+            "framing" => self.framing = on(v)?,
+            "light" => self.light = on(v)?,
+            "light_strength" => self.light_strength = part(v)?,
             "fallback" => {
                 self.fallback = match v {
                     "plain" => Fallback::Plain,
@@ -126,11 +138,16 @@ fn quantile(v: &mut [f32], q: usize) -> f32 {
 
 /// The camera while it is on.
 struct Session {
-    cam: Capture,
+    cam: Source,
     decoder: Decoder,
     worker: Option<Worker>,
     retry: Option<Instant>,
     smooth: Smooth,
+    framer: Framer,
+    light: Light,
+    /// The framed picture and mask.
+    view: Yuv,
+    view_mask: Vec<u8>,
     has_mask: bool,
     age: u32,
     last: Option<u32>,
@@ -145,14 +162,20 @@ struct Session {
 impl Session {
     fn open(s: &Settings, p: &Paths) -> Result<Session, String> {
         let input = s.input.clone().or_else(webcam).ok_or("no webcam found")?;
-        let cam = Capture::open(&input, p.size.0, p.size.1, FPS)
-            .map_err(|e| format!("{}: {e}", input.display()))?;
+        // Framing cuts a part out: start from all the pixels there are.
+        let size = if s.framing { (1920, 1080) } else { p.size };
+        let cam =
+            Source::open(&input, size, FPS).map_err(|e| format!("{}: {e}", input.display()))?;
         Ok(Session {
             cam,
             decoder: Decoder::new()?,
             worker: None,
             retry: None,
             smooth: Smooth::default(),
+            framer: Framer::default(),
+            light: Light::default(),
+            view: Yuv::default(),
+            view_mask: Vec::new(),
             has_mask: false,
             age: 0,
             last: None,
@@ -232,25 +255,11 @@ impl Session {
             eprintln!("g14d-camera: {e}");
             return Ok(None);
         }
-        if s.blur {
+        if s.blur || s.framing || s.light {
             self.segment(p);
             if self.age > MASK_AGE {
                 self.has_mask = false;
                 self.smooth.reset();
-            }
-            // The first frames, before the NPU is open, must not show the room.
-            let starting = self.engine == "starting";
-            if self.has_mask {
-                blur::blur(
-                    &self.frame,
-                    Some(self.smooth.get()),
-                    s.strength,
-                    &mut self.out,
-                );
-            } else if starting || s.fallback == Fallback::BlurAll {
-                blur::blur(&self.frame, None, s.strength, &mut self.out);
-            } else {
-                blur::plain(&self.frame, &mut self.out);
             }
         } else {
             self.worker = None;
@@ -259,9 +268,45 @@ impl Session {
             self.smooth.reset();
             self.engine = "off";
             self.error.clear();
-            blur::plain(&self.frame, &mut self.out);
         }
+        self.effects(s, p.size);
         Ok(Some((stamp.time, start)))
+    }
+
+    /// Frame, light and blur what `frame` and the mask hold, into `out`.
+    fn effects(&mut self, s: &Settings, size: (usize, usize)) {
+        const DT: f32 = 1.0 / FPS as f32;
+        let head = match self.has_mask && (s.framing || s.light) {
+            true => framing::head(self.smooth.get()),
+            false => None,
+        };
+        let view = self.framer.step(head, s.framing, DT);
+        let cut = view != FULL || (self.frame.w, self.frame.h) != size;
+        let mut mask = self.has_mask.then(|| self.smooth.get());
+        if cut {
+            framing::frame(&self.frame, view, size, &mut self.view);
+            if view != FULL
+                && let Some(m) = mask
+            {
+                framing::mask(m, view, &mut self.view_mask);
+                mask = Some(&self.view_mask);
+            }
+        }
+        let f = if cut { &mut self.view } else { &mut self.frame };
+        match mask {
+            Some(m) if s.light => {
+                let head = head.map(|h| view.place(h));
+                self.light.apply(f, m, head, s.light_strength, DT);
+            }
+            _ => self.light = Light::default(),
+        }
+        // The first frames, before the NPU is open, must not show the room.
+        let hidden = self.engine == "starting" || s.fallback == Fallback::BlurAll;
+        if s.blur && (mask.is_some() || hidden) {
+            blur::blur(f, mask, s.strength, &mut self.out);
+        } else {
+            blur::plain(f, &mut self.out);
+        }
     }
 }
 
@@ -468,13 +513,18 @@ mod tests {
         s.set("strength=7").unwrap();
         s.set("fallback=blur").unwrap();
         s.set("input=/dev/video4").unwrap();
+        s.set("framing=true").unwrap();
+        s.set("light_strength=0.25").unwrap();
         assert_eq!(
             s,
             Settings {
                 blur: false,
                 strength: 1.0,
                 fallback: Fallback::BlurAll,
-                input: Some("/dev/video4".into())
+                input: Some("/dev/video4".into()),
+                framing: true,
+                light: false,
+                light_strength: 0.25,
             }
         );
         s.set("input=").unwrap();

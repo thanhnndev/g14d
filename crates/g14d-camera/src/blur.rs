@@ -35,20 +35,37 @@ impl Smooth {
     }
 }
 
-/// Rows `h0` high and `w` wide made from coarse rows: an index pair and a weight (0..=16) per output row.
-struct Rows {
+/// Coarse rows widened to the output's width; an output row is a mix of two of them.
+pub(crate) struct Rows {
     data: Vec<u16>,
     w: usize,
     h0: usize,
-    h: usize,
+    /// First output row's position in coarse rows, and the distance between rows.
+    from: f32,
+    step: f32,
 }
 
 impl Rows {
-    /// Expand each row of `x` (w0 × h0) to `w` samples, half-pixel centres, edges clamped.
-    fn new(x: &[u16], (w0, h0): (usize, usize), (w, h): (usize, usize)) -> Rows {
+    /// `x` (w0 × h0) to w × h, half-pixel centres, edges clamped.
+    pub fn new<T: Copy + Into<u16>>(
+        x: &[T],
+        (w0, h0): (usize, usize),
+        (w, h): (usize, usize),
+    ) -> Rows {
+        Rows::cut(x, w0, (0.0, w0 as f32, w), (0.0, h0 as f32, h))
+    }
+
+    /// The part of `x` (rows of w0) that starts at `x0` and is `wide` wide, as `w` columns; the same for the rows.
+    pub fn cut<T: Copy + Into<u16>>(
+        x: &[T],
+        w0: usize,
+        (x0, wide, w): (f32, f32, usize),
+        (y0, tall, h): (f32, f32, usize),
+    ) -> Rows {
+        let h0 = x.len() / w0;
         let at: Vec<(u32, u32)> = (0..w)
             .map(|i| {
-                let p = ((i as f32 + 0.5) * w0 as f32 / w as f32 - 0.5).clamp(0.0, (w0 - 1) as f32);
+                let p = (x0 + (i as f32 + 0.5) * wide / w as f32 - 0.5).clamp(0.0, (w0 - 1) as f32);
                 let a = (p as usize).min(w0.saturating_sub(2));
                 (a as u32, ((p - a as f32) * 16.0).round() as u32)
             })
@@ -56,16 +73,23 @@ impl Rows {
         let mut data = vec![0; w * h0];
         for (row, out) in x.chunks(w0).zip(data.chunks_mut(w)) {
             for (o, &(a, k)) in out.iter_mut().zip(&at) {
-                let (a, b) = (row[a as usize] as u32, row[a as usize + 1] as u32);
-                *o = ((a * (16 - k) + b * k + 8) >> 4) as u16;
+                let (a, b): (u16, u16) = (row[a as usize].into(), row[a as usize + 1].into());
+                *o = ((a as u32 * (16 - k) + b as u32 * k + 8) >> 4) as u16;
             }
         }
-        Rows { data, w, h0, h }
+        let step = tall / h as f32;
+        Rows {
+            data,
+            w,
+            h0,
+            from: y0 + 0.5 * step - 0.5,
+            step,
+        }
     }
-    /// The two coarse rows around output row `y`, and the second one's weight.
-    fn at(&self, y: usize) -> (&[u16], &[u16], u16) {
-        let p = ((y as f32 + 0.5) * self.h0 as f32 / self.h as f32 - 0.5)
-            .clamp(0.0, (self.h0 - 1) as f32);
+
+    /// The two coarse rows around output row `y`, and the second one's weight (of 16).
+    pub fn at(&self, y: usize) -> (&[u16], &[u16], u16) {
+        let p = (self.from + y as f32 * self.step).clamp(0.0, (self.h0 - 1) as f32);
         let a = (p as usize).min(self.h0 - 2);
         let k = ((p - a as f32) * 16.0).round() as u16;
         let row = |i: usize| &self.data[i * self.w..][..self.w];
@@ -74,7 +98,7 @@ impl Rows {
 }
 
 /// Separable Gaussian, edges clamped.
-fn gauss(x: &mut [f32], w: usize, h: usize, sigma: f32) {
+pub(crate) fn gauss(x: &mut [f32], w: usize, h: usize, sigma: f32) {
     let r = (sigma * 2.5).ceil() as usize;
     let mut k: Vec<f32> = (0..=r)
         .map(|i| (-((i * i) as f32) / (2.0 * sigma * sigma)).exp())

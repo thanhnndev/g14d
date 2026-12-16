@@ -10,3 +10,7 @@ rust-version.workspace = true
 [dependencies]
 g14d-npu = { path = "../g14d-npu", features = ["xdna"] }
 libc = "0.2"
+
+[dev-dependencies]
+# The face detector, only to measure framing against it (examples/framing-check.rs).
+g14d-face = { path = "../g14d-face" }

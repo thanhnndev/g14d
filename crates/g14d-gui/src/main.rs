@@ -11,6 +11,7 @@
 //! check against the real face service, `G14D_GUI_BENCH_HZ=<n>` redraws n times a second (to measure a frame).
 
 use g14d_gui::dbus;
+mod camera_page;
 mod dashboard;
 mod display_page;
 mod face_page;
@@ -21,6 +22,7 @@ mod ui;
 
 use std::collections::HashMap;
 
+use g14d_gui::camera::{self, CameraState, CameraWrite};
 use g14d_gui::colour::{self, ColourState, ColourWrite};
 use g14d_gui::dbus::Unavailable;
 use g14d_gui::face::{
@@ -113,19 +115,21 @@ enum Page {
     Lighting,
     Audio,
     Microphone,
+    Camera,
     FaceUnlock,
     Display,
     General,
 }
 
 impl Page {
-    const ALL: [Page; 9] = [
+    const ALL: [Page; 10] = [
         Page::Performance,
         Page::Gpu,
         Page::Battery,
         Page::Lighting,
         Page::Audio,
         Page::Microphone,
+        Page::Camera,
         Page::FaceUnlock,
         Page::Display,
         Page::General,
@@ -139,6 +143,7 @@ impl Page {
             Page::Lighting => "Lighting",
             Page::Audio => "Audio",
             Page::Microphone => "Microphone",
+            Page::Camera => "Camera",
             Page::FaceUnlock => "Face unlock",
             Page::Display => "Display",
             Page::General => "General",
@@ -153,6 +158,7 @@ enum Reload {
     Curves,
     Speaker,
     Mic,
+    Camera,
     Face,
     Colour,
 }
@@ -192,6 +198,17 @@ enum Message {
     MicStrengthRelease,
     MicLevelsTick,
     MicLevels(Option<(f64, f64)>),
+    CameraLoaded(Result<CameraState, Unavailable>),
+    CameraWrite(CameraWrite),
+    CameraWritten(Result<(), String>),
+    /// Of the light (true) or the blur.
+    CameraStrengthDrag(bool, f64),
+    CameraStrengthRelease,
+    /// Live view on or off.
+    CameraView(bool),
+    CameraLive(camera_page::LiveEvent),
+    /// Once a second while the camera page is open.
+    CameraTick,
     ColourLoaded(Result<ColourState, Unavailable>),
     ColourWrite(ColourWrite),
     ColourWritten(Result<(), String>),
@@ -249,6 +266,9 @@ struct App {
     mic: Option<Result<MicState, Unavailable>>,
     mic_strength: Option<f64>,
     mic_levels: Option<(f64, f64)>,
+    camera: Option<Result<CameraState, Unavailable>>,
+    camera_strength: Option<(bool, f64)>,
+    camera_live: Option<camera_page::Live>,
     colour: Option<Result<ColourState, Unavailable>>,
     colour_new: String,
     face: Option<Result<FaceState, Unavailable>>,
@@ -310,6 +330,9 @@ impl App {
                 mic: demo.is_some().then(|| Ok(mic::demo())),
                 mic_strength: None,
                 mic_levels: demo.is_some().then_some((-18.0, -24.0)),
+                camera: demo.is_some().then(|| Ok(camera::demo())),
+                camera_strength: None,
+                camera_live: demo.is_some().then(camera_page::Live::demo),
                 colour: demo.is_some().then(|| Ok(colour::demo())),
                 colour_new: String::new(),
                 face: demo.as_deref().map(|d| {
@@ -434,6 +457,18 @@ impl App {
                 Subscription::none()
             };
             let live = Subscription::run(dashboard::updates);
+            let camera = if self.dialog == Some(Page::Camera) && !self.demo {
+                let tick =
+                    time::every(std::time::Duration::from_secs(1)).map(|_| Message::CameraTick);
+                match (&self.camera_live, &self.camera) {
+                    (Some(l), Some(Ok(s))) if l.error.is_none() && !s.socket.is_empty() => {
+                        Subscription::batch([tick, camera_page::live(s.socket.clone())])
+                    }
+                    _ => tick,
+                }
+            } else {
+                Subscription::none()
+            };
             // `G14D_GUI_BENCH_HZ=<n>`: redraw n times a second (to measure what one frame costs).
             let bench = match std::env::var("G14D_GUI_BENCH_HZ")
                 .ok()
@@ -454,7 +489,7 @@ impl App {
             } else {
                 Subscription::none()
             };
-            return Subscription::batch([shot, levels, job, tick, live, close, bench]);
+            return Subscription::batch([shot, levels, job, tick, live, camera, close, bench]);
         }
         // The popover goes away when focus leaves it or on Escape, like a menu.
         let unfocus = window::events()
@@ -488,13 +523,16 @@ impl App {
             Reload::Mic if !self.demo => {
                 Task::perform(mic::load(b.session.clone()), Message::MicLoaded)
             }
+            Reload::Camera if !self.demo => {
+                Task::perform(camera::load(b.session.clone()), Message::CameraLoaded)
+            }
             Reload::Face if !self.demo => {
                 Task::perform(face::load(face::bus(b)), Message::FaceLoaded)
             }
             Reload::Colour if !self.demo => {
                 Task::perform(colour::load(b.session.clone()), Message::ColourLoaded)
             }
-            Reload::Mic | Reload::Face | Reload::Colour => Task::none(),
+            Reload::Mic | Reload::Camera | Reload::Face | Reload::Colour => Task::none(),
         }
     }
 
@@ -520,6 +558,7 @@ impl App {
                     self.reload(Reload::Asus),
                     self.reload(Reload::Speaker),
                     self.reload(Reload::Mic),
+                    self.reload(Reload::Camera),
                     self.reload(Reload::Face),
                     self.reload(Reload::Colour),
                     check,
@@ -547,7 +586,12 @@ impl App {
             }
             Message::CurvesLoaded(_, Err(e)) => self.error = Some(format!("Fan curves: {e}")),
             Message::SpeakerLoaded(r) => self.speaker = r,
-            Message::CloseDialog => self.dialog = None,
+            Message::CloseDialog => {
+                self.dialog = None;
+                if !self.demo && self.camera_live.take().is_some() {
+                    return self.reload(Reload::Camera);
+                }
+            }
             Message::Live(l) => {
                 self.live = l;
                 self.power = dbus::read_power();
@@ -558,6 +602,7 @@ impl App {
                 match p {
                     Page::Audio => return self.reload(Reload::Speaker),
                     Page::Microphone => return self.reload(Reload::Mic),
+                    Page::Camera => return self.reload(Reload::Camera),
                     Page::Display => return self.reload(Reload::Colour),
                     Page::FaceUnlock => {
                         self.pam = read_pam();
@@ -647,6 +692,56 @@ impl App {
                 }
             }
             Message::MicLevels(l) => self.mic_levels = l,
+            Message::CameraLoaded(r) => self.camera = Some(r),
+            Message::CameraTick => return self.reload(Reload::Camera),
+            Message::CameraWrite(w) => {
+                if let Some(b) = &self.buses
+                    && !self.demo
+                {
+                    return Task::perform(
+                        camera::apply(b.session.clone(), w),
+                        Message::CameraWritten,
+                    );
+                }
+            }
+            Message::CameraWritten(r) => {
+                if let Err(e) = r {
+                    self.error = Some(e);
+                }
+                return self.reload(Reload::Camera);
+            }
+            Message::CameraStrengthDrag(light, v) => self.camera_strength = Some((light, v)),
+            Message::CameraStrengthRelease => {
+                if let Some((light, v)) = self.camera_strength.take() {
+                    if let Some(Ok(s)) = &mut self.camera {
+                        *(if light {
+                            &mut s.light_strength
+                        } else {
+                            &mut s.strength
+                        }) = v;
+                    }
+                    let w = if light {
+                        CameraWrite::LightStrength(v)
+                    } else {
+                        CameraWrite::Strength(v)
+                    };
+                    return self.update(Message::CameraWrite(w));
+                }
+            }
+            Message::CameraView(on) => {
+                self.camera_live = on.then(camera_page::Live::default);
+                return self.reload(Reload::Camera);
+            }
+            Message::CameraLive(e) => {
+                if let Some(l) = &mut self.camera_live {
+                    match e {
+                        camera_page::LiveEvent::Frame(f) => l.show(f),
+                        camera_page::LiveEvent::Ended(e) => {
+                            l.error = Some(format!("The live view stopped: {e}"));
+                        }
+                    }
+                }
+            }
             Message::ColourLoaded(r) => self.colour = Some(r),
             Message::ColourWrite(w) => {
                 if let ColourWrite::Rules(r) = &w

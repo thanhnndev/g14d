@@ -83,9 +83,24 @@ impl Graph {
     }
 
     /// fp32 forward pass; `tap` sees every step's output.
-    pub fn run_with(
+    pub fn run_with(&self, x: Vec<f32>, tap: impl FnMut(&Step, &Tensor)) -> Result<Tensor, String> {
+        self.forward(0, HashMap::from([(self.input.as_str(), x)]), tap)
+    }
+
+    /// Run the steps after `last`, whose output is `y`, on image `x`.
+    pub fn resume(&self, last: usize, y: Vec<f32>, x: Vec<f32>) -> Result<Tensor, String> {
+        let name = self.steps[last].node.outputs[0].as_str();
+        self.forward(
+            last + 1,
+            HashMap::from([(self.input.as_str(), x), (name, y)]),
+            |_, _| {},
+        )
+    }
+
+    fn forward(
         &self,
-        x: Vec<f32>,
+        first: usize,
+        given: HashMap<&str, Vec<f32>>,
         mut tap: impl FnMut(&Step, &Tensor),
     ) -> Result<Tensor, String> {
         let mut last: HashMap<&str, usize> = HashMap::new();
@@ -94,9 +109,15 @@ impl Graph {
                 last.insert(i, k);
             }
         }
-        let mut live: HashMap<&str, Tensor> = HashMap::new();
-        live.insert(&self.input, Tensor::f(self.input_dims.clone(), x));
-        for (k, s) in self.steps.iter().enumerate() {
+        let mut live: HashMap<&str, Tensor> = given
+            .into_iter()
+            .map(|(k, x)| {
+                let made = self.steps.iter().find(|s| s.node.outputs[0] == k);
+                let dims = made.map_or(&self.input_dims, |s| &s.dims);
+                (k, Tensor::f(dims.clone(), x))
+            })
+            .collect();
+        for (k, s) in self.steps.iter().enumerate().skip(first) {
             let t = {
                 let ins: Vec<Option<&Tensor>> = s
                     .node

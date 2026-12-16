@@ -8,4 +8,5 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+g14d-npu = { path = "../g14d-npu" }
 libc = "0.2"

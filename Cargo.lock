@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "g14"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-lite",
  "g14d-core",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "g14d"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "g14d-core",
  "zbus",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "g14d-camera"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "g14d-face",
  "g14d-npu",
@@ -952,11 +952,11 @@ dependencies = [
 
 [[package]]
 name = "g14d-core"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "g14d-denoise"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "g14d-npu",
  "libc",
@@ -964,14 +964,14 @@ dependencies = [
 
 [[package]]
 name = "g14d-dsp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "g14d-core",
 ]
 
 [[package]]
 name = "g14d-face"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blocking",
  "futures-lite",
@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "g14d-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-io",
  "iced",
@@ -992,14 +992,14 @@ dependencies = [
 
 [[package]]
 name = "g14d-mic"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "g14d-denoise",
 ]
 
 [[package]]
 name = "g14d-npu"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "g14d-xdna",
  "libc",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "g14d-xdna"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
 ]
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "pam-g14face"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
 ]

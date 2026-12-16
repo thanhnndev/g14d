@@ -14,7 +14,7 @@ g14d làm những phần OEM mà Windows có **và asusctl không có**:
 | Mở khoá bằng khuôn mặt | Đăng nhập bằng camera IR cho greetd, màn hình khoá, sudo và polkit; nhận diện chạy trên NPU; mật khẩu vẫn là dự phòng | Chạy được cho tác giả, mỗi kiểu mặt một mẫu (có kính / không kính); gói root riêng `g14d-face` |
 | Màn hình | Profile màu theo app: đổi ICC factory của GameVisual và chế độ HDR khi app tương ứng được focus | Chạy được trên máy tác giả qua IPC của Umbriel (ICC cần tắt HDR; đổi HDR tối màn hình ~1,2 s); chưa so ICC với Windows bằng mắt |
 
-Trạng thái: **alpha, mới thử trên một máy.** Bản release mới nhất: [v0.2.0](https://github.com/thanhnndev/g14d/releases/tag/v0.2.0). Kế hoạch và thứ tự làm nằm trong [ROADMAP.md](ROADMAP.md).
+Trạng thái: **alpha, mới thử trên một máy.** Bản release mới nhất: [v0.2.1](https://github.com/thanhnndev/g14d/releases/tag/v0.2.1). Kế hoạch và thứ tự làm nằm trong [ROADMAP.md](ROADMAP.md).
 
 ## Ứng dụng
 

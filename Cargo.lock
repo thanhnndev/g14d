@@ -942,6 +942,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "g14d-camera"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "g14d-core"
 version = "0.1.0"
 

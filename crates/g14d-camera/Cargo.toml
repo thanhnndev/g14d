@@ -1,0 +1,11 @@
+[package]
+name = "g14d-camera"
+description = "G14 Camera: a virtual camera with background effects, segmentation on the NPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc = "0.2"

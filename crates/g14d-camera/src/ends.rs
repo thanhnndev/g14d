@@ -115,7 +115,9 @@ impl Padded {
             } else {
                 let (even, odd) = d.split_at_mut(line);
                 for ((p, e), o) in row
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .zip(&mut even[EDGE..])
                     .zip(&mut odd[EDGE..])
                 {
@@ -181,7 +183,7 @@ fn up2(x: &[f32], (c, h, w): Shape) -> Vec<f32> {
             }
             line[0] = line[1];
             line[w + 1] = line[w];
-            for (p, l) in out.chunks_exact_mut(2).zip(line.windows(3)) {
+            for (p, l) in out.as_chunks_mut::<2>().0.iter_mut().zip(line.windows(3)) {
                 p[0] = 0.75 * l[1] + 0.25 * l[0];
                 p[1] = 0.75 * l[1] + 0.25 * l[2];
             }

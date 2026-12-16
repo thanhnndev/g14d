@@ -165,7 +165,7 @@ fn blend_body(out: &mut [u8], x: &[u8], l: Line) {
     for i in (0..n).step_by(8) {
         for j in 0..8 {
             let k = i + j;
-            let b = ((b0[k] * (16 - l.back.2) + b1[k] * l.back.2) >> 4) + l.dither[j] >> 4;
+            let b = (((b0[k] * (16 - l.back.2) + b1[k] * l.back.2) >> 4) + l.dither[j]) >> 4;
             let m = (m0[k] * (16 - l.mask.2) + m1[k] * l.mask.2 + 8) >> 4;
             let t = x[k] as u16 * m + b.min(255) * (255 - m) + 128;
             let v = (t + (t >> 8)) >> 8;

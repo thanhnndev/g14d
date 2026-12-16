@@ -125,7 +125,7 @@ pub fn up2(p: &[i8], h: usize, w: usize) -> Vec<i8> {
     // For output i: the near input (weight 3) and the far one (weight 1).
     let near = |i: usize, n: usize| {
         let a = i / 2;
-        let b = if i % 2 == 0 {
+        let b = if i.is_multiple_of(2) {
             a.saturating_sub(1)
         } else {
             (a + 1).min(n - 1)
@@ -1057,5 +1057,94 @@ impl Plan {
             root,
             tc,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conv_of(k: usize, stride: usize, ci: usize, co: usize, depthwise: bool) -> Conv {
+        let n = if depthwise {
+            co * k * k
+        } else {
+            co * ci * k * k
+        };
+        Conv {
+            k,
+            stride,
+            pad: [k / 2; 4],
+            depthwise,
+            w: (0..n).map(|i| (i * 37 % 255) as u8 as i8).collect(),
+            b: (0..co as i32).map(|i| i * 100 - 300).collect(),
+            m: vec![90; co],
+            pre: 6,
+            shift: 10,
+            relu: true,
+        }
+    }
+
+    /// Down and up again, the end joined with an early tensor (not with the input: the planner has no place for that).
+    fn net() -> (Vec<Shape>, Vec<Step>) {
+        let step = |op, inputs: &[usize]| Step {
+            op,
+            inputs: inputs.to_vec(),
+        };
+        let shapes = vec![
+            (16, 16, 24),
+            (32, 16, 24),
+            (32, 8, 12),
+            (16, 8, 12),
+            (16, 16, 24),
+            (16, 16, 24),
+        ];
+        let steps = vec![
+            step(Op::Conv(conv_of(1, 1, 16, 32, false)), &[0]),
+            step(Op::Conv(conv_of(3, 2, 32, 32, true)), &[1]),
+            step(Op::Conv(conv_of(1, 1, 32, 16, false)), &[2]),
+            step(Op::Up2, &[3]),
+            step(Op::Conv(conv_of(1, 1, 48, 16, false)), &[4, 1]),
+        ];
+        (shapes, steps)
+    }
+
+    #[test]
+    fn layout_round_trips() {
+        let s = (24, 5, 7);
+        let x: Vec<i8> = (0..24 * 35).map(|i| (i * 31 % 251) as u8 as i8).collect();
+        let mut l = vec![0; 24 * 5 * wp(7)];
+        to_layout(&x, s, &mut l);
+        assert_eq!(from_layout(&l, s), x);
+    }
+
+    #[test]
+    fn plans_every_step_once_in_few_stages() {
+        let (shapes, steps) = net();
+        let one = plan(&shapes, &steps, 1).unwrap();
+        let four = plan(&shapes, &steps, 4).unwrap();
+        assert_eq!(one.stages(), steps.len());
+        assert!(four.stages() < steps.len(), "{}", four.describe());
+        // The network's input and output have their own buffers.
+        assert!(four.sizes[IN] >= 16 * 16 * 24 && four.sizes[OUT] >= 16 * 16 * 24);
+        assert!(four.params.len() <= four.sizes[PRM]);
+        assert!(four.mlir(0..four.stages()).contains("aie.device"));
+    }
+
+    #[test]
+    fn refuses_channels_that_are_no_blocks() {
+        let (mut shapes, steps) = net();
+        shapes[3].0 = 12;
+        assert!(plan(&shapes, &steps, 4).is_err());
+    }
+
+    #[test]
+    fn reference_runs_the_whole_net() {
+        let (shapes, steps) = net();
+        let t = forward(&shapes, &steps, vec![5; 16 * 16 * 24]);
+        for (t, (c, h, w)) in t.iter().zip(&shapes) {
+            assert_eq!(t.len(), c * h * w);
+        }
+        // ReLU: never negative after a convolution.
+        assert!(t[5].iter().all(|v| *v >= 0));
     }
 }

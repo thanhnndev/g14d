@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use zbus::proxy;
 
 mod camera;
+mod defaults;
 mod display;
 mod face;
 
@@ -67,6 +68,18 @@ fn main() -> ExitCode {
         },
 
         ["camera", rest @ ..] => match camera::run(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) if e.starts_with("usage:") => {
+                eprintln!("{e}");
+                ExitCode::from(2)
+            }
+            Err(e) => {
+                eprintln!("g14: {e}");
+                ExitCode::FAILURE
+            }
+        },
+
+        ["defaults", rest @ ..] => match defaults::run(rest) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) if e.starts_with("usage:") => {
                 eprintln!("{e}");
@@ -209,7 +222,13 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("{USAGE}{}{}{}", face::USAGE, display::USAGE, camera::USAGE);
+            eprintln!(
+                "{USAGE}{}{}{}{}",
+                face::USAGE,
+                display::USAGE,
+                camera::USAGE,
+                defaults::USAGE
+            );
             ExitCode::from(2)
         }
     }

@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use g14d_gui::camera::{self, CameraState, CameraWrite};
 use g14d_gui::colour::{self, ColourState, ColourWrite};
 use g14d_gui::dbus::Unavailable;
+use g14d_gui::defaults::{self, DefaultsState, DefaultsWrite};
 use g14d_gui::face::{
     self, FaceCall, FaceReply, FaceState, JobEvent, Settings, Target, TestResult,
 };
@@ -161,6 +162,7 @@ enum Reload {
     Camera,
     Face,
     Colour,
+    Defaults,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +201,9 @@ enum Message {
     MicLevelsTick,
     MicLevels(Option<(f64, f64)>),
     CameraLoaded(Result<CameraState, Unavailable>),
+    DefaultsLoaded(Result<DefaultsState, Unavailable>),
+    DefaultsWrite(DefaultsWrite),
+    DefaultsWritten(Result<(), String>),
     CameraWrite(CameraWrite),
     CameraWritten(Result<(), String>),
     /// Of the light (true) or the blur.
@@ -267,6 +272,7 @@ struct App {
     mic_strength: Option<f64>,
     mic_levels: Option<(f64, f64)>,
     camera: Option<Result<CameraState, Unavailable>>,
+    defaults: Option<Result<DefaultsState, Unavailable>>,
     camera_strength: Option<(bool, f64)>,
     camera_live: Option<camera_page::Live>,
     colour: Option<Result<ColourState, Unavailable>>,
@@ -331,6 +337,7 @@ impl App {
                 mic_strength: None,
                 mic_levels: demo.is_some().then_some((-18.0, -24.0)),
                 camera: demo.is_some().then(|| Ok(camera::demo())),
+                defaults: demo.is_some().then(|| Ok(defaults::demo())),
                 camera_strength: None,
                 camera_live: demo.is_some().then(camera_page::Live::demo),
                 colour: demo.is_some().then(|| Ok(colour::demo())),
@@ -532,7 +539,12 @@ impl App {
             Reload::Colour if !self.demo => {
                 Task::perform(colour::load(b.session.clone()), Message::ColourLoaded)
             }
-            Reload::Mic | Reload::Camera | Reload::Face | Reload::Colour => Task::none(),
+            Reload::Defaults if !self.demo => {
+                Task::perform(defaults::load(b.session.clone()), Message::DefaultsLoaded)
+            }
+            Reload::Mic | Reload::Camera | Reload::Face | Reload::Colour | Reload::Defaults => {
+                Task::none()
+            }
         }
     }
 
@@ -561,6 +573,7 @@ impl App {
                     self.reload(Reload::Camera),
                     self.reload(Reload::Face),
                     self.reload(Reload::Colour),
+                    self.reload(Reload::Defaults),
                     check,
                 ]);
             }
@@ -604,6 +617,7 @@ impl App {
                     Page::Microphone => return self.reload(Reload::Mic),
                     Page::Camera => return self.reload(Reload::Camera),
                     Page::Display => return self.reload(Reload::Colour),
+                    Page::General => return self.reload(Reload::Defaults),
                     Page::FaceUnlock => {
                         self.pam = read_pam();
                         return self.reload(Reload::Face);
@@ -693,6 +707,23 @@ impl App {
             }
             Message::MicLevels(l) => self.mic_levels = l,
             Message::CameraLoaded(r) => self.camera = Some(r),
+            Message::DefaultsLoaded(r) => self.defaults = Some(r),
+            Message::DefaultsWrite(w) => {
+                if let Some(b) = &self.buses
+                    && !self.demo
+                {
+                    return Task::perform(
+                        defaults::apply(b.session.clone(), w),
+                        Message::DefaultsWritten,
+                    );
+                }
+            }
+            Message::DefaultsWritten(r) => {
+                if let Err(e) = r {
+                    self.error = Some(e);
+                }
+                return self.reload(Reload::Defaults);
+            }
             Message::CameraTick => return self.reload(Reload::Camera),
             Message::CameraWrite(w) => {
                 if let Some(b) = &self.buses
@@ -1445,8 +1476,69 @@ fn gpu(a: &Asus) -> Element<'_, Message> {
     page.into()
 }
 
-fn general(a: &Asus) -> Element<'_, Message> {
+/// "Default devices": G14 Mic and G14 Camera as what apps get without choosing.
+fn default_devices(d: Option<&Result<DefaultsState, Unavailable>>) -> Element<'_, Message> {
+    let body: Element<'_, Message> = match d {
+        None => ui::note("Reading g14d…").into(),
+        Some(Err(Unavailable::NotRunning)) => {
+            ui::note("g14d is not running: start it with `systemctl --user start g14d`.").into()
+        }
+        Some(Err(Unavailable::NotInstalled)) => ui::note(
+            "The running g14d is older than this window: restart it to get these settings.",
+        )
+        .into(),
+        Some(Err(Unavailable::Denied(e) | Unavailable::Failed(e))) => ui::status(false, e.clone()),
+        Some(Ok(s)) => {
+            let mut browsers = Column::new().spacing(2);
+            for (b, state) in &s.browsers {
+                browsers = browsers.push(
+                    row![
+                        text(b.clone()).size(12).width(Length::Fixed(150.0)),
+                        ui::note(defaults::browser_line(state).to_string()),
+                    ]
+                    .spacing(8),
+                );
+            }
+            if s.browsers.is_empty() {
+                browsers = browsers.push(ui::note("No Chromium-based browser found."));
+            }
+            column![
+                toggler(s.mic)
+                    .label("Use G14 Mic as the default microphone")
+                    .text_size(13)
+                    .on_toggle(|on| Message::DefaultsWrite(DefaultsWrite::Mic(on))),
+                ui::note(format!(
+                    "Makes G14 Mic the system's default input, kept across restarts. {}",
+                    s.mic_line()
+                )),
+                ui::rule(),
+                toggler(s.camera)
+                    .label("Use G14 Camera as the default camera in browsers")
+                    .text_size(13)
+                    .on_toggle(|on| Message::DefaultsWrite(DefaultsWrite::Camera(on))),
+                ui::note(
+                    "Puts G14 Camera first in Edge, Chrome, Chromium, Brave and Vivaldi. Other apps and sites that \
+                     remember a camera keep their own choice.",
+                ),
+                browsers,
+                ui::note("Turning a switch off brings back the choice from before."),
+            ]
+            .spacing(8)
+            .into()
+        }
+    };
+    ui::section("Default devices", None, body)
+}
+
+fn general<'a>(
+    a: Option<&'a Asus>,
+    d: Option<&'a Result<DefaultsState, Unavailable>>,
+) -> Element<'a, Message> {
     let mut page = Column::new().spacing(12);
+    page = page.push(default_devices(d));
+    let Some(a) = a else {
+        return page.push(ui::card(ui::note("Reading asusd…"))).into();
+    };
     if let Some(s) = a.attr("boot_sound") {
         page = page.push(ui::section(
             "Startup",

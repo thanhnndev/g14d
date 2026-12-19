@@ -371,7 +371,8 @@ impl From<zbus::Error> for Unavailable {
             zbus::Error::InterfaceNotFound => Self::NotInstalled,
             zbus::Error::MethodError(name, ..)
                 if name.as_str().ends_with(".UnknownMethod")
-                    || name.as_str().ends_with(".UnknownInterface") =>
+                    || name.as_str().ends_with(".UnknownInterface")
+                    || name.as_str().ends_with(".UnknownProperty") =>
             {
                 Self::NotInstalled
             }

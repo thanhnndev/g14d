@@ -2,6 +2,7 @@
 //! `dev.thanhnn.G14d` (see `g14d_core::dbus`): speaker presets, mic noise suppression, the virtual camera, and per-app display profiles
 //! through the Umbriel compositor (ROADMAP.md).
 
+mod browsers;
 mod camera;
 mod config;
 mod display;
@@ -290,6 +291,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if camera.make_default {
+        camera.apply_browsers();
+    }
     camera.ensure_running();
     let camera = Arc::new(Mutex::new(camera));
     let display = match load_display() {

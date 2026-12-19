@@ -77,6 +77,94 @@ pub fn quote(s: &str) -> String {
     out
 }
 
+/// The text of member `path` (objects all the way down) of the document `text`, as written there; `None` when a
+/// member on the way is missing.
+pub fn member_text<'a>(text: &'a str, path: &[&str]) -> Result<Option<&'a str>, String> {
+    Ok(find(text, path)?.and_then(|f| match f {
+        Found::Value(r) => Some(&text[r]),
+        Found::Missing { .. } => None,
+    }))
+}
+
+/// `text` with member `path` set to the JSON `value` (inserted, with the objects on the way, when missing). Only that
+/// member's bytes change: the rest of the document stays as written (numbers too, which [`parse`] would round).
+pub fn set_member(text: &str, path: &[&str], value: &str) -> Result<String, String> {
+    parse(value).map_err(|e| format!("new value: {e}"))?;
+    let out =
+        match find(text, path)?.ok_or("the document, or a member on the way, is not an object")? {
+            Found::Value(r) => format!("{}{value}{}", &text[..r.start], &text[r.end..]),
+            Found::Missing { at, depth, empty } => {
+                let mut v = value.to_string();
+                for k in path[depth + 1..].iter().rev() {
+                    v = format!("{{{}:{v}}}", quote(k));
+                }
+                let comma = if empty { "" } else { "," };
+                format!(
+                    "{}{}:{v}{comma}{}",
+                    &text[..at],
+                    quote(path[depth]),
+                    &text[at..]
+                )
+            }
+        };
+    parse(&out)?;
+    Ok(out)
+}
+
+enum Found {
+    /// Byte range of the member's value.
+    Value(std::ops::Range<usize>),
+    /// `path[depth]` is not in the object whose `{` ends at byte `at`; `empty`: that object has no members.
+    Missing {
+        at: usize,
+        depth: usize,
+        empty: bool,
+    },
+}
+
+/// Walk `path` down from the document's top object. `None` when the document (or a member on the way) is not an object.
+fn find(text: &str, path: &[&str]) -> Result<Option<Found>, String> {
+    parse(text)?;
+    let mut p = Parser {
+        s: text.as_bytes(),
+        i: 0,
+        depth: 0,
+    };
+    for (depth, key) in path.iter().enumerate() {
+        p.ws();
+        if p.s.get(p.i) != Some(&b'{') {
+            return Ok(None);
+        }
+        p.i += 1;
+        let at = p.i;
+        p.ws();
+        let empty = p.s.get(p.i) == Some(&b'}');
+        let mut hit = None;
+        let mut more = !empty;
+        while more {
+            p.ws();
+            let k = p.string()?;
+            p.ws();
+            p.eat(b":");
+            p.ws();
+            let start = p.i;
+            p.value()?;
+            if k == *key {
+                hit = Some(start..p.i);
+                break;
+            }
+            p.ws();
+            more = p.eat(b",");
+        }
+        match hit {
+            Some(r) if depth + 1 == path.len() => return Ok(Some(Found::Value(r))),
+            Some(r) => p.i = r.start,
+            None => return Ok(Some(Found::Missing { at, depth, empty })),
+        }
+    }
+    Ok(None)
+}
+
 const MAX_DEPTH: usize = 64;
 
 struct Parser<'a> {
@@ -323,5 +411,40 @@ mod tests {
         for s in ["/home/u/icc/ASUS_sRGB.icm", "a\"b\\c\n\u{1}"] {
             assert_eq!(parse(&quote(s)).unwrap(), Value::Str(s.into()));
         }
+    }
+
+    #[test]
+    fn sets_a_member_and_keeps_the_rest_as_written() {
+        let prefs = r#"{"a":13441623007879857,"media":{"audio_input":{"x":[1]},"video_input":{"user_preference_ranking":["ASUS FHD webcam"]}},"z":0.0}"#;
+        let path = ["media", "video_input", "user_preference_ranking"];
+        assert_eq!(
+            member_text(prefs, &path).unwrap(),
+            Some(r#"["ASUS FHD webcam"]"#)
+        );
+        let out = set_member(prefs, &path, r#"["G14 Camera","ASUS FHD webcam"]"#).unwrap();
+        assert_eq!(
+            out,
+            prefs.replace(
+                r#"["ASUS FHD webcam"]"#,
+                r#"["G14 Camera","ASUS FHD webcam"]"#
+            )
+        );
+        // missing on the way: inserted with the objects around it
+        let out = set_member(r#"{"a":1}"#, &path, "[]").unwrap();
+        assert_eq!(
+            out,
+            r#"{"media":{"video_input":{"user_preference_ranking":[]}},"a":1}"#
+        );
+        let out = set_member(r#"{ "media" : { } }"#, &path, "[]").unwrap();
+        assert_eq!(
+            out,
+            r#"{ "media" : {"video_input":{"user_preference_ranking":[]} } }"#
+        );
+        assert_eq!(member_text(r#"{"media":{}}"#, &path).unwrap(), None);
+        // not objects, broken documents and values
+        assert!(set_member(r#"{"media":3}"#, &path, "[]").is_err());
+        assert!(set_member("[1]", &path, "[]").is_err());
+        assert!(set_member("{", &path, "[]").is_err());
+        assert!(set_member("{}", &path, "[").is_err());
     }
 }

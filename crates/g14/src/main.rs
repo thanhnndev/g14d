@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use zbus::proxy;
 
 mod camera;
+mod defaults;
 mod display;
 mod face;
 
@@ -43,7 +44,15 @@ fn with_daemon<T>(f: impl AsyncFnOnce(&SpeakerProxy<'_>) -> zbus::Result<T>) -> 
     })
 }
 
+/// `g14 about` / `g14 --version`.
+const ABOUT: &str = concat!(
+    "g14 ",
+    env!("CARGO_PKG_VERSION"),
+    " (g14d, MIT license)\nby thanhnndev  https://github.com/thanhnndev\nsource         https://github.com/thanhnndev/g14d\nsponsor        https://github.com/sponsors/thanhnndev\nko-fi          https://ko-fi.com/thanhnndev"
+);
+
 const USAGE: &str = "usage:
+  g14 about | --version          version, author and where to support g14d
   g14 setup [--force] [--tray|--no-tray]  per-user setup after install: start g14d, make \"G14 Speakers\" the default
   g14 setup --undo               undo it: previous default sink and volume back, services disabled
   g14 speaker get                show the daemon's preset and whether its filter-chain runs
@@ -58,6 +67,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["about" | "--version" | "-V"] => {
+            println!("{ABOUT}");
+            ExitCode::SUCCESS
+        }
         ["face", rest @ ..] => match face::run(rest) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -67,6 +80,18 @@ fn main() -> ExitCode {
         },
 
         ["camera", rest @ ..] => match camera::run(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) if e.starts_with("usage:") => {
+                eprintln!("{e}");
+                ExitCode::from(2)
+            }
+            Err(e) => {
+                eprintln!("g14: {e}");
+                ExitCode::FAILURE
+            }
+        },
+
+        ["defaults", rest @ ..] => match defaults::run(rest) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) if e.starts_with("usage:") => {
                 eprintln!("{e}");
@@ -209,7 +234,13 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("{USAGE}{}{}{}", face::USAGE, display::USAGE, camera::USAGE);
+            eprintln!(
+                "{USAGE}{}{}{}{}",
+                face::USAGE,
+                display::USAGE,
+                camera::USAGE,
+                defaults::USAGE
+            );
             ExitCode::from(2)
         }
     }

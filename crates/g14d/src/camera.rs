@@ -6,6 +6,7 @@
 //! Settings go to the child as `key=value` lines on its stdin (which is also how it notices that the daemon is gone);
 //! it reports through `$XDG_RUNTIME_DIR/g14d/camera/status` and shows a live picture on the socket `preview` beside it.
 
+use crate::browsers::{self, Profile};
 use crate::config::{self, CameraSettings};
 use crate::mic::parse_status;
 use crate::speaker::die_with_parent;
@@ -111,7 +112,18 @@ pub struct Camera {
     dir: PathBuf,
     state_path: PathBuf,
     last_error: String,
+    /// "G14 Camera" first in the browsers (state `camera.make_default`).
+    pub make_default: bool,
+    /// Profile directory → its camera list before ("none": it had none), state `camera.default_previous.<dir>`.
+    previous: BTreeMap<PathBuf, String>,
+    /// Profiles whose browser was running: written once it has quit.
+    waiting: Vec<Profile>,
+    browser_error: String,
+    /// (home, config home): where the browsers' profiles are.
+    homes: (PathBuf, PathBuf),
 }
+
+const PREVIOUS: &str = "camera.default_previous.";
 
 impl Camera {
     pub fn new(
@@ -127,7 +139,120 @@ impl Camera {
             dir: runtime_dir.join("camera"),
             state_path,
             last_error: String::new(),
+            make_default: state
+                .get("camera.make_default")
+                .is_some_and(|v| v == "true"),
+            previous: state
+                .iter()
+                .filter_map(|(k, v)| Some((PathBuf::from(k.strip_prefix(PREVIOUS)?), v.clone())))
+                .collect(),
+            waiting: Vec::new(),
+            browser_error: String::new(),
+            homes: {
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+                let config = std::env::var_os("XDG_CONFIG_HOME")
+                    .map_or_else(|| home.join(".config"), PathBuf::from);
+                (home, config)
+            },
         }
+    }
+
+    /// Put "G14 Camera" first in every browser profile (or the lists before back, when off); profiles of running
+    /// browsers wait for them to quit.
+    pub fn apply_browsers(&mut self) {
+        self.waiting.clear();
+        self.browser_error.clear();
+        for p in browsers::profiles(&self.homes.0, &self.homes.1) {
+            self.apply_profile(p);
+        }
+    }
+
+    /// Write the profiles that waited and whose browser has quit since. Nothing to do (no file access) when none waits.
+    pub fn retry_browsers(&mut self) {
+        for p in std::mem::take(&mut self.waiting) {
+            self.apply_profile(p);
+        }
+    }
+
+    fn apply_profile(&mut self, p: Profile) {
+        if !self.make_default && !self.previous.contains_key(&p.dir) {
+            return;
+        }
+        if browsers::running(&p.root) {
+            self.waiting.push(p);
+            return;
+        }
+        if let Err(e) = self.write_profile(&p) {
+            let e = format!("{} ({}): {e}", p.browser, p.dir.display());
+            eprintln!("g14d: {e}");
+            self.browser_error = e;
+        }
+    }
+
+    fn write_profile(&mut self, p: &Profile) -> Result<(), String> {
+        let text = fs::read_to_string(p.prefs()).map_err(|e| e.to_string())?;
+        let key = format!("{PREVIOUS}{}", p.dir.display());
+        let save = |e: io::Error| format!("saving {}: {e}", self.state_path.display());
+        if self.make_default {
+            let Some(new) = browsers::put_first(&text)? else {
+                return Ok(());
+            };
+            if !self.previous.contains_key(&p.dir) {
+                let before = browsers::ranking(&text)?.unwrap_or_else(|| "none".into());
+                config::set_state(&self.state_path, &key, &before).map_err(save)?;
+                self.previous.insert(p.dir.clone(), before);
+            }
+            browsers::write(&p.prefs(), &new).map_err(|e| e.to_string())?;
+            eprintln!(
+                "g14d: {DEVICE} first in {} ({})",
+                p.browser,
+                p.dir.display()
+            );
+        } else if let Some(before) = self.previous.get(&p.dir).cloned() {
+            let before = (before != "none").then_some(before.as_str());
+            if let Some(new) = browsers::restore(&text, before)? {
+                browsers::write(&p.prefs(), &new).map_err(|e| e.to_string())?;
+                eprintln!(
+                    "g14d: camera order before g14d back in {} ({})",
+                    p.browser,
+                    p.dir.display()
+                );
+            }
+            config::remove_state(&self.state_path, &key).map_err(save)?;
+            self.previous.remove(&p.dir);
+        }
+        Ok(())
+    }
+
+    /// (browser, what it does now) for each browser found: `first`, `waiting` (runs: written when it quits), `own`
+    /// (its own order), or an error.
+    pub fn browser_status(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for p in browsers::profiles(&self.homes.0, &self.homes.1) {
+            let state = if self.waiting.contains(&p) {
+                "waiting"
+            } else if fs::read_to_string(p.prefs())
+                .ok()
+                .and_then(|t| browsers::ranking(&t).ok().flatten())
+                .is_some_and(|l| {
+                    l.starts_with(&format!("[{}", g14d_core::json::quote(browsers::LABEL)))
+                })
+            {
+                "first"
+            } else {
+                "own"
+            };
+            match out.iter_mut().find(|(b, _)| b == p.browser) {
+                // one profile still waiting, or not first, decides for the browser
+                Some((_, s)) if s == "first" => *s = state.into(),
+                Some(_) => {}
+                None => out.push((p.browser.into(), state.into())),
+            }
+        }
+        if !self.browser_error.is_empty() {
+            out.push(("error".into(), self.browser_error.clone()));
+        }
+        out
     }
 
     fn running(&mut self) -> bool {
@@ -138,6 +263,7 @@ impl Camera {
 
     /// Start the child if it should run and does not; records the error otherwise.
     pub fn ensure_running(&mut self) {
+        self.retry_browsers();
         if !self.settings.run || self.running() {
             return;
         }
@@ -364,6 +490,29 @@ impl CameraIface {
         c.set("camera.input_device", &v).map_err(fdo::Error::Failed)
     }
 
+    /// Make "G14 Camera" the camera browsers (Edge, Chrome, Chromium, Brave, Vivaldi) pick first, in every profile;
+    /// a running browser gets it when it is closed. Off: each profile's camera order before is back.
+    #[zbus(property)]
+    fn make_default(&self) -> bool {
+        self.lock().make_default
+    }
+
+    #[zbus(property)]
+    fn set_make_default(&self, v: bool) -> fdo::Result<()> {
+        let mut c = self.lock();
+        c.make_default = v;
+        config::set_state(&c.state_path, "camera.make_default", &v.to_string())
+            .map_err(|e| fdo::Error::Failed(format!("saving {}: {e}", c.state_path.display())))?;
+        c.apply_browsers();
+        Ok(())
+    }
+
+    /// (browser, `first` | `waiting` | `own`) for each browser found; a last (`error`, text) when writing failed.
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn default_browsers(&self) -> Vec<(String, String)> {
+        self.lock().browser_status()
+    }
+
     /// `off` (not running), `idle` (the webcam is closed), `on`, `error`.
     #[zbus(property(emits_changed_signal = "false"))]
     fn state(&self) -> String {
@@ -407,6 +556,88 @@ impl CameraIface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On: each profile gets "G14 Camera" first and its list before is saved; a running browser waits until it quits.
+    /// Off: the lists before are back and forgotten. Across a daemon restart the saved lists are read back.
+    #[test]
+    fn browsers_get_g14_camera_first_and_their_order_back() {
+        let t = std::env::temp_dir().join(format!("g14d-camera-default-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let edge = t.join("config/microsoft-edge");
+        let chrome = t.join("config/google-chrome");
+        let prefs_edge = edge.join("Profile 1/Preferences");
+        let prefs_chrome = chrome.join("Default/Preferences");
+        let edge_text =
+            r#"{"media":{"video_input":{"user_preference_ranking":["ASUS FHD webcam"]}}}"#;
+        let chrome_text = r#"{"profile":{}}"#;
+        for (p, text) in [(&prefs_edge, edge_text), (&prefs_chrome, chrome_text)] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+        // Chrome runs (this process holds its lock)
+        std::os::unix::fs::symlink(
+            format!("host-{}", std::process::id()),
+            chrome.join("SingletonLock"),
+        )
+        .unwrap();
+        let state_path = t.join("state");
+        let settings = CameraSettings::from_map(&BTreeMap::new()).unwrap();
+        let new = |state: &BTreeMap<String, String>| {
+            let mut c = Camera::new(settings.clone(), state, t.join("run"), state_path.clone());
+            c.homes = (t.join("home"), t.join("config"));
+            c
+        };
+        let ranking = |p: &Path| browsers::ranking(&fs::read_to_string(p).unwrap()).unwrap();
+
+        let mut c = new(&BTreeMap::new());
+        c.make_default = true;
+        c.apply_browsers();
+        assert_eq!(
+            ranking(&prefs_edge).as_deref(),
+            Some(r#"["G14 Camera","ASUS FHD webcam"]"#)
+        );
+        assert_eq!(fs::read_to_string(&prefs_chrome).unwrap(), chrome_text);
+        assert_eq!(
+            c.browser_status(),
+            [
+                ("Google Chrome".to_string(), "waiting".to_string()),
+                ("Microsoft Edge".to_string(), "first".to_string())
+            ]
+        );
+        c.retry_browsers();
+        assert_eq!(fs::read_to_string(&prefs_chrome).unwrap(), chrome_text);
+        // Chrome quits: written at the next tick
+        fs::remove_file(chrome.join("SingletonLock")).unwrap();
+        c.retry_browsers();
+        assert_eq!(ranking(&prefs_chrome).as_deref(), Some(r#"["G14 Camera"]"#));
+        let saved = config::read(&state_path).unwrap();
+        assert_eq!(
+            saved[&format!("{PREVIOUS}{}", prefs_edge.parent().unwrap().display())],
+            r#"["ASUS FHD webcam"]"#
+        );
+        assert_eq!(
+            saved[&format!("{PREVIOUS}{}", prefs_chrome.parent().unwrap().display())],
+            "none"
+        );
+
+        // a restarted daemon still knows the lists before; once more on changes nothing
+        let mut c = new(&saved);
+        c.make_default = true;
+        c.apply_browsers();
+        assert_eq!(config::read(&state_path).unwrap(), saved);
+        c.make_default = false;
+        c.apply_browsers();
+        assert_eq!(fs::read_to_string(&prefs_edge).unwrap(), edge_text);
+        assert_eq!(ranking(&prefs_chrome).as_deref(), Some("[]"));
+        assert!(
+            !config::read(&state_path)
+                .unwrap()
+                .keys()
+                .any(|k| k.starts_with(PREVIOUS))
+        );
+        assert_eq!(c.browser_status().len(), 2);
+        fs::remove_dir_all(&t).unwrap();
+    }
 
     #[test]
     fn choice_from_state_and_lines() {

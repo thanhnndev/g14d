@@ -652,7 +652,7 @@ impl App {
             (Some(a), Page::Battery) => self.battery(a),
             (Some(a), Page::Lighting) => self.lighting(a),
             (_, Page::Display) => self.display_page(),
-            (Some(a), Page::General) => super::general(a),
+            (a, Page::General) => super::general(a.as_ref(), self.defaults.as_ref()),
             (None, _) => ui::card(ui::note("Reading asusd…")),
         };
         // Wide pages (face unlock) get the whole width; the others a comfortable column.

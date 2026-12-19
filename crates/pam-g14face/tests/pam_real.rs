@@ -33,10 +33,10 @@ fn match_is_success_and_request_is_v1() {
 }
 
 #[test]
-fn nomatch_is_auth_err() {
+fn nomatch_is_authinfo_unavail_never_auth_err() {
     assert_eq!(
         single(Script::Reply(b"NOMATCH 0.11\n"), "").0.code,
-        PAM_AUTH_ERR
+        PAM_AUTHINFO_UNAVAIL
     );
 }
 
@@ -98,14 +98,14 @@ fn garbage_is_authinfo_unavail() {
 fn silence_times_out_at_timeout_plus_grace() {
     let (run, _) = single(Script::Silence(Duration::from_secs(4)), "");
     assert_eq!(run.code, PAM_AUTHINFO_UNAVAIL);
-    // timeout_ms=300 + 1000 ms grace.
+    // timeout_ms=300 + 500 ms grace.
     assert!(
-        run.elapsed >= Duration::from_millis(1250),
+        run.elapsed >= Duration::from_millis(750),
         "{:?}",
         run.elapsed
     );
     assert!(
-        run.elapsed < Duration::from_millis(2500),
+        run.elapsed < Duration::from_millis(1500),
         "{:?}",
         run.elapsed
     );
@@ -244,4 +244,75 @@ fn keyring_as_user_is_ignored() {
     let req = fake.join();
     assert_eq!(run.code, PAM_AUTH_ERR);
     assert!(req.is_none_or(|r| !r.contains("SECRET")));
+}
+
+/// The name of the user running the tests (pam_faillock refuses unknown users).
+fn me() -> String {
+    // SAFETY: getpwuid on our own uid; the name is copied at once.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        assert!(!pw.is_null());
+        std::ffi::CStr::from_ptr((*pw).pw_name)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Records in a pam_faillock tally dir for `user` (`faillock --dir`), 0 when there is no file.
+fn tally(dir: &std::path::Path, user: &str) -> usize {
+    let out = std::process::Command::new("faillock")
+        .args(["--dir", dir.to_str().unwrap(), "--user", user])
+        .output()
+        .expect("faillock");
+    // Header lines: "<user>:" and "When  Type  Source  Valid"; then one line per failure.
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.contains(" RHOST ") || l.contains(" TTY ") || l.contains(" SVC "))
+        .count()
+}
+
+/// This machine's stack (`auth sufficient pam_g14face.so` above `system-auth`), with the password step replaced by
+/// pam_permit (right password) or pam_deny (wrong one) and faillock writing to a temp dir. A face miss, a missing
+/// service or a match never adds a faillock record; only a wrong password does.
+#[test]
+fn faillock_never_counts_face() {
+    let user = me();
+    for (reply, password_ok, want, want_tally) in [
+        (&b"NOMATCH 0.2\n"[..], true, PAM_SUCCESS, 0),
+        (b"UNAVAIL no IR camera\n", true, PAM_SUCCESS, 0),
+        (b"", true, PAM_SUCCESS, 0), // service closes without a word
+        (b"MATCH 0.9 m1\n", false, PAM_SUCCESS, 0),
+        (b"NOMATCH 0.2\n", false, PAM_AUTH_ERR, 1), // the wrong password, not the face, is counted
+    ] {
+        let s = Scratch::new();
+        let fl = s.dir.join("faillock");
+        std::fs::create_dir_all(&fl).unwrap();
+        let pw = if password_ok {
+            "pam_permit.so"
+        } else {
+            "pam_deny.so"
+        };
+        s.service(
+            "g14test",
+            &format!(
+                "auth sufficient MODULE socket_dir={sd}\n\
+                 auth required pam_faillock.so preauth dir={fl}\n\
+                 auth [success=1 default=bad] {pw}\n\
+                 auth [default=die] pam_faillock.so authfail dir={fl}\n\
+                 auth optional pam_permit.so\n\
+                 auth required pam_faillock.so authsucc dir={fl}\n",
+                sd = s.dir.display(),
+                fl = fl.display(),
+            ),
+        );
+        let fake = FakeService::start(&s.dir.join("user.sock"), Script::Reply(reply), WAIT);
+        let run = authenticate(&s, "g14test", &user, None, 0);
+        fake.join();
+        let what = format!(
+            "{:?} password_ok={password_ok}",
+            String::from_utf8_lossy(reply)
+        );
+        assert_eq!(run.code, want, "{what}");
+        assert_eq!(tally(&fl, &user), want_tally, "{what}");
+    }
 }

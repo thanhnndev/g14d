@@ -3,6 +3,7 @@
 
 pub mod camera;
 pub mod keyring;
+pub mod liveness;
 pub mod lockwatch;
 pub mod npu;
 pub mod npu_flow;

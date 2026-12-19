@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 /// Longest line either side sends, `\n` included.
 pub const MAX_LINE: usize = 512;
 /// The module waits this much longer than the `timeout_ms` it sends.
-pub const GRACE: Duration = Duration::from_millis(1000);
+pub const GRACE: Duration = Duration::from_millis(500);
 
 /// What the service decided, before it is turned into a PAM code.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// `MATCH`: PAM_SUCCESS.
     Match,
-    /// `NOMATCH`: a face was seen and rejected, PAM_AUTH_ERR.
+    /// `NOMATCH`: a face was seen and rejected; still PAM_AUTHINFO_UNAVAIL (never PAM_AUTH_ERR).
     NoMatch,
     /// `UNAVAIL`, malformed reply, closed socket, timeout: PAM_AUTHINFO_UNAVAIL.
     Unavail,

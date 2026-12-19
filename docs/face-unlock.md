@@ -95,6 +95,13 @@ separate landmark model (dlib's 5-point predictor is CC0 but dlib-only).
 | CDCN ([ZitongYu](https://github.com/ZitongYu/CDCN)) | research only | no | NC |
 | CASIA-SURF (RGB/depth/IR dataset) | signed agreement | yes | for training our own; out of scope now |
 
+Built 2026-12-15, not yet a gate: `src/liveness.rs` computes, per lit/dark pair and face box, the lit − dark
+difference, contrast, the band around the face, texture (gradient), nose / cheek brightness (3D falloff of the
+emitter), the corneal glint of the emitter, and saturation. Cost on the CPU: **0.16 ms per pair** (release, 200×240
+box; about 2.5 ms over a 2.5 s attempt at 7.5 pairs/s). `examples/face-liveness` logs them per attempt (genuine and
+attacks) so the pass criterion can be set from numbers; the measurement with the user is still to do (≥ 30 genuine
+attempts in light, dark, with glasses; phone, screen and printed photo).
+
 ### Expected CPU latency on this machine
 
 Not measured yet. Published numbers (YuNet ~1.6 ms at 320×320 on a desktop i7; SFace is 574 MMAC) suggest detection + embedding of one frame well under 20 ms on the Ryzen AI 9 HX 370, i.e. small next to the
@@ -748,6 +755,107 @@ Cause: glibc raises its mmap threshold after the first large free, so from the s
 params) land in a heap arena that keeps 53 MB of pages with 111 KB in use. A fixed threshold keeps every large buffer
 in its own mapping, returned on unload. Load time is unchanged (17–26 ms warm XRT, ~300 ms the first time after boot).
 
+### Fallback: the password always runs, faillock never counts the face (2026-12-15)
+
+What the module returns (protocol v1 → PAM), since 2026-12-15:
+
+| Case | Service reply | PAM code | Time until the password prompt |
+|---|---|---|---|
+| Match | `MATCH` | `PAM_SUCCESS` | — |
+| A face was seen, none matched | `NOMATCH` | `PAM_AUTHINFO_UNAVAIL` (was `PAM_AUTH_ERR`) | timeout (2.5 s) |
+| No face seen, camera covered | `UNAVAIL no face seen` | `PAM_AUTHINFO_UNAVAIL` | timeout (2.5 s) |
+| Camera busy | `UNAVAIL camera: Device or resource busy` | `PAM_AUTHINFO_UNAVAIL` | measured 6–196 ms |
+| No IR camera (unplugged) | `UNAVAIL no IR camera` | `PAM_AUTHINFO_UNAVAIL` | at once (not tried on hardware) |
+| Lid closed (new) | `UNAVAIL the lid is closed` | `PAM_AUTHINFO_UNAVAIL` | at once, camera not opened |
+| Service stopped, socket gone | — (connect fails) | `PAM_AUTHINFO_UNAVAIL` | at once (tested with the fake service) |
+| Service hangs | — | `PAM_AUTHINFO_UNAVAIL` | timeout + 500 ms = **3.0 s** at most (was 3.5 s) |
+| SSH (`PAM_RHOST`, `SSH_CONNECTION`), `off` | — (never connects) | `PAM_AUTHINFO_UNAVAIL` | at once |
+
+Never `PAM_AUTH_ERR`, so a face miss cannot fail a `required` line by mistake or read as a wrong password. On this
+machine every face line is `sufficient` (sudo, polkit-1, login) or `[success=1 default=ignore]` (greetd), where a
+failure code is ignored anyway; the change is a second guard.
+
+**faillock.** `pam_faillock` sits inside `system-auth`, after the face line: `preauth`, then `pam_unix`
+`[success=1 default=bad]`, then `authfail` only when `pam_unix` failed. A face result never reaches `authfail`, so it
+can never add a record. Checked two ways:
+- Test `faillock_never_counts_face` (`cargo test -p pam-g14face`, real Linux-PAM, this machine's stack with
+  `pam_unix` replaced by `pam_permit` / `pam_deny`, faillock in a temp dir): `NOMATCH`, `UNAVAIL`, a closed socket and
+  `MATCH` leave 0 records; `NOMATCH` + a wrong password leaves exactly 1 (the password's).
+- `examples/pam-try` (same stack, the new module, the **installed** `g14d-faced`, 2026-12-15): match 0 records
+  (366–632 ms, "Looking for your face…" at 58–331 ms); camera held by another process: `UNAVAIL` in 196 ms, then
+  0 records with the right password, 1 with a wrong one.
+
+Side effect to know: the face line is above `pam_faillock preauth`, so an account that faillock has locked after
+wrong passwords is still opened by the face. That is a convenience choice (the face is a separate factor that
+faillock does not rate-limit), written here so it is not a surprise.
+
+**PAM text.** The service sends `INFO Looking for your face…` once the camera is open; the module passes it on as
+`PAM_TEXT_INFO` unless `quiet` or `PAM_SILENT`. Where it shows (checked in the sources, `main` branches, 2026-12-15):
+
+| Client | Shows `PAM_TEXT_INFO`? | Starts PAM |
+|---|---|---|
+| `sudo` in a terminal | yes, a line before the password prompt | at once |
+| polkit agent | to check on the machine | at once |
+| noctalia lock screen (`noctalia-pam-helper`) | **no**: its conversation drops `PAM_TEXT_INFO` and `PAM_ERROR_MSG` | on submit only; the face runs from `lockwatch` instead (logind `Unlock`), so no PAM text is involved |
+| noctalia-greeter (greetd) | yes in its source: an `info` auth message goes to the status line under the password row, and is acked without using the armed password, which still answers the next secret prompt | on submit only (`create_session` on Enter); `[auth].allow_empty_password` in `/var/lib/noctalia-greeter/greeter.toml` lets an empty Enter start the face |
+
+So `quiet` on the greetd line is probably not needed with noctalia-greeter. It stays until a password login at the
+greeter has been tried without it, because if the greeter did eat the password with the info message, the password
+login (the fallback) would break.
+
+Still to test on the machine (needs the user): sudo and polkit with the camera covered, the lock screen and greetd
+with the camera covered, `g14d-faced` stopped (`pkexec systemctl stop g14d-faced.service g14d-face-root.socket
+g14d-face-user.socket`), and a password login at the greeter with the camera covered opening the keyring.
+
+### Bright daylight (2026-12-19)
+
+Reported by the user outdoors: every attempt ended in `no face seen` after ~2.6 s, with or without glasses.
+
+**Cause.** `camera::pairs` called a frame lit when its mean grey was above 20. In sunlight dark frames (emitter off)
+are 73–115 and lit ones 94–143, so every frame was "lit", no pair formed, and nothing was ever detected. A second bug
+hid behind it: `Camera::next` returned the buffer's sequence number after `VIDIOC_QBUF`, which writes it back as 0.
+
+**Fix.** `camera::Pairer`: two frames in a row (driver sequence one apart, so none dropped between them) form a pair
+when the brighter mean is ≥ 4 grey levels and ≥ 8 % above the other; the brighter is lit. Unit tests cover indoors
+(73 / 0), a dark room (12 / 0), sunlight, dropped frames, flat frames (camera covered) and the sequence wrap.
+
+`examples/cam-check`, 2026-12-19 outdoors, user at the camera: before 57 frames, **0 pairs**; after 28 frames,
+**14 pairs**.
+
+**What comes next under the same light** (`examples/face-liveness --store`, as root against the installed templates,
+which were enrolled indoors; attempts of 2.5 s; "match" = what the service would do: detection ≥ 0.8, face ≥ 80 px,
+`lit_by_emitter`, cosine ≥ 0.50):
+
+| Case | Frames with a face | Lit face box clipped (≥ 250) | Liveness cue (lit − dark over the face) | Match, lit frame only | Match, lit or dark frame |
+|---|---|---|---|---|---|
+| Glasses, 10 attempts | 115 (attempt 9: none) | 51 % | mean 91, min 22 (needs 12): all pass | 7 / 10 | 8 / 10 |
+| No glasses, 6 + 6 attempts | 93 + 74 | 71–83 % | mean 99–105, min 63: all pass | 3 / 6 and 3 / 6 | 5 / 6 (second run) |
+
+So in sunlight the lit face is overexposed: detection often scores under 0.8 (no glasses: 33 of 74 lit frames usable,
+74 of 74 dark frames) and the cosine drops (no glasses p50 0.49). The dark frame is lit by the sun alone and well
+exposed. **Change:** when the dark frame is bright (mean ≥ 40; indoors it is 0–10) the service also runs the
+detector and SFace on the dark frame, and takes either match; the face box must still pass `lit_by_emitter` on the
+same pair, so the liveness cue is unchanged. Extra cost: one NPU pass (~9 ms) per pair, only in sunlight and only
+until a match.
+
+Still low: no glasses in sunlight peaks at 0.45–0.64 against the indoor templates. Enrolling a look outdoors (one
+face per look, 7c) is the likely fix; to try with the user.
+
+**Liveness and sunlight.** The genuine liveness cue does not weaken: the emitter still adds 22–125 grey levels over
+the face. Sunlight also lights a printed photo in both frames, but the cue is the *difference* the emitter makes, which
+the sun does not supply; a photo still gets the emitter's light like a face does (the cue was weak against prints
+before, and stays so). Screens show nothing in IR either way. No attack was measured outdoors (the user skipped the
+phone step), so this is reasoning, not a number.
+
+**Indoors with the new pairing** (café in the evening, room lights, glasses, 2026-12-19): `cam-check` 57 frames,
+28 pairs; lit frames 25–38, dark 0.1. Note the lit mean is only 5–18 above the old fixed threshold (20): the old
+pairing was close to failing here too. 10 attempts with glasses: **10 / 10 match** (best 0.70–0.77 per attempt,
+165 of 169 frames ≥ 0.50), liveness cue mean 186, min 152; lit face box 29 % clipped. The dark frame is black, so
+the sunlit dark-frame search never runs indoors (no added cost). Liveness features 46 µs per pair. Not measured
+yet: no glasses indoors, a dark room, attacks (skipped; no place to turn the light off).
+
+Next: install the package and retry sudo / greetd in sunlight and indoors.
+
 ### Not tested yet (keep this list current)
 
 Everything above was run on this one machine by its one user. These cases have **not** been tried:
@@ -760,7 +868,6 @@ Everything above was run on this one machine by its one user. These cases have *
 | Another person's face (false accept) | the threshold 0.5 is not validated; the user's own scores span 0.50–0.94 | other people at the camera, or a public IR face set (needs a download, ask first) |
 | Printed photo, photo on a phone screen | the only liveness check is lit-vs-dark IR difference; never tried against a spoof | hold each in front of the camera in `StartPreview`, record the hints and scores |
 | Sunlight, dark room | match scores vary | `examples/face-score` in each condition; add a look if low (glasses on/off: done, next section) |
-| Camera busy (another app holds `/dev/video2`) | PAM must fall back to the password quickly | open the IR camera elsewhere, then `sudo -k; sudo true` |
 | g14d-faced stopped or crashed during a login | password path and keyring prompt (recovery key) | `systemctl stop g14d-faced` with the sockets stopped too, log in |
 | TPM cleared / sealed file deleted | recovery key at the keyring prompt, then `restore` | only on purpose, with the recovery key at hand |
 | `g14d-face-keyring restore` and the GUI keyring section | moves the keyring back to a password | run once on a test keyring or when stopping |
@@ -1023,8 +1130,8 @@ and sizes. Item 3 (`onnxruntime-cpu`) is installed by the user with `sudo pacman
 ## 6. Open questions
 
 - Does the webcam LED light while only the IR stream runs? (user looks while `v4l2-ctl -d /dev/video2 --stream-mmap --stream-count=150` runs, 10 s)
-- Does `noctalia-pam-helper` really use the `login` service, and does it start the PAM conversation before a key is
-  pressed? Same for noctalia-greeter.
+- ~~Does `noctalia-pam-helper` start the PAM conversation before a key is pressed?~~ No, on submit only, for both the
+  lock screen and the greeter (sources read 2026-12-15, see "Fallback" in §4).
 - Does polkit's sandboxed helper reach a socket under `/run`?
 - Does the first face login really create the `login` keyring from `PAM_AUTHTOK`?
 - With systemd 262, credentials are pinned to the TPM2 SRK and cannot be read by older systemd

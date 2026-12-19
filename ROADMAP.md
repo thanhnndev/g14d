@@ -16,7 +16,7 @@ Last reviewed 2026-12-16.
 | Speakers | Measured model, fitted EQ + widener, LADSPA leveler/limiter, fixed graph with live preset switching, offline checks in PipeWire (`tools/verify`), volume after the chain, installed for the owner and running | Listening test on the real speakers (in progress; `tools/listen/sweep.py` for rattles), package | — |
 | Display | Umbriel 1.0 runtime limits measured (ICC ~40 ms only with HDR off, HDR switch blanks ~1.2 s); daemon follows focus over Umbriel's IPC and switches back (also after a crash); Display tile and dialog; `g14 display` CLI | Compare each ICC with Windows by eye; tune the 1000 ms hold with the owner | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, `g14 setup`; one-command install (`install.sh`, release bundle, `g14d-git` PKGBUILD); iced GUI: one-screen dashboard with dialogs, ROG look, drawn with wgpu on the Radeon iGPU (~2 ms a frame); tray and Noctalia plugin | Tray on a desktop without Noctalia; Noctalia from `/usr/share` untested | — |
-| Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI; **one face per look (glasses / no glasses, 2026-12-14): without glasses p50 0.61–0.67 → 0.84–0.92 with a no-glasses look added, with glasses 0.69–0.80 → 0.70–0.73 (template unchanged); one other person 0.37 and 0.39 against both looks (threshold 0.50)**; package 0.0.1-4 without XRT | Still untested: password at the greeter, lid resume, spoofs, false accepts with more people | False-accept data: other faces or a dataset download (ask first) |
+| Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI; **one face per look (glasses / no glasses, 2026-12-14): without glasses p50 0.61–0.67 → 0.84–0.92 with a no-glasses look added, with glasses 0.69–0.80 → 0.70–0.73 (template unchanged); one other person 0.37 and 0.39 against both looks (threshold 0.50)**; package 0.0.1-4 without XRT | Face miss never `PAM_AUTH_ERR`, faillock checked (2026-12-15). Sunlight fixed in code (2026-12-19, not installed): lit/dark pairs by neighbour brightness (0 → 14 pairs in 28 frames outdoors), dark frame also searched when sunlit (match glasses 7 → 8 / 10, no glasses 3 → 5 / 6); indoors (café) 28 pairs in 57 frames, glasses 10 / 10. Still untested: covered camera / stopped service on each path, password at the greeter, lid resume, liveness measurement (spoofs), false accepts with more people | False-accept data: other faces or a dataset download (ask first) |
 | Camera effects | **"G14 Camera": background blur, automatic framing, portrait light at 30 fps, person found on the NPU (2.6 ms a frame, int8 IoU 0.994 to fp32), 11–14 ms added, 27–32 % of one core, 0 % and no NPU context while nobody reads, 0 late mic hops in 5 × 30 s**; D-Bus `Camera`, `g14 camera`, GUI tile and page ([studio-effects.md](docs/studio-effects.md)) | Zoom and Discord by hand; apps that only use the PipeWire camera portal; power on battery; disc-shaped blur | — |
 
 Installed for the owner with `./install.sh --build` (user level, `~/.local`): the `g14d` user service with "G14 Speakers"
@@ -524,7 +524,7 @@ What this machine has (checked 2026-12-12, read-only):
   lit (mean grey ~73) / dark (mean 0) frames, Windows Hello style; no XU write needed. See
   [baseline.md → Cameras](docs/baseline.md#cameras) and [docs/face-unlock.md](docs/face-unlock.md).
 - ◐ Record frame rate, exposure behaviour, and how the camera reacts to sunlight / darkness / glasses in
-  `docs/baseline.md`. Done: 15 fps fixed (7.5 lit/s), no exposure control, auto exposure settles in ~0.8 s, open → first
+  `docs/baseline.md`. Sunlight measured 2026-12-19: dark frames 73–115, lit 94–143, lit face 51–83 % clipped ([face-unlock.md](docs/face-unlock.md#bright-daylight-2026-12-19)). Done: 15 fps fixed (7.5 lit/s), no exposure control, auto exposure settles in ~0.8 s, open → first
   frames ~260 ms. Glasses measured 2026-12-14 (one face per look, 7c). Still to do with the user: sunlight, full dark.
 - ◐ Privacy: the camera must never stream outside an auth attempt or enrollment (design: socket-activated service that
   opens the camera per attempt only); check whether the webcam LED lights for the IR stream (needs the user to look).
@@ -541,11 +541,16 @@ What this machine has (checked 2026-12-12, read-only):
   models downloaded 2026-12-13; layer-by-layer NPU analysis done — target path mlir-aie/IRON, runtime = Arch XRT only, see [face-unlock.md](docs/face-unlock.md#comparison-for-g14d); **SFace int8 runs on the NPU** — 27 layers in one dispatch, bit-exact vs the Rust reference, 7.0 ms/frame (shared `g14d-npu` host) + 1.2 ms CPU Gemm, cosine vs fp32 ≥ 0.993, [measured](docs/face-unlock.md#measured-sface-int8-on-the-npu-whole-network-from-rust-2026-12-13); **YuNet int8 runs on the NPU** too (bit-exact; one dataflow device of 17 cores: 0.59 ms, was 5.8 ms layer by layer), and the whole pipeline (YuNet NPU → align → SFace NPU → Gemm) takes 16.4 ms/frame p50, [measured](docs/face-unlock.md#measured-yunet-int8-on-the-npu-and-the-whole-pipeline-on-the-npu-2026-12-13); still to do: per-layer stage cost, Gemm off fp32 CPU, threshold, FAR/FRR): IR frame → face detection → alignment → embedding → cosine distance against enrolled templates, plus a
   liveness check (IR reflectance / several frames). Candidate models in ONNX. **Target: run on the NPU** (decided 2026-12-13); CPU is the
   baseline and fallback while NPU ONNX is blocked (Phase 1a). Plan in [face-unlock.md](docs/face-unlock.md#npu-target). Check each model's **licence** — many face-recognition weights are non-commercial only.
-- ☐ Timeouts and no-camera cases: give up after ~2–3 s, return `PAM_AUTHINFO_UNAVAIL` (never `PAM_AUTH_ERR`, so
-  `pam_faillock` does not count it), skip over SSH, when the lid is closed, or when the camera is busy.
-- ☐ PAM conversation: send a `PAM_TEXT_INFO` ("Looking for your face…"). Verify how noctalia-greeter and the Noctalia
+- ◐ Timeouts and no-camera cases: give up after ~2–3 s, return `PAM_AUTHINFO_UNAVAIL` (never `PAM_AUTH_ERR`, so
+  `pam_faillock` does not count it), skip over SSH, when the lid is closed, or when the camera is busy. Done 2026-12-15:
+  no match is `PAM_AUTHINFO_UNAVAIL` too, the module waits 3.0 s at most (was 3.5), lid closed returns at once; faillock
+  counts no face result (test + installed service: 0 records, camera busy → password in 196 ms). Still to try with the
+  user: covered camera and stopped service on sudo, polkit, lock screen, greetd ([fallback](docs/face-unlock.md#fallback-the-password-always-runs-faillock-never-counts-the-face-2026-12-15)).
+- ◐ PAM conversation: send a `PAM_TEXT_INFO` ("Looking for your face…"). Verify how noctalia-greeter and the Noctalia
   lock screen show it, and whether they start the PAM conversation before a key is pressed (otherwise face unlock
-  only starts after Enter).
+  only starts after Enter). Sent (sudo shows it). Sources read 2026-12-15: the lock helper drops `PAM_TEXT_INFO` (the
+  lock screen uses logind `Unlock` anyway); the greeter shows it in its status line and still sends the password;
+  both start PAM on submit only. Greeter without `quiet` still to try on the machine.
 - ◐ **Keyring.** Decided with the user 2026-12-12: **face only, everywhere, greeter included.** Personal machine, one
   user, one enrolled face; the password stays only as the emergency fallback (camera broken, service down).
   The login keyring is encrypted with a password; face login types none, so `pam_gnome_keyring` has nothing to
@@ -612,8 +617,10 @@ Shared pieces:
   `/run/g14d-face`), speaks protocol v1, checks `SO_PEERCRED` (root.sock: peer uid 0; user.sock: uid of `<user>` =
   peer uid), opens the camera only during an attempt, runs YuNet + SFace on the NPU (CPU fallback), stops at
   `<timeout_ms>`, exits after idle. Templates in `/var/lib/g14d/face/<uid>.tpl` (root 0600, embeddings only).
-- ☐ Liveness as a gate with a pass criterion: refuse printed photos and photos on a screen (IR reflectance, lit/dark
-  frame difference, several frames); measured in 7c, not just described.
+- ◐ Liveness as a gate with a pass criterion: refuse printed photos and photos on a screen (IR reflectance, lit/dark
+  frame difference, several frames); measured in 7c, not just described. Cues and the measuring tool built 2026-12-15
+  (`src/liveness.rs`, `examples/face-liveness`, 0.16 ms per pair on the CPU); the measurement with the user (≥ 30
+  genuine, phone / screen / print) and the criterion are still to do.
 - ☑ Enrollment path the service owns (D-Bus, used by the GUI page and `g14 face enroll|list|test|rename|remove|status`) (D-Bus `dev.thanhnn.G14d.Face`, polkit `enroll-self`), used by `g14 face enroll`
   and the GUI page.
 - ◐ Install / uninstall (`packaging/face/`: `install.sh`, and a PKGBUILD `g14d-face` that builds, passes its

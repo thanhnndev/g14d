@@ -20,6 +20,11 @@ first and use it unless a site remembers another input).
   the previous default, else the internal mic, never a `g14d.*` node (`mic::capture_target`, test
   `never_captures_itself_when_it_is_the_default`). WirePlumber would also refuse a link inside one filter-chain
   (`node.link-group`), but would then pick its own "best" device instead of the one you had.
+- **No real source yet** (at login before WirePlumber lists the internal mic, or no mic at all): while the capture has
+  to be pinned and nothing real is listed, G14 Mic does not start (it would follow the default, itself); the
+  daemon's existing 2 s watch tick tries again, so once it runs there is no extra wakeup. When a source appears the
+  chain starts pinned to it and only then becomes the default (test `waits_for_a_real_source_instead_of_following_itself`,
+  and the last step of the live test below).
 - **G14 Mic missing**: nothing is set while the chain cannot start. If it goes away later, the configured default stays
   `g14d.mic` and WirePlumber uses the internal mic until it is back.
 
@@ -33,6 +38,8 @@ a second chain `g14d.mictest` beside the real G14 Mic; nothing recorded):
 | on | `g14d.mictest` (capture linked from `alsa_input…:capture_FL/FR`) | same |
 | off | `alsa_input.pci-0000_65_00.6.analog-stereo` | same |
 | on, then the chain stops | `g14d.mictest` | `alsa_input.pci-0000_65_00.6.analog-stereo` |
+| login: on, no source listed | unchanged (`alsa_input…`), chain not started | same |
+| next tick, internal mic listed | `g14d.mictest`, capture linked from `alsa_input…:capture_FL/FR` | same |
 
 ## Camera
 
@@ -53,7 +60,10 @@ Chromium, Brave and Vivaldi, native or Flatpak: "G14 Camera" first, the others a
 before is saved in the state file and put back when the switch is turned off (unless you chose another camera in the
 browser since: that stays). Only that one member of `Preferences` changes; the file keeps its permissions. A browser
 rewrites `Preferences` from memory while it runs, so the profiles of a running browser wait and are written once it
-has quit (its `SingletonLock` is gone; checked on the daemon's existing 2 s tick, only while something waits). The
+has quit (its `SingletonLock` is gone; checked on the daemon's existing 2 s tick, only while something waits). A
+browser left running gets the new order only once it is **fully** closed: Edge and Chrome often keep running in the
+background after the last window closes ("Continue running background extensions and apps"), so quit it from its tray
+icon or turn that option off. The
 page shows each browser as "G14 Camera first", "open: … after you close it" or "its own camera order".
 
 ### Not done, with their costs (for the owner to choose)

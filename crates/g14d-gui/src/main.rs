@@ -1517,7 +1517,8 @@ fn default_devices(d: Option<&Result<DefaultsState, Unavailable>>) -> Element<'_
                     .text_size(13)
                     .on_toggle(|on| Message::DefaultsWrite(DefaultsWrite::Camera(on))),
                 ui::note(
-                    "Puts G14 Camera first in Edge, Chrome, Chromium, Brave and Vivaldi. Other apps and sites that \
+                    "Puts G14 Camera first in Edge, Chrome, Chromium, Brave and Vivaldi; a browser that is open gets it \
+                     once it is fully closed (Edge may keep running in the background). Other apps and sites that \
                      remember a camera keep their own choice.",
                 ),
                 browsers,

@@ -195,6 +195,9 @@ pub fn parse_metadata_name(out: &str) -> Option<String> {
     Some(j.get("name")?.as_str()?.to_string()).filter(|n| !n.is_empty())
 }
 
+/// Why G14 Mic is not started yet while it is (to be) the default and there is no real source to record from.
+pub const WAITING_FOR_A_MIC: &str = "waiting for a microphone: G14 Mic is the default input, so it records from a real one, and none is listed yet";
+
 const CONFIGURED_SOURCE: &str = "default.configured.audio.source";
 
 /// The source the user (or a tool) chose as the default, as WirePlumber keeps it across reboots.
@@ -461,6 +464,8 @@ pub struct Mic {
     default_set: bool,
     /// The device the running chain captures from; `None`: it follows the default source.
     chain_target: Option<String>,
+    /// Lists the real capture sources (`list_sources`; tests swap it).
+    sources: fn(&str) -> Vec<(String, String)>,
 }
 
 impl Mic {
@@ -486,23 +491,28 @@ impl Mic {
                 .unwrap_or_default(),
             default_set: false,
             chain_target: None,
+            sources: list_sources,
         }
     }
 
     /// The capture device for the next start (see [`capture_target`]): pinned while the default source is, or is
-    /// to be, G14 Mic.
-    fn resolve_target(&self) -> Option<String> {
+    /// to be, G14 Mic. `Err` when it must be pinned and there is no real source yet (at login before WirePlumber
+    /// lists the ALSA source, or with no mic at all): following the default would record G14 Mic itself, so the
+    /// chain does not start and the watch tick tries again.
+    fn resolve_target(&self) -> Result<Option<String>, String> {
         let own = &self.settings.node_name;
         let chosen = &self.choice.input_device;
         if !chosen.is_empty() && !is_ours(chosen, own) {
-            return Some(chosen.clone());
+            return Ok(Some(chosen.clone()));
         }
         let pin =
             self.make_default || configured_default_source().is_some_and(|d| is_ours(&d, own));
         if !pin {
-            return None;
+            return Ok(None);
         }
-        capture_target("", own, true, &self.default_previous, &list_sources(own))
+        capture_target("", own, true, &self.default_previous, &(self.sources)(own))
+            .map(Some)
+            .ok_or_else(|| WAITING_FOR_A_MIC.to_string())
     }
 
     /// Make G14 Mic the configured default source, once per chain start, while `make_default` is on and the node is
@@ -540,7 +550,7 @@ impl Mic {
                     &own,
                     true,
                     "",
-                    &list_sources(&own),
+                    &(self.sources)(&own),
                 )
                 .unwrap_or_default(),
             };
@@ -559,7 +569,7 @@ impl Mic {
             self.make_default = false;
             self.save("mic.make_default", "false")?;
             if configured.as_deref() == Some(own.as_str()) {
-                let sources = list_sources(&own);
+                let sources = (self.sources)(&own);
                 if let Some(back) = capture_target("", &own, true, &self.default_previous, &sources)
                 {
                     set_configured_default_source(&back)
@@ -616,7 +626,16 @@ impl Mic {
         if self.chain.take().is_some() {
             eprintln!("g14d: mic filter-chain stopped, restarting");
         }
-        let target = self.resolve_target();
+        let target = match self.resolve_target() {
+            Ok(t) => t,
+            Err(msg) => {
+                if msg != self.last_error {
+                    eprintln!("g14d: {msg}");
+                    self.last_error = msg;
+                }
+                return;
+            }
+        };
         match MicChain::start(
             &self.settings,
             &self.choice,
@@ -1055,6 +1074,38 @@ mod tests {
         );
     }
 
+    /// At login WirePlumber may not list the internal mic yet. With G14 Mic as the default the chain then does not
+    /// start at all (following the default would record itself); at the next tick, with a real source listed, it
+    /// starts pinned to it.
+    #[test]
+    fn waits_for_a_real_source_instead_of_following_itself() {
+        let dir = std::env::temp_dir().join(format!("g14d-mic-wait-{}", std::process::id()));
+        let mut m = Mic::new(settings(), &BTreeMap::new(), dir.clone(), dir.join("state"));
+        m.make_default = true;
+        m.sources = |_| Vec::new();
+        assert_eq!(m.resolve_target(), Err(WAITING_FOR_A_MIC.to_string()));
+        m.ensure_running();
+        assert!(m.chain.is_none());
+        assert_eq!(m.last_error, WAITING_FOR_A_MIC, "the chain must not start");
+        // only our own nodes listed: still waiting
+        m.sources = |_| srcs(&["g14d.test"]);
+        assert!(m.resolve_target().is_err());
+        // the internal mic shows up: the next start is pinned to it (here the plugin is missing, so the start itself
+        // fails: it was tried)
+        m.sources = |_| srcs(&["alsa_input.x"]);
+        assert_eq!(m.resolve_target(), Ok(Some("alsa_input.x".into())));
+        m.ensure_running();
+        assert!(
+            m.last_error.contains("libg14d_mic.so not found"),
+            "{}",
+            m.last_error
+        );
+        // a chosen device never waits
+        m.sources = |_| Vec::new();
+        m.choice.input_device = "bluez_input.z".into();
+        assert_eq!(m.resolve_target(), Ok(Some("bluez_input.z".into())));
+    }
+
     #[test]
     fn reads_the_default_from_pw_metadata() {
         let out = "Found \"default\" metadata 38\nupdate: id:0 key:'default.configured.audio.source' value:'{\"name\":\"g14d.mic\"}' type:'Spa:String:JSON'\n";
@@ -1164,6 +1215,36 @@ mod tests {
             configured_default_source()
         );
         assert!(gone.is_some_and(|d| !d.starts_with("g14d.mictest")));
+
+        drop(m);
+
+        // a start as at login: on, but no real source listed yet → nothing starts, the default is not touched; the
+        // next tick with the internal mic listed starts pinned to it, and only then is it the default
+        set_configured_default_source(&hw).unwrap();
+        let mut login = BTreeMap::new();
+        login.insert("mic.make_default".to_string(), "true".to_string());
+        let mut m = Mic::new(conf(&plugin), &login, dir.clone(), dir.join("s3"));
+        m.sources = |_| Vec::new();
+        m.ensure_running();
+        assert!(m.chain.is_none() && m.last_error == WAITING_FOR_A_MIC);
+        assert_eq!(configured_default_source().as_deref(), Some(hw.as_str()));
+        m.sources = list_sources;
+        m.ensure_running();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        m.ensure_running();
+        let feeds = capture_feeds("g14d.mictest");
+        println!(
+            "login: target {:?}, fed by {feeds:?}, default {:?}",
+            m.chain_target,
+            configured_default_source()
+        );
+        assert_eq!(m.chain_target.as_deref(), Some(hw.as_str()));
+        assert!(
+            feeds.iter().all(|f| !f.starts_with("g14d.")),
+            "loop: {feeds:?}"
+        );
+        assert_eq!(configured_default_source().as_deref(), Some("g14d.mictest"));
+        drop(m);
 
         set_configured_default_source(&user_default).unwrap();
         let _ = fs::remove_dir_all(&dir);

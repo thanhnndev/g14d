@@ -40,7 +40,7 @@ trait Camera {
 pub fn browser_state(s: &str) -> &str {
     match s {
         "first" => "G14 Camera first",
-        "waiting" => "open: G14 Camera first once it is closed",
+        "waiting" => "open: G14 Camera first once it is fully closed (also from the background)",
         "own" => "its own order",
         other => other,
     }

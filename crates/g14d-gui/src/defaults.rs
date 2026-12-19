@@ -60,7 +60,7 @@ impl DefaultsState {
 pub fn browser_line(state: &str) -> &str {
     match state {
         "first" => "G14 Camera first",
-        "waiting" => "open: G14 Camera first after you close it",
+        "waiting" => "open: G14 Camera first once it is fully closed",
         "own" => "its own camera order",
         other => other,
     }
@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(s.mic_line(), "The default input is alsa_input.x.");
         assert_eq!(
             browser_line("waiting"),
-            "open: G14 Camera first after you close it"
+            "open: G14 Camera first once it is fully closed"
         );
     }
 }

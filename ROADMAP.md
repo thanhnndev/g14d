@@ -17,7 +17,7 @@ Last reviewed 2026-12-16.
 | Display | Umbriel 1.0 runtime limits measured (ICC ~40 ms only with HDR off, HDR switch blanks ~1.2 s); daemon follows focus over Umbriel's IPC and switches back (also after a crash); Display tile and dialog; `g14 display` CLI | Compare each ICC with Windows by eye; tune the 1000 ms hold with the owner | ICC files are local only |
 | Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, `g14 setup`; one-command install (`install.sh`, release bundle, `g14d-git` PKGBUILD); iced GUI: one-screen dashboard with dialogs, ROG look, drawn with wgpu on the Radeon iGPU (~2 ms a frame); tray and Noctalia plugin | Tray on a desktop without Noctalia; Noctalia from `/usr/share` untested | — |
 | Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI; **one face per look (glasses / no glasses, 2026-12-14): without glasses p50 0.61–0.67 → 0.84–0.92 with a no-glasses look added, with glasses 0.69–0.80 → 0.70–0.73 (template unchanged); one other person 0.37 and 0.39 against both looks (threshold 0.50)**; package 0.0.1-4 without XRT | Still untested: password at the greeter, lid resume, spoofs, false accepts with more people | False-accept data: other faces or a dataset download (ask first) |
-| Camera effects | **"G14 Camera": background blur, automatic framing, portrait light at 30 fps, person found on the NPU (2.6 ms a frame, int8 IoU 0.994 to fp32), 11–14 ms added, 27–32 % of one core, 0 % and no NPU context while nobody reads, 0 late mic hops in 5 × 30 s**; D-Bus `Camera`, `g14 camera`, GUI tile and page ([studio-effects.md](docs/studio-effects.md)) | Zoom and Discord by hand; apps that only use the PipeWire camera portal; power on battery; disc-shaped blur | — |
+| Camera effects | **"G14 Camera": background blur, automatic framing, portrait light at 30 fps, person found on the NPU (2.6 ms a frame, int8 IoU 0.994 to fp32), 11–14 ms added, 27–32 % of one core, 0 % and no NPU context while nobody reads, 0 late mic hops in 5 × 30 s**; D-Bus `Camera`, `g14 camera`, GUI tile and page ([studio-effects.md](docs/studio-effects.md)) | Zoom and Discord by hand; apps that only use the PipeWire camera portal (G14 Camera has no WirePlumber node yet, [default devices](docs/default-devices.md)); power on battery; disc-shaped blur | — |
 
 Installed for the owner with `./install.sh --build` (user level, `~/.local`): the `g14d` user service with "G14 Speakers"
 as the default sink and "G14 Mic" as the default source, the GUI and the Noctalia plugin. Face unlock is installed
@@ -399,7 +399,7 @@ HDR on, no ICC):
   - Display rules done (Phase 3). To do: mic backend selection; set the default sink from the daemon (today it is a one-off
     `pactl`); graph rate and quantum from PipeWire instead of 48 kHz / 60 ms waits;
     `SetPreset` blocks the bus thread for the ~120 ms of the fade.
-- ◐ CLI against the daemon: `g14 speaker get`, `g14 speaker set <preset>`, `g14 display …` done; `g14 mic status`
+- ◐ CLI against the daemon: `g14 speaker get`, `g14 speaker set <preset>`, `g14 display …`, `g14 defaults` done; `g14 mic status`
   to do.
 - ◐ Tray `g14d-tray` built (enabled by `g14 setup` when Noctalia is missing); not checked on a desktop without Noctalia.
 - ◐ Idle cost, measured over 60 s (release build, nothing playing, private bus): `g14d` 0 CPU ticks (< 0.02 %), RSS
@@ -669,6 +669,11 @@ The mic keeps its deadline first. Design and sources: [docs/studio-effects.md](d
   Third look with the owner (2026-12-16, approved): the head keeps 38 % of the height near and far, eased like a camera
   operator; on the webcam a person who moved back went from a share of 0.28 to 0.36–0.38 in a few seconds.
 - ☑ 8f. Portrait light from the same mask (0.4 ms).
+- ☑ 8h. Default devices (2026-12-19): `MakeDefault` on `Mic` (G14 Mic the configured default source, the one before
+  restored when off; the capture names a real device so it never records itself; measured before / on / off) and on
+  `Camera` (G14 Camera first in the `user_preference_ranking` of Chromium-family profiles, measured in Edge 159 and
+  Chrome 159; a running browser waits until it quits); General page and `g14 defaults` ([default-devices.md](docs/default-devices.md)).
+  To do: PipeWire camera portal apps (G14 Camera has no WirePlumber node: probed at boot before g14d opened it), Firefox.
 - ☐ 8g. Eye contact: research only, last.
 
 ## Housekeeping

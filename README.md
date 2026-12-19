@@ -29,6 +29,9 @@ Status: **alpha, tested on one laptop.** Latest release: [v0.2.1](https://github
   the software renderer is the fallback. Nothing runs when the window is closed.
 - **Noctalia panel** (plugin `thanhnn/g14d`): the everyday controls from the bar, in the shell's own theme with g14d's
   red for what is selected. On other desktops a tray icon (`g14d-tray`) opens a small popover instead.
+- **Default devices** (General): one switch makes G14 Mic the default input, another puts G14 Camera first in Edge,
+  Chrome, Chromium, Brave and Vivaldi, so apps get them without choosing; off brings back the choice from before.
+  Other apps pick their own camera ([what each app does](docs/default-devices.md)). Also `g14 defaults`.
 - **Listen live** (hear yourself through G14 Mic) works only with headphones: through the built-in speakers the mic
   would pick itself up.
 

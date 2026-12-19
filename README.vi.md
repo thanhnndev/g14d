@@ -28,6 +28,10 @@ Trạng thái: **alpha, mới thử trên một máy.** Bản release mới nh�
   không dùng được GPU thì vẽ bằng CPU. Đóng cửa sổ là không còn tốn gì.
 - **Panel Noctalia** (plugin `thanhnn/g14d`): các nút hay dùng ngay trên thanh bar, theo theme của shell, chỉ mục đang
   chọn mang màu đỏ của g14d. Ở desktop khác, icon trên khay (`g14d-tray`) mở một popover nhỏ.
+- **Thiết bị mặc định** (General): một công tắc đặt G14 Mic làm mic mặc định của hệ thống, một công tắc đưa G14 Camera
+  lên đầu danh sách camera của Edge, Chrome, Chromium, Brave và Vivaldi, nên app dùng luôn mà không phải chọn lại; tắt
+  đi là trở lại lựa chọn trước đó. App khác tự chọn camera riêng ([từng app làm gì](docs/default-devices.md)). Lệnh:
+  `g14 defaults`.
 - **Listen live** (nghe lại chính mình qua G14 Mic) chỉ chạy khi cắm tai nghe: phát ra loa trong máy thì mic sẽ thu lại
   chính nó (echo).
 

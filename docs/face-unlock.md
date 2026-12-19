@@ -847,8 +847,14 @@ the sun does not supply; a photo still gets the emitter's light like a face does
 before, and stays so). Screens show nothing in IR either way. No attack was measured outdoors (the user skipped the
 phone step), so this is reasoning, not a number.
 
-To measure indoors and in the dark with the new pairing (the user, later the same day): `cam-check` and the same
-attempts; then install the package and retry sudo / greetd in sunlight.
+**Indoors with the new pairing** (café in the evening, room lights, glasses, 2026-12-19): `cam-check` 57 frames,
+28 pairs; lit frames 25–38, dark 0.1. Note the lit mean is only 5–18 above the old fixed threshold (20): the old
+pairing was close to failing here too. 10 attempts with glasses: **10 / 10 match** (best 0.70–0.77 per attempt,
+165 of 169 frames ≥ 0.50), liveness cue mean 186, min 152; lit face box 29 % clipped. The dark frame is black, so
+the sunlit dark-frame search never runs indoors (no added cost). Liveness features 46 µs per pair. Not measured
+yet: no glasses indoors, a dark room, attacks (skipped; no place to turn the light off).
+
+Next: install the package and retry sudo / greetd in sunlight and indoors.
 
 ### Not tested yet (keep this list current)
 

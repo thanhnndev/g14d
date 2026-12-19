@@ -83,7 +83,8 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     .map_err(|e: zbus::Error| match e {
         zbus::Error::MethodError(_, Some(msg), _) => msg,
         e if e.to_string().contains("UnknownProperty") => {
-            "the running g14d is older than this g14 (no default-device settings): restart it".into()
+            "the running g14d is older than this g14 (no default-device settings): restart it"
+                .into()
         }
         e => format!("g14d: {e}"),
     })

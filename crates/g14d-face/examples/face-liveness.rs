@@ -6,6 +6,7 @@
 //!     --models ~/.local/share/g14d/face/models [--npu ~/.local/share/g14d/face/npu] \
 //!     --ref REF.f32 (--enroll | --label genuine-light --attempts 10) [--secs 2.5] [--out x.csv] [--png DIR]
 //!
+//! `--store /var/lib/g14d/face --uid 1000` (as root) scores against the installed templates instead of REF.
 //! `--enroll` captures the owner's embeddings for 5 s into REF (so attacks can be scored for a match without
 //! reading the root-only templates). Otherwise every pair with a face gives one CSV row:
 //! label,attempt,pair,t_ms,det,w,cos,diff,sdev,ring,grad,nose,glint,sat,live,us
@@ -27,7 +28,7 @@ fn arg(a: &[String], k: &str) -> Option<String> {
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let models = PathBuf::from(arg(&a, "--models").expect("--models DIR"));
-    let refp = PathBuf::from(arg(&a, "--ref").expect("--ref FILE"));
+    let refp = PathBuf::from(arg(&a, "--ref").unwrap_or_default());
     let label = arg(&a, "--label").unwrap_or_else(|| "x".into());
     let attempts: u32 = arg(&a, "--attempts").map_or(1, |v| v.parse().unwrap());
     let secs: f64 = arg(&a, "--secs").map_or(2.5, |v| v.parse().unwrap());
@@ -64,18 +65,33 @@ fn main() {
         return;
     }
 
-    let raw = std::fs::read(&refp).expect("ref");
-    let refs: Vec<Vec<f32>> = raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect::<Vec<_>>()
-        .as_chunks::<128>()
-        .0
-        .iter()
-        .map(|c| c.to_vec())
-        .collect();
+    // `--store DIR --uid N`: score against the installed templates (root: /var/lib/g14d/face is 0700).
+    let installed = arg(&a, "--store").map(|d| {
+        let uid: u32 = arg(&a, "--uid").expect("--uid N").parse().unwrap();
+        g14d_face::store::Store::open(std::path::Path::new(&d))
+            .and_then(|s| s.models(uid).map_err(std::io::Error::other))
+            .expect("templates")
+            .into_iter()
+            .flat_map(|m| m.embeddings)
+            .collect::<Vec<_>>()
+    });
+    let refs: Vec<Vec<f32>> = if let Some(r) = installed {
+        r
+    } else {
+        std::fs::read(&refp)
+            .expect("--ref FILE or --store DIR --uid N")
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect::<Vec<_>>()
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .map(|c| c.to_vec())
+            .collect()
+    };
+    eprintln!("{} reference embeddings", refs.len());
     let out = arg(&a, "--out").unwrap_or_else(|| "liveness.csv".into());
     let new = !std::path::Path::new(&out).exists();
     let mut csv = std::fs::OpenOptions::new()

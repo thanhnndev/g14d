@@ -9,8 +9,6 @@ use std::time::{Duration, Instant};
 
 pub const W: usize = 640;
 pub const H: usize = 400;
-/// A frame with a mean grey above this was taken with the emitter on.
-pub const LIT_MEAN: u64 = 20;
 
 const fn iowr(nr: u64, size: usize) -> u64 {
     (3 << 30) | ((size as u64) << 16) | ((b'V' as u64) << 8) | nr
@@ -275,6 +273,56 @@ pub struct Pair {
     pub dark: Vec<u8>,
 }
 
+/// Two neighbouring frames form a lit / dark pair when the brighter one's mean grey is at least this much above the
+/// other's, in grey levels and as a share of the brighter mean (both must hold). The emitter lights every other
+/// frame, so this works in the dark (dark frames ≈ 0) and in sunlight, where dark frames are far from black (measured
+/// 2026-12-19: lit 98–111, dark 73–85; indoors lit ≈ 73, dark 0). A fixed "lit if mean > 20" saw every sunlit frame as
+/// lit and never formed a pair.
+pub const PAIR_MIN_GAP: f64 = 4.0;
+pub const PAIR_MIN_RATIO: f64 = 0.08;
+
+/// Whether frames with these mean greys are clearly one lit and one dark.
+pub fn clear_gap(a: f64, b: f64) -> bool {
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    hi - lo >= PAIR_MIN_GAP && hi - lo >= PAIR_MIN_RATIO * hi
+}
+
+/// Mean grey as a float.
+pub fn mean_f(f: &[u8]) -> f64 {
+    f.iter().map(|&v| v as u64).sum::<u64>() as f64 / f.len().max(1) as f64
+}
+
+/// Builds lit / dark pairs from frames in arrival order: two frames in a row (driver sequence numbers one apart, so
+/// none was dropped between them) with a clear brightness gap; the brighter is the lit one. Both are then used up, so
+/// pairs never share a frame. A frame that does not pair with the one before waits for the next.
+#[derive(Default)]
+pub struct Pairer {
+    prev: Option<(Vec<u8>, u32, f64)>,
+}
+
+impl Pairer {
+    pub fn push(&mut self, frame: &[u8], seq: u32) -> Option<Pair> {
+        let m = mean_f(frame);
+        match self.prev.take() {
+            Some((p, ps, pm)) if seq == ps.wrapping_add(1) && clear_gap(pm, m) => Some(if m > pm {
+                Pair {
+                    lit: frame.to_vec(),
+                    dark: p,
+                }
+            } else {
+                Pair {
+                    lit: p,
+                    dark: frame.to_vec(),
+                }
+            }),
+            _ => {
+                self.prev = Some((frame.to_vec(), seq, m));
+                None
+            }
+        }
+    }
+}
+
 /// Lit / dark pairs, in order, until `f` returns false or `deadline` passes. The first frames after opening are
 /// darker (auto exposure); the caller decides whether to use them.
 pub fn pairs(
@@ -282,37 +330,73 @@ pub fn pairs(
     deadline: Instant,
     mut f: impl FnMut(&Pair) -> bool,
 ) -> io::Result<()> {
-    let mut prev: Option<(Vec<u8>, bool)> = None;
+    let mut pairer = Pairer::default();
     let mut buf = vec![0u8; W * H];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Ok(());
         }
-        match cam.next(&mut buf, left) {
-            Ok(_) => {}
+        let seq = match cam.next(&mut buf, left) {
+            Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(()),
             Err(e) => return Err(e),
+        };
+        if let Some(pair) = pairer.push(&buf, seq)
+            && !f(&pair)
+        {
+            return Ok(());
         }
-        let lit = mean(&buf) > LIT_MEAN;
-        match prev.take() {
-            Some((p, plit)) if plit != lit => {
-                let pair = if lit {
-                    Pair {
-                        lit: buf.clone(),
-                        dark: p,
-                    }
-                } else {
-                    Pair {
-                        lit: p,
-                        dark: buf.clone(),
-                    }
-                };
-                if !f(&pair) {
-                    return Ok(());
-                }
-            }
-            _ => prev = Some((buf.clone(), lit)),
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(v: u8) -> Vec<u8> {
+        vec![v; 64]
+    }
+
+    /// Feed (mean, seq) frames; return the (lit mean, dark mean) of each pair.
+    fn run(frames: &[(u8, u32)]) -> Vec<(u8, u8)> {
+        let mut p = Pairer::default();
+        frames
+            .iter()
+            .filter_map(|&(v, s)| p.push(&frame(v), s))
+            .map(|pr| (pr.lit[0], pr.dark[0]))
+            .collect()
+    }
+
+    #[test]
+    fn indoors_and_dark_room() {
+        // lit ≈ 73, dark 0 (indoors), starting on either kind
+        assert_eq!(run(&[(73, 1), (0, 2), (74, 3), (0, 4)]), [(73, 0), (74, 0)]);
+        assert_eq!(run(&[(0, 1), (73, 2), (0, 3), (72, 4)]), [(73, 0), (72, 0)]);
+        // dark room: only the face is lit, the frame mean stays low
+        assert_eq!(run(&[(12, 1), (0, 2), (11, 3), (1, 4)]), [(12, 0), (11, 1)]);
+    }
+
+    #[test]
+    fn sunlight() {
+        // measured 2026-12-19: lit 98–111, dark 73–85; the old fixed threshold (20) paired none of these
+        let f = [(104, 7), (80, 8), (98, 9), (85, 10), (111, 11), (73, 12)];
+        assert_eq!(run(&f), [(104, 80), (98, 85), (111, 73)]);
+    }
+
+    #[test]
+    fn no_pair_without_a_clear_gap_or_across_a_drop() {
+        // two lit frames in a row (a dark one dropped): no pair until the next dark frame
+        assert_eq!(run(&[(100, 1), (103, 2), (78, 3)]), [(103, 78)]);
+        // a sequence gap between the two frames
+        assert_eq!(run(&[(100, 1), (78, 3), (101, 4)]), [(101, 78)]);
+        // flat frames (emitter blocked, camera covered)
+        assert!(run(&[(2, 1), (3, 2), (2, 3), (3, 4)]).is_empty());
+        assert!(run(&[(90, 1), (93, 2), (91, 3)]).is_empty());
+    }
+
+    #[test]
+    fn sequence_wraps() {
+        assert_eq!(run(&[(80, u32::MAX), (0, 0)]), [(80, 0)]);
     }
 }

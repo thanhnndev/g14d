@@ -4,6 +4,7 @@ English | [Tiếng Việt](README.vi.md)
 
 A small native Rust companion for the **ASUS ROG Zephyrus G14 2025 (GA403WM)** on Linux
 (CachyOS, Umbriel compositor, Noctalia shell).
+Made by [thanhnndev](https://github.com/thanhnndev) · [Sponsor on GitHub](https://github.com/sponsors/thanhnndev).
 
 It covers the OEM extras that kept this laptop on Windows **and that asusctl does not cover**:
 
@@ -32,6 +33,8 @@ Status: **alpha, tested on one laptop.** Latest release: [v0.2.1](https://github
 - **Default devices** (General): one switch makes G14 Mic the default input, another puts G14 Camera first in Edge,
   Chrome, Chromium, Brave and Vivaldi, so apps get them without choosing; off brings back the choice from before.
   Other apps pick their own camera ([what each app does](docs/default-devices.md)). Also `g14 defaults`.
+- **About** (General): version, author, source code and a Sponsor button; links open in your browser. Also
+  `g14 about`.
 - **Listen live** (hear yourself through G14 Mic) works only with headphones: through the built-in speakers the mic
   would pick itself up.
 
@@ -149,5 +152,5 @@ If g14d is useful to you, you can support its development:
 
 ## License
 
-MIT. Not affiliated with ASUS, Dolby Laboratories, AMD or Cirrus Logic. Dolby, Dolby Atmos and Dolby Vision are trademarks of
+MIT, © thanhnndev. Not affiliated with ASUS, Dolby Laboratories, AMD or Cirrus Logic. Dolby, Dolby Atmos and Dolby Vision are trademarks of
 Dolby Laboratories.

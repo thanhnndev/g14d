@@ -3,6 +3,7 @@
 # g14d
 
 Ứng dụng Rust native, gọn nhẹ cho **ASUS ROG Zephyrus G14 2025 (GA403WM)** trên Linux (CachyOS, compositor Umbriel, shell Noctalia).
+Tác giả: [thanhnndev](https://github.com/thanhnndev) · [Tài trợ qua GitHub Sponsors](https://github.com/sponsors/thanhnndev).
 
 g14d làm những phần OEM mà Windows có **và asusctl không có**:
 
@@ -32,6 +33,8 @@ Trạng thái: **alpha, mới thử trên một máy.** Bản release mới nh�
   lên đầu danh sách camera của Edge, Chrome, Chromium, Brave và Vivaldi, nên app dùng luôn mà không phải chọn lại; tắt
   đi là trở lại lựa chọn trước đó. App khác tự chọn camera riêng ([từng app làm gì](docs/default-devices.md)). Lệnh:
   `g14 defaults`.
+- **About** (General): phiên bản, tác giả, mã nguồn và nút Sponsor; link mở trong trình duyệt của bạn. Lệnh:
+  `g14 about`.
 - **Listen live** (nghe lại chính mình qua G14 Mic) chỉ chạy khi cắm tai nghe: phát ra loa trong máy thì mic sẽ thu lại
   chính nó (echo).
 
@@ -99,4 +102,4 @@ Nếu g14d có ích cho bạn, bạn có thể ủng hộ dự án:
 
 ## License
 
-MIT. Không liên kết với ASUS, Dolby Laboratories, AMD hay Cirrus Logic.
+MIT, © thanhnndev. Không liên kết với ASUS, Dolby Laboratories, AMD hay Cirrus Logic.

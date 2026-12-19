@@ -29,6 +29,7 @@ use g14d_gui::defaults::{self, DefaultsState, DefaultsWrite};
 use g14d_gui::face::{
     self, FaceCall, FaceReply, FaceState, JobEvent, Settings, Target, TestResult,
 };
+use g14d_gui::links;
 use g14d_gui::mic::{self, MicState, MicWrite};
 
 use dbus::{Asus, Buses, FanCurve, Power, Profile, SpeakerState, Write};
@@ -189,6 +190,9 @@ enum Message {
     SlashRelease,
     ToggleLimits,
     DismissError,
+    /// Open a link of the About section in the browser.
+    OpenLink(&'static str),
+    LinkOpened(Result<(), String>),
     TakeScreenshot,
     Screenshot(window::Screenshot),
     OpenSettings,
@@ -673,6 +677,15 @@ impl App {
             }
             Message::ToggleLimits => self.limits_open = !self.limits_open,
             Message::DismissError => self.error = None,
+            Message::OpenLink(url) => {
+                let conn = self.buses.as_ref().map(|b| b.session.clone());
+                return Task::perform(links::open(conn, url), Message::LinkOpened);
+            }
+            Message::LinkOpened(r) => {
+                if let Err(e) = r {
+                    self.error = Some(e);
+                }
+            }
             Message::OpenSettings => {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).spawn();
@@ -1531,41 +1544,81 @@ fn default_devices(d: Option<&Result<DefaultsState, Unavailable>>) -> Element<'_
     ui::section("Default devices", None, body)
 }
 
+/// One link of the About section: its name as a link button, the address beside it in plain text (readable, and
+/// copyable by hand if it cannot open).
+fn about_link<'a>(name: &'a str, url: &'static str) -> Element<'a, Message> {
+    row![
+        ui::link(name, Message::OpenLink(url)),
+        ui::note(links::shown(url)),
+    ]
+    .spacing(10)
+    .align_y(iced::Center)
+    .into()
+}
+
+/// The app, its author and where to support it.
+fn about(a: Option<&Asus>) -> Element<'_, Message> {
+    let mut c = column![
+        row![
+            text("G14 Settings").size(15).font(ui::BOLD),
+            ui::note(format!("g14d {}", env!("CARGO_PKG_VERSION"))),
+        ]
+        .spacing(10)
+        .align_y(iced::Center),
+        row![
+            text("by").size(13),
+            ui::link(links::AUTHOR, Message::OpenLink(links::PROFILE)),
+        ]
+        .spacing(6)
+        .align_y(iced::Center),
+        about_link("Source code", links::REPOSITORY),
+        about_link("Ko-fi", links::KO_FI),
+    ]
+    .spacing(6);
+    c = c.push(
+        row![
+            ui::primary("Sponsor on GitHub", Message::OpenLink(links::SPONSORS)),
+            ui::note(links::shown(links::SPONSORS)),
+        ]
+        .spacing(12)
+        .align_y(iced::Center),
+    );
+    c = c.push(ui::note(format!(
+        "Free software under the {} license. ASUS controls go through asusd{}; g14d replaces \
+         rog-control-center.",
+        links::LICENSE,
+        a.map_or(String::new(), |a| format!(" {}", a.version)),
+    )));
+    ui::section("About", None, c)
+}
+
 fn general<'a>(
     a: Option<&'a Asus>,
     d: Option<&'a Result<DefaultsState, Unavailable>>,
 ) -> Element<'a, Message> {
     let mut page = Column::new().spacing(12);
     page = page.push(default_devices(d));
-    let Some(a) = a else {
-        return page.push(ui::card(ui::note("Reading asusd…"))).into();
-    };
-    if let Some(s) = a.attr("boot_sound") {
-        page = page.push(ui::section(
-            "Startup",
-            None,
-            toggler(s.value == 1)
-                .label("Boot sound")
-                .text_size(13)
-                .on_toggle(|on| {
-                    Message::Write(
-                        Write::Attr("boot_sound".into(), i32::from(on)),
-                        Reload::Asus,
-                    )
-                }),
-        ));
+    match a {
+        None => page = page.push(ui::card(ui::note("Reading asusd…"))),
+        Some(a) => {
+            if let Some(s) = a.attr("boot_sound") {
+                page = page.push(ui::section(
+                    "Startup",
+                    None,
+                    toggler(s.value == 1)
+                        .label("Boot sound")
+                        .text_size(13)
+                        .on_toggle(|on| {
+                            Message::Write(
+                                Write::Attr("boot_sound".into(), i32::from(on)),
+                                Reload::Asus,
+                            )
+                        }),
+                ));
+            }
+        }
     }
-    page = page.push(ui::section(
-        "About",
-        None,
-        column![
-            text(format!("g14d {}", env!("CARGO_PKG_VERSION"))).size(13),
-            text(format!("asusd {}", a.version)).size(13),
-            ui::note("ASUS controls go through asusd; g14d replaces rog-control-center."),
-        ]
-        .spacing(4),
-    ));
-    page.into()
+    page.push(about(a)).into()
 }
 
 const SWATCHES: [(u8, u8, u8); 8] = [

@@ -13,6 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 const MIN_SCORE: f32 = 0.8;
 /// Smallest face width (pixels of the 640×400 frame) used; smaller means too far.
 const MIN_FACE_W: f32 = 80.0;
+/// A dark frame (emitter off) this bright is lit by the sun; it is then also searched for the face. Indoors and in the
+/// dark, dark frames are near 0 (measured indoors 0–10, sunlight 73–115).
+const SUNLIT_DARK_MEAN: f64 = 40.0;
 pub const ENROLL_FRAMES: u32 = 10;
 const ENROLL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -247,26 +250,36 @@ impl Core {
         let mut result = None;
         let mut err = None;
         let r = camera::pairs(&mut cam, deadline, |p| {
-            match rec.analyse(&p.lit, MIN_SCORE) {
-                Ok(Some(seen))
-                    if seen.face.w >= MIN_FACE_W
-                        && runtime::lit_by_emitter(&p.lit, &p.dark, &seen.face) =>
-                {
-                    if let Some((score, model)) = store::best_match(&models, &seen.embedding) {
-                        best = Some(best.map_or(score, |b: f32| b.max(score)));
-                        if score >= threshold {
-                            result = Some(Outcome::Match { score, model });
-                            return false;
+            // The lit frame first. In sunlight the lit face clips (measured 2026-12-19: 51–83 % of the face box
+            // at ≥ 250) while the dark frame, lit by the sun alone, is well exposed: then try the dark frame too.
+            // Either way the face box must show the emitter's light (lit − dark), so the liveness cue is the same.
+            let frames: &[&[u8]] = if camera::mean_f(&p.dark) >= SUNLIT_DARK_MEAN {
+                &[&p.lit, &p.dark]
+            } else {
+                &[&p.lit]
+            };
+            for frame in frames {
+                match rec.analyse(frame, MIN_SCORE) {
+                    Ok(Some(seen))
+                        if seen.face.w >= MIN_FACE_W
+                            && runtime::lit_by_emitter(&p.lit, &p.dark, &seen.face) =>
+                    {
+                        if let Some((score, model)) = store::best_match(&models, &seen.embedding) {
+                            best = Some(best.map_or(score, |b: f32| b.max(score)));
+                            if score >= threshold {
+                                result = Some(Outcome::Match { score, model });
+                                return false;
+                            }
                         }
                     }
-                    true
-                }
-                Ok(_) => true,
-                Err(e) => {
-                    err = Some(e);
-                    false
+                    Ok(_) => {}
+                    Err(e) => {
+                        err = Some(e);
+                        return false;
+                    }
                 }
             }
+            true
         });
         drop(cam);
         self.done(&mut slot);

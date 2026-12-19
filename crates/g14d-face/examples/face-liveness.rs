@@ -9,7 +9,7 @@
 //! `--store /var/lib/g14d/face --uid 1000` (as root) scores against the installed templates instead of REF.
 //! `--enroll` captures the owner's embeddings for 5 s into REF (so attacks can be scored for a match without
 //! reading the root-only templates). Otherwise every pair with a face gives one CSV row:
-//! label,attempt,pair,t_ms,det,w,cos,diff,sdev,ring,grad,nose,glint,sat,live,us
+//! label,attempt,pair,t_ms,det,w,cos,diff,sdev,ring,grad,nose,glint,sat,live,us,det_d,w_d,cos_d
 use g14d_face::camera::{self, H, W};
 use g14d_face::liveness::Features;
 use g14d_face::runtime::{self, Recognizer};
@@ -102,7 +102,7 @@ fn main() {
     if new {
         writeln!(
             csv,
-            "label,attempt,pair,t_ms,det,w,cos,diff,sdev,ring,grad,nose,glint,sat,live,us"
+            "label,attempt,pair,t_ms,det,w,cos,diff,sdev,ring,grad,nose,glint,sat,live,us,det_d,w_d,cos_d"
         )
         .unwrap();
     }
@@ -131,6 +131,17 @@ fn main() {
                 let tm = Instant::now();
                 let f = Features::measure(&p.lit, &p.dark, &s.face).unwrap_or_default();
                 let us = tm.elapsed().as_secs_f64() * 1e6;
+                // The same detector and embedding on the dark frame (ambient light only): in sunlight the lit face clips.
+                let (det_d, w_d, cos_d) = match rec.analyse(&p.dark, 0.5) {
+                    Ok(Some(d)) => (
+                        d.face.score,
+                        d.face.w,
+                        refs.iter()
+                            .map(|r| sface::cosine(r, &d.embedding))
+                            .fold(-1f32, f32::max),
+                    ),
+                    _ => (0.0, 0.0, -1.0),
+                };
                 let lv = runtime::lit_by_emitter(&p.lit, &p.dark, &s.face);
                 live += lv as u32;
                 let cos = refs
@@ -144,7 +155,7 @@ fn main() {
                 }
                 writeln!(
                     csv,
-                    "{label},{at},{pairs},{:.0},{:.3},{:.0},{cos:.4},{:.2},{:.2},{:.2},{:.4},{:.4},{:.3},{:.4},{},{us:.0}",
+                    "{label},{at},{pairs},{:.0},{:.3},{:.0},{cos:.4},{:.2},{:.2},{:.2},{:.4},{:.4},{:.3},{:.4},{},{us:.0},{det_d:.3},{w_d:.0},{cos_d:.4}",
                     t0.elapsed().as_secs_f64() * 1e3,
                     s.face.score,
                     s.face.w,

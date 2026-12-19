@@ -807,6 +807,49 @@ Still to test on the machine (needs the user): sudo and polkit with the camera c
 with the camera covered, `g14d-faced` stopped (`pkexec systemctl stop g14d-faced.service g14d-face-root.socket
 g14d-face-user.socket`), and a password login at the greeter with the camera covered opening the keyring.
 
+### Bright daylight (2026-12-19)
+
+Reported by the user outdoors: every attempt ended in `no face seen` after ~2.6 s, with or without glasses.
+
+**Cause.** `camera::pairs` called a frame lit when its mean grey was above 20. In sunlight dark frames (emitter off)
+are 73–115 and lit ones 94–143, so every frame was "lit", no pair formed, and nothing was ever detected. A second bug
+hid behind it: `Camera::next` returned the buffer's sequence number after `VIDIOC_QBUF`, which writes it back as 0.
+
+**Fix.** `camera::Pairer`: two frames in a row (driver sequence one apart, so none dropped between them) form a pair
+when the brighter mean is ≥ 4 grey levels and ≥ 8 % above the other; the brighter is lit. Unit tests cover indoors
+(73 / 0), a dark room (12 / 0), sunlight, dropped frames, flat frames (camera covered) and the sequence wrap.
+
+`examples/cam-check`, 2026-12-19 outdoors, user at the camera: before 57 frames, **0 pairs**; after 28 frames,
+**14 pairs**.
+
+**What comes next under the same light** (`examples/face-liveness --store`, as root against the installed templates,
+which were enrolled indoors; attempts of 2.5 s; "match" = what the service would do: detection ≥ 0.8, face ≥ 80 px,
+`lit_by_emitter`, cosine ≥ 0.50):
+
+| Case | Frames with a face | Lit face box clipped (≥ 250) | Liveness cue (lit − dark over the face) | Match, lit frame only | Match, lit or dark frame |
+|---|---|---|---|---|---|
+| Glasses, 10 attempts | 115 (attempt 9: none) | 51 % | mean 91, min 22 (needs 12): all pass | 7 / 10 | 8 / 10 |
+| No glasses, 6 + 6 attempts | 93 + 74 | 71–83 % | mean 99–105, min 63: all pass | 3 / 6 and 3 / 6 | 5 / 6 (second run) |
+
+So in sunlight the lit face is overexposed: detection often scores under 0.8 (no glasses: 33 of 74 lit frames usable,
+74 of 74 dark frames) and the cosine drops (no glasses p50 0.49). The dark frame is lit by the sun alone and well
+exposed. **Change:** when the dark frame is bright (mean ≥ 40; indoors it is 0–10) the service also runs the
+detector and SFace on the dark frame, and takes either match; the face box must still pass `lit_by_emitter` on the
+same pair, so the liveness cue is unchanged. Extra cost: one NPU pass (~9 ms) per pair, only in sunlight and only
+until a match.
+
+Still low: no glasses in sunlight peaks at 0.45–0.64 against the indoor templates. Enrolling a look outdoors (one
+face per look, 7c) is the likely fix; to try with the user.
+
+**Liveness and sunlight.** The genuine liveness cue does not weaken: the emitter still adds 22–125 grey levels over
+the face. Sunlight also lights a printed photo in both frames, but the cue is the *difference* the emitter makes, which
+the sun does not supply; a photo still gets the emitter's light like a face does (the cue was weak against prints
+before, and stays so). Screens show nothing in IR either way. No attack was measured outdoors (the user skipped the
+phone step), so this is reasoning, not a number.
+
+To measure indoors and in the dark with the new pairing (the user, later the same day): `cam-check` and the same
+attempts; then install the package and retry sudo / greetd in sunlight.
+
 ### Not tested yet (keep this list current)
 
 Everything above was run on this one machine by its one user. These cases have **not** been tried:

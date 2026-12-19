@@ -72,14 +72,26 @@ pub fn read(path: &Path) -> io::Result<BTreeMap<String, String>> {
     }
 }
 
+/// Serializes the read-change-write of the state file (speaker, mic and camera all write it).
+static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Set one key of the daemon's state file (read, change, write; serialized, since the speaker and the mic both
 /// write it).
 pub fn set_state(path: &Path, key: &str, value: &str) -> io::Result<()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _g = STATE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut state = read(path).unwrap_or_default();
     state.insert(key.into(), value.into());
     write(path, "written by g14d", &state)
+}
+
+/// Remove one key of the daemon's state file (nothing when it is not there).
+pub fn remove_state(path: &Path, key: &str) -> io::Result<()> {
+    let _g = STATE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut state = read(path).unwrap_or_default();
+    if state.remove(key).is_some() {
+        write(path, "written by g14d", &state)?;
+    }
+    Ok(())
 }
 
 /// Write `key = value` lines atomically (temp file + rename).

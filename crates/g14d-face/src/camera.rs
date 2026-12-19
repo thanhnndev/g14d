@@ -240,6 +240,8 @@ impl Camera {
             ..Default::default()
         };
         ioctl(fd, VIDIOC_DQBUF, &mut b)?;
+        // QBUF writes the buffer back as queued (sequence 0): keep what DQBUF said.
+        let seq = b.sequence;
         let m = &self.bufs[b.index as usize];
         let n = (b.bytesused as usize).min(m.len).min(out.len());
         // SAFETY: the dequeued buffer is ours until QBUF; n is within its mapping.
@@ -248,7 +250,7 @@ impl Camera {
         if n != W * H {
             return Err(io::Error::other(format!("short frame: {n} bytes")));
         }
-        Ok(b.sequence)
+        Ok(seq)
     }
 }
 

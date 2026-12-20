@@ -60,7 +60,9 @@ write. About 65 MB of the RSS is the open NPU context.
 - **The network.** 42 steps in 18 stages (`g14d_npu::ops::cnn`), one dispatch of 2.5 ms p50, 2.8 ms p99, bit-exact
   with the Rust reference on all 18 tensors it leaves in memory; 12,000 dispatches without a hang. The two outermost
   parts stay fp32 on the CPU, 0.95 ms together.
-- **Blur** at 1/8 size, 1.8 ms. Only background pixels are mixed, so the person does not glow into it.
+- **Blur** at 1/8 size. Only background pixels are mixed, so the person does not glow into it. Above 0 % a disc
+  (lens-like) blur and an edge that follows the picture; 1.8 ms at 0 %, 3.8 ms above (720p). See "Blur at every
+  strength" below.
 - **Framing** reads the head from the person mask, so it needs no second network. Against YuNet on 112 recorded frames:
   found in all of them, centre off by 0.2 % of the face width (median), p5 −10 %, p95 +7 %. Cost 0.01 ms plus 1.3 ms
   to cut and scale. The webcam opens at 1080p so that there are pixels to cut from.
@@ -78,6 +80,79 @@ write. About 65 MB of the RSS is the open NPU context.
 - **Without the NPU** the plain picture is shown, or everything is blurred (`g14 camera private on`). The first frames,
   while the NPU opens (~0.2 s), are always blurred whole.
 - **60 fps is not possible**: the webcam's descriptors end at 30 fps in every mode.
+
+### Blur at every strength (2026-12-20)
+
+The owner kept blur at 0 %: above about 50 % the picture "looked smeared". Measured on synthetic frames with
+`examples/blur-quality.rs` (`cargo run --release -p g14d-camera --example blur-quality -- <dir> disc rough time`). A
+drawn room (shelf, window, plant, string lights) and a drawn person with hair strands and no face; the exact alpha is
+known. The frame has webcam noise (luma σ 2.5). The mask is what the network gives: the silhouette at 384×224, soft,
+without strands; with `rough` it is softer and its outline is off by up to 1.5 mask px, wavy. No webcam frames were
+used.
+
+What "smeared" was, three causes:
+
+1. **The kernel.** A Gaussian of σ 8–40 px only washes the room out. At 100 % the shelf and the window are coloured
+   fog. A lens out of focus spreads each point into a disc: shapes stay and grow softer.
+2. **The person's edge.** One mask pixel is 3.3 image pixels, and the mask is soft. Its ramp is a band where the person
+   is mixed with the blurred room, and the stronger the blur, the more that band differs from the picture: cheeks and
+   shoulders melt into the wall. Change of the person 2–12 px inside its edge (rough mask): 6.0 of 255 at 0 %, 8.3 at
+   100 %.
+3. **The steps.** Change of the room from one quarter to the next: 7.5, 5.1, 3.6, 2.9 of 255. Most of the blur came by
+   25 %; above 50 % mainly the smear grew.
+
+Not a cause: the 1/8 grid and its bilinear upsampling. Error against a full-size blur far from the person: 0.6–1.7 of
+255, and no blocks are visible.
+
+Now (`src/blur.rs`):
+
+- **0 % is unchanged, bit for bit**: the same output hash as 0.3.0 on three test scenes, and a unit test holds it.
+- **Above 0 %, a disc follows the same Gaussian.** The disc is up to 56 px in radius at 720p (it scales with the
+  height), done as spans over running sums (2r + 2 reads per pixel). The overall spread is 8, 11.6, 15.9, 21.6 and
+  29.1 px RMS at 0/25/50/75/100 %. The room changes by 4.5, 4.3, 4.3 and 4.4 of 255 per quarter: even steps.
+- **The edge follows the picture**, fading in from 0 % to full at 50 %:
+  - A fast guided filter, with the luma as guide (5×5 at the mask's size, ε 25), moves the mask's edge onto the
+    picture's own edges.
+  - It acts only within 2 mask px of the network's edge. Without that limit, the edge of a shelf 15 px away showed as a
+    faint sharp line.
+  - The ramp is then made 2.5 times steeper. 2 was softer by the numbers; 3 measured slightly better but gave a cut-out
+    look.
+
+| At 100 % | 0.3.0 | now |
+|---|---|---|
+| Shapes of the room kept (contrast at a ~65 px scale, of the input's) | 0.88 | 0.91 |
+| Change of the person 2–12 px inside the edge, rough / network-like mask | 8.3 / 3.7 | 2.2 / 0.8 |
+| Error within 12 px of the edge, head / shoulders (rough mask) | 10.1 / 6.6 | 8.5 / 3.7 |
+| Sharp room left 2–24 px outside the person (rough mask) | 0.014 | 0.013 |
+| Width of the shoulder's edge, 10–90 % (rough mask) | 2.6 px | 0.6 px |
+
+Blur and blend alone, per frame (300 frames on a 5.1 GHz core, load 1–4). CPU is the share of one core at 30 fps:
+
+| | 0.3.0 | now, 0 % | now, 25–100 % |
+|---|---|---|---|
+| 720p p50 / p99 | 1.8–2.0 / 2.0–2.8 ms | 1.8 / 2.0 ms | 3.7–3.8 / 4.1–4.4 ms |
+| 720p CPU | 5.5–6.1 % | 5.6 % | 11.2–11.5 % |
+| 1080p p50 / p99 | 3.7–4.2 / 4.6–6.3 ms | 3.7 / 4.0 ms | 6.4–6.7 / 6.8–7.5 ms |
+| 1080p CPU | 11–13 % | 11 % | 19–20 % |
+
+So the cost is about +2 ms at 720p and +3 ms at 1080p. A rerun under load 8–10 gave the same difference
+(720p: 2.1–2.3 → 4.3–4.8 ms). The two new steps run on AVX2 when the CPU has it; the crate builds for plain x86-64.
+On the NPU or the iGPU it would save at most these 2–3 ms and add a frame copy; not tried.
+
+![Background blur at 0/25/50/75/100 %, 0.3.0 above, now below (synthetic room, rough mask)](images/camera-blur-strengths.jpg)
+
+![The edge at 0/25/50/75/100 %: head and shoulder, 0.3.0 and now (rough mask)](images/camera-blur-edge.jpg)
+
+Limits:
+
+- Only synthetic frames and masks so far. The webcam, the real NPU mask and the mask's lag in motion
+  (`src/mask.rs`) are not checked yet.
+- Fine texture right at the person is helped least. With 2 px stripes next to the edge, sharp stripe left goes from
+  122 to 90 (unit test).
+- The faintest hair strands are lost to the steeper ramp; thicker ones are kept.
+- The guided filter can move the edge by about 2 mask px (7 px). A larger error in the mask stays as it is.
+- The end-to-end table above (27 % CPU, 11.3 ms) was measured with 0.3.0 at 50 %. With this change, add about 2 ms of
+  CPU per frame above 0 %; not re-measured with the camera.
 
 ### Limits
 
@@ -100,7 +175,7 @@ From Microsoft's [developer page](https://learn.microsoft.com/en-us/windows/ai/s
 | Effect | On this laptop under Windows | Needs | Feasible here | Order |
 |---|---|---|---|---|
 | Background blur, standard (Gaussian) | yes | person mask, blur, blend | yes: one small CNN on the NPU | **1** |
-| Background blur, portrait (bokeh-like) | yes (40+ TOPS) | same mask, disc-shaped blur, better edges | yes, same mask; a disc blur costs more than a Gaussian one, so it may want the iGPU | **1b** |
+| Background blur, portrait (bokeh-like) | yes (40+ TOPS) | same mask, disc-shaped blur, better edges | built (2026-12-20): disc blur and guided edge on the CPU, +2 ms at 720p, see section 0 | **1b** |
 | Automatic framing | yes | face box, smoothing, crop and scale | yes: the head is read from the person mask (section 0); YuNet was the first idea | **2** |
 | Portrait light | no: listed as Snapdragon only | face box or mask, a soft light on the luma | a simple version (mask + face-centred light) needs no new model; true relighting needs a normal / depth model | **3** |
 | Eye contact, standard | yes | eye landmarks, gaze redirection network | hard; no permissive, proven model found yet (not searched in depth) | last |

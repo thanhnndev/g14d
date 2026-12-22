@@ -50,10 +50,18 @@ pub struct Swish {
     pub off: i8,
 }
 
+/// What a [`Conv`] can have besides.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct More {
+    pub swish: Option<Swish>,
+    /// Depthwise only: the value of the padding per channel, for inputs that do not store zero as 0.
+    pub fill: Option<Vec<i8>>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     Conv(Conv),
-    Swish(Conv, Swish),
+    With(Conv, More),
     /// `y = (9a + 3b + 3c + d + 8) >> 4`, coordinates clamped.
     Up2,
     /// Every pixel four times.
@@ -61,10 +69,10 @@ pub enum Op {
 }
 
 impl Op {
-    fn conv(&self) -> Option<(&Conv, Option<&Swish>)> {
+    fn conv(&self) -> Option<(&Conv, Option<&More>)> {
         match self {
             Op::Conv(c) => Some((c, None)),
-            Op::Swish(c, s) => Some((c, Some(s))),
+            Op::With(c, m) => Some((c, Some(m))),
             Op::Up2 | Op::Near2 => None,
         }
     }
@@ -102,13 +110,13 @@ pub fn taps(
 }
 
 pub fn conv(c: &Conv, x: &[i8], h: usize, w: usize, to: Shape) -> Vec<i8> {
-    conv_with(c, None, x, h, w, to)
+    conv_with(c, &More::default(), x, h, w, to)
 }
 
-/// [`conv`], with HardSwish if `s` is given.
+/// [`conv`] with HardSwish or filled padding.
 pub fn conv_with(
     c: &Conv,
-    s: Option<&Swish>,
+    more: &More,
     x: &[i8],
     h: usize,
     w: usize,
@@ -118,7 +126,16 @@ pub fn conv_with(
     let cin = x.len() / (h * w);
     let mut y = vec![0i8; co * hw];
     let one = |o: usize, out: &mut [i8]| {
-        let mut acc = vec![c.b[o]; hw];
+        let fill = more.fill.as_ref().map_or(0, |f| f[o] as i32);
+        let all: i32 = match fill {
+            0 => 0,
+            _ => c.w[o * c.k * c.k..][..c.k * c.k]
+                .iter()
+                .map(|w| *w as i32)
+                .sum(),
+        };
+        // Every tap on padding first; what is there replaces it.
+        let mut acc = vec![c.b[o] + all * fill; hw];
         let ins = if c.depthwise { o..o + 1 } else { 0..cin };
         for i in ins {
             let plane = &x[i * h * w..][..h * w];
@@ -132,7 +149,7 @@ pub fn conv_with(
                     if v != 0 {
                         let src = plane[from..].iter().step_by(c.stride);
                         for (a, b) in acc[row + r.start..row + r.end].iter_mut().zip(src) {
-                            *a += v * *b as i32;
+                            *a += v * (*b as i32 - fill);
                         }
                     }
                 },
@@ -142,7 +159,7 @@ pub fn conv_with(
         for (d, a) in out.iter_mut().zip(acc) {
             let v = rshift_round(a as i64, c.pre).clamp(-32768, 32767);
             let v = rshift_round(v * c.m[o] as i64, c.shift);
-            *d = match s {
+            *d = match &more.swish {
                 None => v.clamp(low, 127) as i8,
                 Some(s) => {
                     let (z, t3) = (v.clamp(-32768, 32767), s.t3[o] as i64);
@@ -214,7 +231,7 @@ pub fn forward(shapes: &[Shape], steps: &[Step], x: Vec<i8>) -> Vec<Vec<i8>> {
             Op::Up2 => x.chunks(h * w).flat_map(|p| up2(p, h, w)).collect(),
             Op::Near2 => x.chunks(h * w).flat_map(|p| near2(p, w)).collect(),
             Op::Conv(c) => conv(c, &x, h, w, shapes[k + 1]),
-            Op::Swish(c, s) => conv_with(c, Some(s), &x, h, w, shapes[k + 1]),
+            Op::With(c, m) => conv_with(c, m, &x, h, w, shapes[k + 1]),
         });
     }
     t
@@ -456,12 +473,23 @@ fn diagonal(c: &Conv, oc: usize) -> bool {
         })
 }
 
+fn newer(steps: &[Step]) -> bool {
+    steps
+        .iter()
+        .any(|s| matches!(s.op, Op::With(..) | Op::Near2))
+}
+
 struct Planner<'a> {
     shapes: &'a [Shape],
     steps: &'a [Step],
 }
 
 impl Planner<'_> {
+    /// Whether the newer kernels are used ([`CNN_SWISH_KERNEL_SOURCES`]).
+    fn swish(&self) -> bool {
+        newer(self.steps)
+    }
+
     fn uses(&self, t: usize) -> usize {
         self.steps.iter().filter(|s| s.inputs.contains(&t)).count()
             + usize::from(t == self.steps.len())
@@ -509,10 +537,11 @@ impl Planner<'_> {
             let (kind, pad_top, post, prm) = match &s.op {
                 Op::Up2 => (Kind::Up2, 0, 0, 0),
                 Op::Near2 => (Kind::Near2, 0, 0, 0),
-                Op::Conv(c) | Op::Swish(c, _) => {
+                Op::Conv(c) | Op::With(c, _) => {
                     let [top, left, _, right] = c.pad;
                     let mut post = c.pre | c.shift << 8 | (c.relu as i32) << 16;
-                    if let Op::Swish(_, s) = &s.op {
+                    let more = s.op.conv().and_then(|c| c.1);
+                    if let Some(s) = more.and_then(|m| m.swish.as_ref()) {
                         swish = true;
                         post = c.pre | c.shift << 8 | s.shift << 17 | (s.off as i32) << 24;
                     }
@@ -526,12 +555,14 @@ impl Planner<'_> {
                         (3, 1, false) if left == 1 && right == 1 => {
                             (Kind::Conv3, top, post, ib * ob * 9 + tails)
                         }
-                        (k @ (3 | 5), s @ (1 | 2), true) if s == 1 || left <= 1 => (
-                            Kind::Dw { k, s, left },
-                            top,
-                            post,
-                            ob * (k * k).next_multiple_of(8) + tails,
-                        ),
+                        (k @ (3 | 5), s @ (1 | 2), true) if s == 1 || left <= 1 || self.swish() => {
+                            (
+                                Kind::Dw { k, s, left },
+                                top,
+                                post,
+                                ob * (k * k).next_multiple_of(8) + tails,
+                            )
+                        }
                         _ => return None,
                     }
                 }
@@ -643,9 +674,9 @@ pub fn plan(shapes: &[Shape], steps: &[Step], most: usize) -> Result<Plan, Strin
         s.prm_off = params.len();
         for b in 0..s.nb {
             for c in &s.cores {
-                if let Some((q, swish)) = steps[c.step].op.conv() {
+                if let Some((q, more)) = steps[c.step].op.conv() {
                     let at = params.len();
-                    block_params(c, q, swish, b, &mut params);
+                    block_params(c, q, more, b, &mut params);
                     if params.len() - at != c.prm {
                         return Err(format!("step {}: parameter size", c.step));
                     }
@@ -703,14 +734,12 @@ pub fn plan(shapes: &[Shape], steps: &[Step], most: usize) -> Result<Plan, Strin
         params,
         sizes,
         cols: 1,
-        swish: steps
-            .iter()
-            .any(|s| matches!(s.op, Op::Swish(..) | Op::Near2)),
+        swish: newer(steps),
     })
 }
 
 /// Parameters of block `b` of a convolution, as its kernel reads them.
-fn block_params(c: &Core, q: &Conv, swish: Option<&Swish>, b: usize, out: &mut Vec<u8>) {
+fn block_params(c: &Core, q: &Conv, more: Option<&More>, b: usize, out: &mut Vec<u8>) {
     let (ob, first) = (c.ob, b * c.ob);
     let ci = q.w.len() / q.b.len() / (q.k * q.k);
     let kk = q.k * q.k;
@@ -719,7 +748,12 @@ fn block_params(c: &Core, q: &Conv, swish: Option<&Swish>, b: usize, out: &mut V
             for t in 0..kk {
                 out.extend((g..g + 8).map(|o| q.w[o * kk + t] as u8));
             }
-            out.resize(out.len() + (kk.next_multiple_of(8) - kk) * 8, 0);
+            // The first unused tap holds the padding's values.
+            match more.and_then(|m| m.fill.as_ref()) {
+                Some(f) => out.extend(f[g..g + 8].iter().map(|v| *v as u8)),
+                None => out.extend([0; 8]),
+            }
+            out.resize(out.len() + (kk.next_multiple_of(8) - kk - 1) * 8, 0);
         }
     } else {
         for og in (first..first + ob).step_by(8) {
@@ -738,7 +772,7 @@ fn block_params(c: &Core, q: &Conv, swish: Option<&Swish>, b: usize, out: &mut V
     for g in (first..first + ob).step_by(8) {
         (g..g + 8).for_each(|o| out.extend(q.b[o].to_le_bytes()));
         (g..g + 8).for_each(|o| out.extend(q.m[o].to_le_bytes()));
-        match swish {
+        match more.and_then(|m| m.swish.as_ref()) {
             Some(s) => (g..g + 8).for_each(|o| out.extend(s.t3[o].to_le_bytes())),
             None => out.extend([0; 16]),
         }
@@ -865,6 +899,10 @@ impl Stage {
             Some(r) => {
                 let d = format!("[2, {}, {}]", self.depth, self.res_depth);
                 s += &fifo("f0", "%shim", &format!("%c0, %c{r}"), &d, row);
+            }
+            // A single number is raised to the window plus one; two are taken as they are.
+            None if self.depth > 1 && self.depth == self.cores[0].window() => {
+                s += &fifo("f0", "%shim", "%c0", &format!("[2, {}]", self.depth), row)
             }
             None => s += &fifo("f0", "%shim", "%c0", &format!("{} : i32", self.depth), row),
         }

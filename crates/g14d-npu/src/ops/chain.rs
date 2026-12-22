@@ -45,7 +45,7 @@ pub const CNN_SWISH_KERNEL_SOURCES: &[(&str, &str)] = &[
     ),
     ("cnn_pw.cc", include_str!("../../kernels/cnn_pw.cc")),
     ("cnn_conv3.cc", include_str!("../../kernels/cnn_conv3.cc")),
-    ("cnn_dw.cc", include_str!("../../kernels/cnn_dw.cc")),
+    ("cnn_dw.cc", include_str!("../../kernels/cnn_dw_left2.cc")),
     ("cnn_up2.cc", include_str!("../../kernels/cnn_up2.cc")),
     ("cnn_near2.cc", include_str!("../../kernels/cnn_near2.cc")),
 ];

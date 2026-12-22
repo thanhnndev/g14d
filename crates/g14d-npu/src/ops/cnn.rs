@@ -1255,9 +1255,17 @@ impl Plan {
 
     /// The design, entry `main:run(input, params, output, scratch)`, of the stages in `part`.
     pub fn mlir(&self, part: std::ops::Range<usize>) -> String {
+        self.mlir_cut(part, &[])
+    }
+
+    /// The same with a new entry (`main:run1`, …) from every stage in `cuts` on.
+    fn mlir_cut(&self, part: std::ops::Range<usize>, cuts: &[usize]) -> String {
         let types = self.totals().map(|n| memref(n, "i8"));
         let mut chain = Chain::new();
         for i in part {
+            if cuts.contains(&i) {
+                chain.cut();
+            }
             let name = format!("g{i}");
             let dev = self.stages[i].device(&name, &self.locs, &self.sizes, self.cols);
             chain.stage(&name, "run", &dev, &ARGS, &types);
@@ -1274,8 +1282,29 @@ impl Plan {
         root: &Path,
         tc: Option<&Toolchain>,
     ) -> Result<PathBuf, String> {
+        self.build_text(&self.mlir(part), defs, root, tc)
+    }
+
+    /// The whole network as `cuts.len() + 1` dispatches (`main:run`, `main:run1`, …, [`crate::mlir::sequence`]), a new
+    /// one from every stage in `cuts` on: other users of the NPU get their turn in between.
+    pub fn build_cut(
+        &self,
+        cuts: &[usize],
+        root: &Path,
+        tc: Option<&Toolchain>,
+    ) -> Result<PathBuf, String> {
+        self.build_text(&self.mlir_cut(0..self.stages(), cuts), &[], root, tc)
+    }
+
+    fn build_text(
+        &self,
+        mlir: &str,
+        defs: &[String],
+        root: &Path,
+        tc: Option<&Toolchain>,
+    ) -> Result<PathBuf, String> {
         super::chain::cached_build_with(
-            &self.mlir(part),
+            mlir,
             &self.objects(defs),
             match self.swish {
                 false => CNN_KERNEL_SOURCES,

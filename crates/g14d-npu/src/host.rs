@@ -99,6 +99,31 @@ impl Design {
         }))
     }
 
+    /// [`Self::full_elf`] with several kernels of the file in one context, on the same buffers: [`Self::select`] says
+    /// which the next dispatches run. `priority` is an `AMDXDNA_QOS_*_PRIORITY`, 0 for the default. Feature `xdna` only.
+    pub fn full_elf_entries(elf: &Path, kernels: &[&str], priority: u32) -> Result<Design> {
+        #[cfg(feature = "xdna")]
+        {
+            let d = g14d_xdna::Design::full_elf_entries(elf, kernels, priority)?;
+            Ok(Design(Inner::Xdna(Box::new(d))))
+        }
+        #[cfg(not(feature = "xdna"))]
+        {
+            let _ = (elf, kernels, priority);
+            Err(Error("several kernels need the xdna feature".into()))
+        }
+    }
+
+    /// The kernel the next dispatches run, an index into the ones given to [`Self::full_elf_entries`].
+    pub fn select(&mut self, entry: usize) {
+        match &mut self.0 {
+            #[cfg(feature = "xdna")]
+            Inner::Xdna(d) => d.select(entry),
+            #[cfg(feature = "xrt")]
+            Inner::Xrt(_) => assert_eq!(entry, 0),
+        }
+    }
+
     /// XRT recipe flow (xclbin + control ELF, as AMD's validate archive). XRT only.
     pub fn xclbin_elf(xclbin: &Path, elf: &Path, kernel: &str) -> Result<Design> {
         #[cfg(feature = "xrt")]

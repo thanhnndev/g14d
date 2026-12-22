@@ -37,6 +37,19 @@ pub const CNN_KERNEL_SOURCES: &[(&str, &str)] = &[
     ("cnn_up2.cc", include_str!("../../kernels/cnn_up2.cc")),
 ];
 
+/// The same with HardSwish and nearest ×2: the kernels are those files, compiled against another `cnn_common.h`.
+pub const CNN_SWISH_KERNEL_SOURCES: &[(&str, &str)] = &[
+    (
+        "cnn_common.h",
+        include_str!("../../kernels/cnn_common_swish.h"),
+    ),
+    ("cnn_pw.cc", include_str!("../../kernels/cnn_pw.cc")),
+    ("cnn_conv3.cc", include_str!("../../kernels/cnn_conv3.cc")),
+    ("cnn_dw.cc", include_str!("../../kernels/cnn_dw.cc")),
+    ("cnn_up2.cc", include_str!("../../kernels/cnn_up2.cc")),
+    ("cnn_near2.cc", include_str!("../../kernels/cnn_near2.cc")),
+];
+
 /// aiecc flags for chained designs: each stage switch becomes explicit writes plus a teardown of the previous stage,
 /// instead of a firmware PDI load and reset (SFace 6.96 → 4.67 ms, bit-exact; docs/face-unlock.md).
 pub const RECONFIG_FLAGS: &[&str] = &["--expand-load-pdis", "--reconfig-teardown"];

@@ -16,7 +16,7 @@ It covers the OEM extras that kept this laptop on Windows **and that asusctl doe
 | Face unlock | IR-camera face login for greetd, lock screen, sudo and polkit; detection and recognition on the NPU; password stays as fallback | Working for the owner, one face per look (glasses / no glasses); separate root package `g14d-face` |
 | Display | Per-app colour profiles: switch the factory GameVisual ICC and HDR mode when a matching app is focused | Working on the owner's laptop through Umbriel's IPC (ICC needs HDR off; an HDR switch blanks ~1.2 s); ICCs not yet compared with Windows by eye |
 
-Status: **alpha, tested on one laptop.** Latest release: [v0.3.0](https://github.com/thanhnndev/g14d/releases/tag/v0.3.0). The plan and its order are in [ROADMAP.md](ROADMAP.md).
+Status: **alpha, tested on one laptop.** Latest release: [v0.4.0](https://github.com/thanhnndev/g14d/releases/tag/v0.4.0). The plan and its order are in [ROADMAP.md](ROADMAP.md).
 
 ## The app
 
@@ -34,8 +34,7 @@ Status: **alpha, tested on one laptop.** Latest release: [v0.3.0](https://github
   Chrome, Chromium, Brave and Vivaldi, so apps get them without choosing; off brings back the choice from before.
   Other apps pick their own camera ([what each app does](docs/default-devices.md)). Also `g14 defaults`.
 - **Click to Do** (General): starts the sister app [Click to Do](https://github.com/thanhnndev/click-to-do-linux) (freeze the screen, then
-  copy text, links, QR codes, colours or a region), or shows where to get it. Its text detector runs on g14d's NPU code. The button is newer than v0.3.0:
-  until the next release it needs a build from a checkout.
+  copy text, links, QR codes, colours or a region), or shows where to get it. Its text detector runs on g14d's NPU code.
 - **About** (General): version, author, source code and a Sponsor button; links open in your browser. Also
   `g14 about`.
 - **Listen live** (hear yourself through G14 Mic) works only with headphones: through the built-in speakers the mic

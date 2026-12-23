@@ -15,7 +15,7 @@ g14d làm những phần OEM mà Windows có **và asusctl không có**:
 | Mở khoá bằng khuôn mặt | Đăng nhập bằng camera IR cho greetd, màn hình khoá, sudo và polkit; nhận diện chạy trên NPU; mật khẩu vẫn là dự phòng | Chạy được cho tác giả, mỗi kiểu mặt một mẫu (có kính / không kính); gói root riêng `g14d-face` |
 | Màn hình | Profile màu theo app: đổi ICC factory của GameVisual và chế độ HDR khi app tương ứng được focus | Chạy được trên máy tác giả qua IPC của Umbriel (ICC cần tắt HDR; đổi HDR tối màn hình ~1,2 s); chưa so ICC với Windows bằng mắt |
 
-Trạng thái: **alpha, mới thử trên một máy.** Bản release mới nhất: [v0.3.0](https://github.com/thanhnndev/g14d/releases/tag/v0.3.0). Kế hoạch và thứ tự làm nằm trong [ROADMAP.md](ROADMAP.md).
+Trạng thái: **alpha, mới thử trên một máy.** Bản release mới nhất: [v0.4.0](https://github.com/thanhnndev/g14d/releases/tag/v0.4.0). Kế hoạch và thứ tự làm nằm trong [ROADMAP.md](ROADMAP.md).
 
 ## Ứng dụng
 
@@ -35,7 +35,6 @@ Trạng thái: **alpha, mới thử trên một máy.** Bản release mới nh�
   `g14 defaults`.
 - **Click to Do** (General): mở app anh em [Click to Do](https://github.com/thanhnndev/click-to-do-linux) (đóng băng màn hình rồi lấy chữ,
   link, mã QR, màu hoặc một vùng), hoặc chỉ chỗ tải nếu chưa cài. Bộ tìm chữ của nó chạy bằng phần NPU của g14d.
-  Nút này có sau bản v0.3.0: từ giờ tới bản kế tiếp thì phải tự build từ mã nguồn.
 - **About** (General): phiên bản, tác giả, mã nguồn và nút Sponsor; link mở trong trình duyệt của bạn. Lệnh:
   `g14 about`.
 - **Listen live** (nghe lại chính mình qua G14 Mic) chỉ chạy khi cắm tai nghe: phát ra loa trong máy thì mic sẽ thu lại

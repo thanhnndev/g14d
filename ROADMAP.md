@@ -6,7 +6,7 @@ Legend: ☐ not started · ◐ in progress · ☑ done · ⚠ blocked
 
 ## Status at a glance
 
-Last reviewed 2026-12-19.
+Last reviewed 2026-12-23.
 
 | Area | Done | Next | Blocked on |
 |---|---|---|---|
@@ -18,6 +18,7 @@ Last reviewed 2026-12-19.
 | Daemon / CLI / tray / GUI | `g14d` daemon with the speaker filter-chain and D-Bus API, running as a user service, `g14 speaker get` / `set`, `g14 setup`; one-command install (`install.sh`, release bundle, `g14d-git` PKGBUILD); iced GUI: one-screen dashboard with dialogs, ROG look, drawn with wgpu on the Radeon iGPU (~2 ms a frame); tray and Noctalia plugin | Tray on a desktop without Noctalia; Noctalia from `/usr/share` untested | — |
 | Face login (IR) | Installed as the pacman package `g14d-face`: g14d-faced (root, NPU YuNet + SFace, CPU fallback), `pam_g14face.so`; sudo, polkit, lock screen (logind Unlock) and greetd login with the GNOME keyring sealed in the TPM all work for the owner ([face-unlock.md](docs/face-unlock.md)); GUI page and `g14 face` CLI; **one face per look (glasses / no glasses, 2026-12-14): without glasses p50 0.61–0.67 → 0.84–0.92 with a no-glasses look added, with glasses 0.69–0.80 → 0.70–0.73 (template unchanged); one other person 0.37 and 0.39 against both looks (threshold 0.50)**; package 0.0.1-4 without XRT | Face miss never `PAM_AUTH_ERR`, faillock checked (2026-12-15). Sunlight fixed in code (2026-12-19, not installed): lit/dark pairs by neighbour brightness (0 → 14 pairs in 28 frames outdoors), dark frame also searched when sunlit (match glasses 7 → 8 / 10, no glasses 3 → 5 / 6); indoors (café) 28 pairs in 57 frames, glasses 10 / 10. Still untested: covered camera / stopped service on each path, password at the greeter, lid resume, liveness measurement (spoofs), false accepts with more people | False-accept data: other faces or a dataset download (ask first) |
 | Camera effects | **"G14 Camera": background blur, automatic framing, portrait light at 30 fps, person found on the NPU (2.6 ms a frame, int8 IoU 0.994 to fp32), 11–14 ms added, 27–32 % of one core, 0 % and no NPU context while nobody reads, 0 late mic hops in 5 × 30 s**; D-Bus `Camera`, `g14 camera`, GUI tile and page ([studio-effects.md](docs/studio-effects.md)) | Zoom and Discord by hand; apps that only use the PipeWire camera portal (G14 Camera has no WirePlumber node yet, [default devices](docs/default-devices.md)); power on battery; disc-shaped blur | — |
+| Click to Do (sister app) | Its own Rust app and repository, [click-to-do-linux](https://github.com/thanhnndev/click-to-do-linux), `v1.0.0` (2026-12-23); its text detector uses `g14d-npu` / `g14d-xdna` from a pinned commit; button in Settings → General | g14d release that has the button | — |
 
 Installed for the owner with `./install.sh --build` (user level, `~/.local`): the `g14d` user service with "G14 Speakers"
 as the default sink and "G14 Mic" as the default source, the GUI and the Noctalia plugin. Face unlock is installed
@@ -426,6 +427,9 @@ HDR on, no ICC):
 - ☑ Release `v0.3.0` (2026-12-19): G14 Mic / G14 Camera as the default devices (Settings → General, `g14 defaults`),
   face unlock in sunlight (lit/dark pairs by neighbour brightness), a face miss never counts as a failed password,
   About with the author credit and Sponsors link (`g14 about`). Face users rebuild the package (`packaging/face`).
+- ☑ After `v0.3.0`, on `main`, not released yet: lens-like background blur with cleaner edges; the Click to Do button in
+  Settings → General (2026-12-23). The app stays in its own repository. For it `g14d-npu` got HardSwish, nearest ×2, several
+  columns, several entry points in one context and a context priority; the mic and camera results on the NPU stayed bit-identical.
 - ☐ Check that Noctalia loads plugins from `/usr/share/noctalia/plugins` (the package's location; it reads
   `XDG_DATA_DIRS`, not tested).
 - ☐ The bundle is built on CachyOS (glibc of this machine), so it runs only on current Arch-based systems (it no

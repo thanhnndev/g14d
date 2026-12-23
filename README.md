@@ -33,6 +33,8 @@ Status: **alpha, tested on one laptop.** Latest release: [v0.3.0](https://github
 - **Default devices** (General): one switch makes G14 Mic the default input, another puts G14 Camera first in Edge,
   Chrome, Chromium, Brave and Vivaldi, so apps get them without choosing; off brings back the choice from before.
   Other apps pick their own camera ([what each app does](docs/default-devices.md)). Also `g14 defaults`.
+- **Click to Do** (General): starts the sister app [Click to Do](https://github.com/thanhnndev/click-to-do-linux) (freeze the screen, then
+  copy text, links, QR codes, colours or a region), or shows where to get it. Its text detector runs on g14d's NPU code.
 - **About** (General): version, author, source code and a Sponsor button; links open in your browser. Also
   `g14 about`.
 - **Listen live** (hear yourself through G14 Mic) works only with headphones: through the built-in speakers the mic

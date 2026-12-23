@@ -193,6 +193,7 @@ enum Message {
     /// Open a link of the About section in the browser.
     OpenLink(&'static str),
     LinkOpened(Result<(), String>),
+    ClickToDo,
     TakeScreenshot,
     Screenshot(window::Screenshot),
     OpenSettings,
@@ -686,6 +687,10 @@ impl App {
                     self.error = Some(e);
                 }
             }
+            Message::ClickToDo => match links::start_click_to_do() {
+                Ok(()) => return iced::exit(),
+                Err(e) => self.error = Some(e),
+            },
             Message::OpenSettings => {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).spawn();
@@ -1592,6 +1597,30 @@ fn about(a: Option<&Asus>) -> Element<'_, Message> {
     ui::section("About", None, c)
 }
 
+/// The sister app: a button that starts it, or where to get it.
+fn click_to_do() -> Element<'static, Message> {
+    let action: Element<'_, Message> = if links::click_to_do().is_some() {
+        row![
+            ui::secondary("Freeze the screen", Message::ClickToDo),
+            ui::note("closes this window first"),
+        ]
+        .spacing(12)
+        .align_y(iced::Center)
+        .into()
+    } else {
+        about_link("Get Click to Do", links::CLICK_TO_DO)
+    };
+    ui::section(
+        "Click to Do",
+        None,
+        column![
+            ui::note("Copy text, links, QR codes, colours or a region from anything on the screen. A separate app."),
+            action,
+        ]
+        .spacing(8),
+    )
+}
+
 fn general<'a>(
     a: Option<&'a Asus>,
     d: Option<&'a Result<DefaultsState, Unavailable>>,
@@ -1618,7 +1647,7 @@ fn general<'a>(
             }
         }
     }
-    page.push(about(a)).into()
+    page.push(click_to_do()).push(about(a)).into()
 }
 
 const SWATCHES: [(u8, u8, u8); 8] = [

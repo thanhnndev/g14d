@@ -492,7 +492,15 @@ impl HwCtx {
     /// `CREATE_HWCTX` for a partition of `columns` columns and no CU (what XRT does for a full ELF: the control
     /// code loads its PDIs itself).
     pub fn partition(dev: &Device, columns: u32, max_opc: u32) -> Result<HwCtx> {
-        let qos = sys::amdxdna_qos_info::default(); // XRT sends a zeroed QoS for a default hw_context
+        HwCtx::with_priority(dev, columns, max_opc, 0) // XRT sends a zeroed QoS for a default hw_context
+    }
+
+    /// [`HwCtx::partition`] with an `AMDXDNA_QOS_*_PRIORITY`.
+    pub fn with_priority(dev: &Device, columns: u32, max_opc: u32, priority: u32) -> Result<HwCtx> {
+        let qos = sys::amdxdna_qos_info {
+            priority,
+            ..Default::default()
+        };
         let mut c = sys::amdxdna_drm_create_hwctx {
             qos_p: &qos as *const _ as u64,
             max_opc,
@@ -657,17 +665,61 @@ enum Pack {
 ///   `ninstr` = its size in bytes, then one address per data buffer in [`Design::add_buffer`] order.
 /// - [`Design::full_elf`]: data buffer *i* is kernel argument *i* (patched into the control code).
 pub struct Design {
-    // Drop order: command buffer and data buffers, instruction buffer, PDIs (in `pack`), context, then the device.
-    cmd: Bo,
+    // Drop order: command buffers and data buffers, instruction buffers, PDIs (in `pack`), context, then the device.
+    entries: Vec<Entry>,
+    /// The entry dispatches run.
+    at: usize,
     bufs: Vec<Bo>,
-    instr: Bo,
-    pack: Pack,
     ctx: HwCtx,
     dev: Device,
+    last_state: u32,
+}
+
+/// One kernel of a design.
+struct Entry {
+    cmd: Bo,
+    instr: Bo,
+    pack: Pack,
     /// BO handles passed with each submission: instruction buffer + data buffers.
     arg_handles: Vec<u32>,
     dirty: bool,
-    last_state: u32,
+}
+
+impl Entry {
+    fn new(dev: &Device, instr: Bo, pack: Pack) -> Result<Entry> {
+        Ok(Entry {
+            cmd: Bo::new(dev, CMD_BYTES, BoKind::Cmd)?,
+            arg_handles: vec![instr.handle],
+            instr,
+            pack,
+            dirty: true,
+        })
+    }
+
+    /// PDIs and control code live in DEV buffers (XRT: XRT_BO_FLAGS_CACHEABLE, use pdi / instruction).
+    fn elf(dev: &Device, elf: FullElf) -> Result<Entry> {
+        let mut pdis = Vec::with_capacity(elf.pdis.len());
+        for (_, bytes) in &elf.pdis {
+            let mut b = Bo::new(dev, bytes.len(), BoKind::Dev)?;
+            b.as_mut_slice().copy_from_slice(bytes);
+            b.sync_to_device()?;
+            pdis.push(b);
+        }
+        let packets = match &elf.packets[..] {
+            [] => None,
+            p => {
+                let mut b = Bo::new(dev, p.len(), BoKind::Data)?;
+                b.as_mut_slice().copy_from_slice(p);
+                b.sync_to_device()?;
+                Some(b)
+            }
+        };
+        let instr = Bo::new(dev, elf.ctrl.len(), BoKind::Dev)?;
+        let handle = packets.as_ref().map(|b| b.handle);
+        let mut e = Entry::new(dev, instr, Pack::Elf { elf, pdis, packets })?;
+        e.arg_handles.extend(handle);
+        Ok(e)
+    }
 }
 
 impl Design {
@@ -722,60 +774,62 @@ impl Design {
             .filter(|(_, a)| a.is_buffer && a.name != "instr")
             .map(|(i, _)| i)
             .collect();
-        Design::finish(
-            dev,
-            ctx,
-            instr,
-            Pack::Xclbin {
-                xclbin: x,
-                buf_args,
-            },
-        )
+        let pack = Pack::Xclbin {
+            xclbin: x,
+            buf_args,
+        };
+        let entry = Entry::new(&dev, instr, pack)?;
+        Ok(Design::finish(dev, ctx, vec![entry]))
     }
 
     /// Load a parsed full ELF on `dev` (with its heap, or not shared yet).
     pub fn load_elf(mut dev: Device, elf: FullElf) -> Result<Design> {
         dev.ensure_heap()?;
         let ctx = HwCtx::partition(&dev, elf.partition_columns, 0)?;
-        // PDIs and control code live in DEV buffers (XRT: XRT_BO_FLAGS_CACHEABLE, use pdi / instruction).
-        let mut pdis = Vec::with_capacity(elf.pdis.len());
-        for (_, bytes) in &elf.pdis {
-            let mut b = Bo::new(&dev, bytes.len(), BoKind::Dev)?;
-            b.as_mut_slice().copy_from_slice(bytes);
-            b.sync_to_device()?;
-            pdis.push(b);
-        }
-        let packets = match &elf.packets[..] {
-            [] => None,
-            p => {
-                let mut b = Bo::new(&dev, p.len(), BoKind::Data)?;
-                b.as_mut_slice().copy_from_slice(p);
-                b.sync_to_device()?;
-                Some(b)
-            }
-        };
-        let instr = Bo::new(&dev, elf.ctrl.len(), BoKind::Dev)?;
-        let handle = packets.as_ref().map(|b| b.handle);
-        let pack = Pack::Elf { elf, pdis, packets };
-        let mut d = Design::finish(dev, ctx, instr, pack)?;
-        d.arg_handles.extend(handle);
-        Ok(d)
+        let entry = Entry::elf(&dev, elf)?;
+        Ok(Design::finish(dev, ctx, vec![entry]))
     }
 
-    fn finish(dev: Device, ctx: HwCtx, instr: Bo, pack: Pack) -> Result<Design> {
-        let cmd = Bo::new(&dev, CMD_BYTES, BoKind::Cmd)?;
-        let arg_handles = vec![instr.handle];
-        Ok(Design {
-            cmd,
+    /// Several kernels of a full ELF in one context, on the same data buffers; [`Design::select`] says which the next
+    /// dispatches run. `priority` is an `AMDXDNA_QOS_*_PRIORITY`, 0 for the default.
+    pub fn full_elf_entries(elf: &Path, kernels: &[&str], priority: u32) -> Result<Design> {
+        let raw = std::fs::read(elf).map_err(|e| Error::msg(format!("{}: {e}", elf.display())))?;
+        let mut parsed = Vec::with_capacity(kernels.len());
+        for k in kernels {
+            parsed.push(
+                FullElf::parse(&raw, k)
+                    .map_err(|e| Error::msg(format!("{}: {e}", elf.display())))?,
+            );
+        }
+        let columns = parsed
+            .first()
+            .ok_or_else(|| Error::msg("no kernel given"))?
+            .partition_columns;
+        let mut dev = Device::shared()?;
+        dev.ensure_heap()?;
+        let ctx = HwCtx::with_priority(&dev, columns, 0, priority)?;
+        let entries = parsed
+            .into_iter()
+            .map(|e| Entry::elf(&dev, e))
+            .collect::<Result<_>>()?;
+        Ok(Design::finish(dev, ctx, entries))
+    }
+
+    /// The kernel the next dispatches run (an index into the ones given to [`Design::full_elf_entries`]).
+    pub fn select(&mut self, entry: usize) {
+        assert!(entry < self.entries.len());
+        self.at = entry;
+    }
+
+    fn finish(dev: Device, ctx: HwCtx, entries: Vec<Entry>) -> Design {
+        Design {
+            entries,
+            at: 0,
             bufs: Vec::new(),
-            instr,
-            pack,
             ctx,
             dev,
-            arg_handles,
-            dirty: true,
             last_state: 0,
-        })
+        }
     }
 
     pub fn device(&self) -> &Device {
@@ -784,7 +838,7 @@ impl Design {
 
     /// Add the next data buffer (argument order). Returns its index.
     pub fn add_buffer(&mut self, len: usize) -> Result<usize> {
-        if let Pack::Xclbin { xclbin, buf_args } = &self.pack
+        if let Pack::Xclbin { xclbin, buf_args } = &self.entries[0].pack
             && self.bufs.len() == buf_args.len()
         {
             return Err(Error::msg(format!(
@@ -794,9 +848,11 @@ impl Design {
             )));
         }
         let b = Bo::new(&self.dev, len, BoKind::Data)?;
-        self.arg_handles.push(b.handle);
+        for e in &mut self.entries {
+            e.arg_handles.push(b.handle);
+            e.dirty = true;
+        }
         self.bufs.push(b);
-        self.dirty = true;
         Ok(self.bufs.len() - 1)
     }
     pub fn buffer(&self, i: usize) -> &[u8] {
@@ -809,17 +865,14 @@ impl Design {
     /// The command packet words as they will be submitted (header with state NEW).
     pub fn packet(&self) -> Vec<u32> {
         let bufs: Vec<u64> = self.bufs.iter().map(|b| b.xdna_addr).collect();
-        match &self.pack {
-            Pack::Xclbin { xclbin, buf_args } => start_cu_packet(
-                xclbin,
-                buf_args,
-                self.instr.xdna_addr,
-                self.instr.len,
-                &bufs,
-            ),
+        let e = &self.entries[self.at];
+        match &e.pack {
+            Pack::Xclbin { xclbin, buf_args } => {
+                start_cu_packet(xclbin, buf_args, e.instr.xdna_addr, e.instr.len, &bufs)
+            }
             Pack::Elf { .. } => npu_elf_packet(
-                self.instr.xdna_addr,
-                self.instr.len,
+                e.instr.xdna_addr,
+                e.instr.len,
                 bufs.first().copied().unwrap_or(0),
             ),
         }
@@ -827,11 +880,12 @@ impl Design {
 
     /// Full ELF: copy the control code, patch PDI and buffer addresses (as XRT's `symbol_patcher`), sync it.
     fn patch_ctrl(&mut self) -> Result<()> {
-        let Pack::Elf { elf, pdis, packets } = &self.pack else {
+        let e = &mut self.entries[self.at];
+        let Pack::Elf { elf, pdis, packets } = &e.pack else {
             return Ok(());
         };
         let addrs: Vec<u64> = self.bufs.iter().map(|b| b.xdna_addr).collect();
-        let code = self.instr.as_mut_slice();
+        let code = e.instr.as_mut_slice();
         code.copy_from_slice(&elf.ctrl);
         let shim48 = |code: &mut [u8], offset: usize, a: u64| {
             if offset + 12 > code.len() || !offset.is_multiple_of(4) {
@@ -873,21 +927,22 @@ impl Design {
                 }
             }
         }
-        self.instr.sync_to_device()
+        e.instr.sync_to_device()
     }
 
     fn prepare(&mut self) -> Result<()> {
-        if !self.dirty {
+        if !self.entries[self.at].dirty {
             return Ok(());
         }
         self.patch_ctrl()?;
         let p = self.packet();
-        let dst = self.cmd.as_mut_slice();
+        let e = &mut self.entries[self.at];
+        let dst = e.cmd.as_mut_slice();
         dst.fill(0);
         for (i, w) in p.iter().enumerate() {
             dst[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
-        self.dirty = false;
+        e.dirty = false;
         Ok(())
     }
 
@@ -933,12 +988,13 @@ impl Design {
     fn exec(&mut self, timeout_ms: u32) -> Result<()> {
         self.prepare()?;
         // Reset the state field: the driver wrote the last state into the header.
-        let hdr = self.cmd.ptr as *mut u32;
+        let e = &self.entries[self.at];
+        let hdr = e.cmd.ptr as *mut u32;
         unsafe {
             let h = hdr.read_volatile();
             hdr.write_volatile((h & !0xf) | ert::NEW);
         }
-        let seq = self.ctx.submit(&self.cmd, &self.arg_handles)?;
+        let seq = self.ctx.submit(&e.cmd, &e.arg_handles)?;
         if !self.ctx.wait(seq, timeout_ms)? {
             return Err(Error::msg(format!(
                 "dispatch timed out after {timeout_ms} ms"

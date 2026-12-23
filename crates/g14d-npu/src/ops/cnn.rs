@@ -1,5 +1,5 @@
 //! Int8 CNNs on the NPU: a plain list of convolutions (1×1, 3×3, depthwise 3×3 / 5×5 at stride 1 or 2) and bilinear
-//! ×2 steps, with skips and residuals, planned as a [`super::chain`] design.
+//! or nearest ×2 steps, with skips and residuals, planned as a [`super::chain`] design. Activations: ReLU, HardSwish.
 //!
 //! * Tensors in DDR are `[H][C/8][WP][8]`, WP = W rounded up to 8. Columns ≥ W hold unspecified values.
 //! * A **stage** is one device of one column: up to 4 steps in a row, one core each. Rows stream from core to core, so
@@ -9,10 +9,12 @@
 //! * A step whose weights or rows do not fit a core runs in `nb` channel blocks, its input read once per block.
 //! * Concatenated inputs lie next to each other in DDR, row by row, so a concatenation costs nothing.
 //!
-//! [`conv`] and [`up2`] are the integer reference the kernels match bit for bit (CHW layout).
+//! * [`Plan::wide`] runs the network on several inputs at once, one per column.
+//!
+//! [`conv`], [`up2`] and [`near2`] are the integer reference the kernels match bit for bit (CHW layout).
 
 use super::cache::Object;
-use super::chain::{CNN_KERNEL_SOURCES, rshift_round};
+use super::chain::{CNN_KERNEL_SOURCES, CNN_SWISH_KERNEL_SOURCES, rshift_round};
 use crate::mlir::{Chain, bd, contiguous, core_attrs, memref};
 use crate::toolchain::Toolchain;
 use std::collections::BTreeMap;
@@ -38,11 +40,42 @@ pub struct Conv {
     pub relu: bool,
 }
 
+/// HardSwish in place of the last step of a [`Conv`]: `z = sat16((v·m + 2^(shift−1)) >> shift)`,
+/// `g = max(min(z, t3) + t3, 0)`, `y = sat8((z·g + 2^(shift2−1)) >> shift2 + off)`. The convolution's `relu` is unused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Swish {
+    /// Three, in z's scale, per output channel.
+    pub t3: Vec<i16>,
+    pub shift: i32,
+    pub off: i8,
+}
+
+/// What a [`Conv`] can have besides.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct More {
+    pub swish: Option<Swish>,
+    /// Depthwise only: the value of the padding per channel, for inputs that do not store zero as 0.
+    pub fill: Option<Vec<i8>>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     Conv(Conv),
+    With(Conv, More),
     /// `y = (9a + 3b + 3c + d + 8) >> 4`, coordinates clamped.
     Up2,
+    /// Every pixel four times.
+    Near2,
+}
+
+impl Op {
+    fn conv(&self) -> Option<(&Conv, Option<&More>)> {
+        match self {
+            Op::Conv(c) => Some((c, None)),
+            Op::With(c, m) => Some((c, Some(m))),
+            Op::Up2 | Op::Near2 => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,12 +109,33 @@ pub fn taps(
     }
 }
 
-pub fn conv(c: &Conv, x: &[i8], h: usize, w: usize, (co, ho, wo): Shape) -> Vec<i8> {
+pub fn conv(c: &Conv, x: &[i8], h: usize, w: usize, to: Shape) -> Vec<i8> {
+    conv_with(c, &More::default(), x, h, w, to)
+}
+
+/// [`conv`] with HardSwish or filled padding.
+pub fn conv_with(
+    c: &Conv,
+    more: &More,
+    x: &[i8],
+    h: usize,
+    w: usize,
+    (co, ho, wo): Shape,
+) -> Vec<i8> {
     let hw = ho * wo;
     let cin = x.len() / (h * w);
     let mut y = vec![0i8; co * hw];
     let one = |o: usize, out: &mut [i8]| {
-        let mut acc = vec![c.b[o]; hw];
+        let fill = more.fill.as_ref().map_or(0, |f| f[o] as i32);
+        let all: i32 = match fill {
+            0 => 0,
+            _ => c.w[o * c.k * c.k..][..c.k * c.k]
+                .iter()
+                .map(|w| *w as i32)
+                .sum(),
+        };
+        // Every tap on padding first; what is there replaces it.
+        let mut acc = vec![c.b[o] + all * fill; hw];
         let ins = if c.depthwise { o..o + 1 } else { 0..cin };
         for i in ins {
             let plane = &x[i * h * w..][..h * w];
@@ -95,7 +149,7 @@ pub fn conv(c: &Conv, x: &[i8], h: usize, w: usize, (co, ho, wo): Shape) -> Vec<
                     if v != 0 {
                         let src = plane[from..].iter().step_by(c.stride);
                         for (a, b) in acc[row + r.start..row + r.end].iter_mut().zip(src) {
-                            *a += v * *b as i32;
+                            *a += v * (*b as i32 - fill);
                         }
                     }
                 },
@@ -104,7 +158,16 @@ pub fn conv(c: &Conv, x: &[i8], h: usize, w: usize, (co, ho, wo): Shape) -> Vec<
         let low = if c.relu { 0 } else { -128 };
         for (d, a) in out.iter_mut().zip(acc) {
             let v = rshift_round(a as i64, c.pre).clamp(-32768, 32767);
-            *d = rshift_round(v * c.m[o] as i64, c.shift).clamp(low, 127) as i8;
+            let v = rshift_round(v * c.m[o] as i64, c.shift);
+            *d = match &more.swish {
+                None => v.clamp(low, 127) as i8,
+                Some(s) => {
+                    let (z, t3) = (v.clamp(-32768, 32767), s.t3[o] as i64);
+                    let g = (z.min(t3) + t3).max(0);
+                    let y = rshift_round(z * g + ((s.off as i64) << s.shift), s.shift);
+                    y.clamp(-128, 127) as i8
+                }
+            };
         }
     };
     let per = co.div_ceil(8);
@@ -144,6 +207,15 @@ pub fn up2(p: &[i8], h: usize, w: usize) -> Vec<i8> {
     y
 }
 
+pub fn near2(p: &[i8], w: usize) -> Vec<i8> {
+    p.chunks(w)
+        .flat_map(|r| {
+            let row: Vec<i8> = r.iter().flat_map(|&v| [v, v]).collect();
+            [row.clone(), row].concat()
+        })
+        .collect()
+}
+
 /// Concatenate tensors along the channels.
 pub fn cat<T: Copy>(inputs: &[usize], t: &[Vec<T>]) -> Vec<T> {
     inputs.iter().flat_map(|&i| t[i].iter().copied()).collect()
@@ -157,7 +229,9 @@ pub fn forward(shapes: &[Shape], steps: &[Step], x: Vec<i8>) -> Vec<Vec<i8>> {
         let (_, h, w) = shapes[s.inputs[0]];
         t.push(match &s.op {
             Op::Up2 => x.chunks(h * w).flat_map(|p| up2(p, h, w)).collect(),
+            Op::Near2 => x.chunks(h * w).flat_map(|p| near2(p, w)).collect(),
             Op::Conv(c) => conv(c, &x, h, w, shapes[k + 1]),
+            Op::With(c, m) => conv_with(c, m, &x, h, w, shapes[k + 1]),
         });
     }
     t
@@ -216,6 +290,7 @@ enum Kind {
         left: usize,
     },
     Up2,
+    Near2,
 }
 
 /// One step on its core.
@@ -235,12 +310,13 @@ struct Core {
     post: i32,
     /// Parameter bytes of one block.
     prm: usize,
+    swish: bool,
 }
 
 impl Core {
     fn window(&self) -> usize {
         match self.kind {
-            Kind::Pw { .. } => 1,
+            Kind::Pw { .. } | Kind::Near2 => 1,
             Kind::Conv3 => 3,
             Kind::Dw { k, .. } => k,
             Kind::Up2 => 2,
@@ -290,6 +366,17 @@ impl Core {
                 "cnn_up2.cc",
                 d(&[("W", w), ("WP", wpi), ("WPO", wpo), ("CB", ob)]),
             ),
+            Kind::Near2 => (
+                format!("cnn_near_{wpi}_{wpo}_{ob}"),
+                "cnn_near2.cc",
+                d(&[("WP", wpi), ("WPO", wpo), ("CB", ob)]),
+            ),
+        };
+        let sym = if self.swish {
+            defs.push("-DCNN_SWISH".into());
+            sym + "_s"
+        } else {
+            sym
         };
         defs.push(format!("-DCNN_SYMBOL={sym}"));
         (sym, src, defs)
@@ -301,6 +388,7 @@ impl Core {
         (0..self.ho)
             .map(|y| match self.kind {
                 Kind::Pw { .. } => (y, y + 1, vec![0], vec![]),
+                Kind::Near2 => (y / 2, y / 2 + 1, vec![0], vec![]),
                 Kind::Up2 => {
                     let near = y / 2;
                     let far = if y % 2 == 0 {
@@ -367,8 +455,11 @@ pub struct Plan {
     stages: Vec<Stage>,
     locs: BTreeMap<usize, Loc>,
     pub params: Vec<u8>,
-    /// Bytes of the four buffers.
+    /// Bytes of the four buffers, of one column.
     pub sizes: [usize; 4],
+    /// Columns: inputs worked on at the same time.
+    pub cols: usize,
+    swish: bool,
 }
 
 fn diagonal(c: &Conv, oc: usize) -> bool {
@@ -382,12 +473,23 @@ fn diagonal(c: &Conv, oc: usize) -> bool {
         })
 }
 
+fn newer(steps: &[Step]) -> bool {
+    steps
+        .iter()
+        .any(|s| matches!(s.op, Op::With(..) | Op::Near2))
+}
+
 struct Planner<'a> {
     shapes: &'a [Shape],
     steps: &'a [Step],
 }
 
 impl Planner<'_> {
+    /// Whether the newer kernels are used ([`CNN_SWISH_KERNEL_SOURCES`]).
+    fn swish(&self) -> bool {
+        newer(self.steps)
+    }
+
     fn uses(&self, t: usize) -> usize {
         self.steps.iter().filter(|s| s.inputs.contains(&t)).count()
             + usize::from(t == self.steps.len())
@@ -404,10 +506,7 @@ impl Planner<'_> {
             if i > a && (s.inputs[0] != i || self.uses(i) != 1) {
                 return None;
             }
-            let channelwise = match &s.op {
-                Op::Up2 => true,
-                Op::Conv(c) => c.depthwise,
-            };
+            let channelwise = s.op.conv().is_none_or(|(c, _)| c.depthwise);
             if nb > 1 && i > a && !channelwise {
                 return None;
             }
@@ -419,8 +518,8 @@ impl Planner<'_> {
             let mut res = false;
             if i > a && s.inputs.len() > 1 {
                 let first = &self.steps[a].inputs;
-                match &s.op {
-                    Op::Conv(c)
+                match s.op.conv() {
+                    Some((c, _))
                         if c.k == 1
                             && s.inputs.len() == 2
                             && first.len() == 1
@@ -434,11 +533,18 @@ impl Planner<'_> {
                 }
             }
             let tails = ob * 8;
+            let mut swish = false;
             let (kind, pad_top, post, prm) = match &s.op {
                 Op::Up2 => (Kind::Up2, 0, 0, 0),
-                Op::Conv(c) => {
+                Op::Near2 => (Kind::Near2, 0, 0, 0),
+                Op::Conv(c) | Op::With(c, _) => {
                     let [top, left, _, right] = c.pad;
-                    let post = c.pre | c.shift << 8 | (c.relu as i32) << 16;
+                    let mut post = c.pre | c.shift << 8 | (c.relu as i32) << 16;
+                    let more = s.op.conv().and_then(|c| c.1);
+                    if let Some(s) = more.and_then(|m| m.swish.as_ref()) {
+                        swish = true;
+                        post = c.pre | c.shift << 8 | s.shift << 17 | (s.off as i32) << 24;
+                    }
                     match (c.k, c.stride, c.depthwise) {
                         (1, 1, false) => (
                             Kind::Pw { res },
@@ -449,12 +555,14 @@ impl Planner<'_> {
                         (3, 1, false) if left == 1 && right == 1 => {
                             (Kind::Conv3, top, post, ib * ob * 9 + tails)
                         }
-                        (k @ (3 | 5), s @ (1 | 2), true) if s == 1 || left <= 1 => (
-                            Kind::Dw { k, s, left },
-                            top,
-                            post,
-                            ob * (k * k).next_multiple_of(8) + tails,
-                        ),
+                        (k @ (3 | 5), s @ (1 | 2), true) if s == 1 || left <= 1 || self.swish() => {
+                            (
+                                Kind::Dw { k, s, left },
+                                top,
+                                post,
+                                ob * (k * k).next_multiple_of(8) + tails,
+                            )
+                        }
                         _ => return None,
                     }
                 }
@@ -471,6 +579,7 @@ impl Planner<'_> {
                 pad_top,
                 post,
                 prm,
+                swish,
             });
         }
         // Rows the first core must have read before the residual's core can start, plus two to keep it streaming.
@@ -565,9 +674,9 @@ pub fn plan(shapes: &[Shape], steps: &[Step], most: usize) -> Result<Plan, Strin
         s.prm_off = params.len();
         for b in 0..s.nb {
             for c in &s.cores {
-                if let Op::Conv(q) = &steps[c.step].op {
+                if let Some((q, more)) = steps[c.step].op.conv() {
                     let at = params.len();
-                    block_params(c, q, b, &mut params);
+                    block_params(c, q, more, b, &mut params);
                     if params.len() - at != c.prm {
                         return Err(format!("step {}: parameter size", c.step));
                     }
@@ -624,11 +733,13 @@ pub fn plan(shapes: &[Shape], steps: &[Step], most: usize) -> Result<Plan, Strin
         locs,
         params,
         sizes,
+        cols: 1,
+        swish: newer(steps),
     })
 }
 
 /// Parameters of block `b` of a convolution, as its kernel reads them.
-fn block_params(c: &Core, q: &Conv, b: usize, out: &mut Vec<u8>) {
+fn block_params(c: &Core, q: &Conv, more: Option<&More>, b: usize, out: &mut Vec<u8>) {
     let (ob, first) = (c.ob, b * c.ob);
     let ci = q.w.len() / q.b.len() / (q.k * q.k);
     let kk = q.k * q.k;
@@ -637,7 +748,12 @@ fn block_params(c: &Core, q: &Conv, b: usize, out: &mut Vec<u8>) {
             for t in 0..kk {
                 out.extend((g..g + 8).map(|o| q.w[o * kk + t] as u8));
             }
-            out.resize(out.len() + (kk.next_multiple_of(8) - kk) * 8, 0);
+            // The first unused tap holds the padding's values.
+            match more.and_then(|m| m.fill.as_ref()) {
+                Some(f) => out.extend(f[g..g + 8].iter().map(|v| *v as u8)),
+                None => out.extend([0; 8]),
+            }
+            out.resize(out.len() + (kk.next_multiple_of(8) - kk - 1) * 8, 0);
         }
     } else {
         for og in (first..first + ob).step_by(8) {
@@ -656,7 +772,10 @@ fn block_params(c: &Core, q: &Conv, b: usize, out: &mut Vec<u8>) {
     for g in (first..first + ob).step_by(8) {
         (g..g + 8).for_each(|o| out.extend(q.b[o].to_le_bytes()));
         (g..g + 8).for_each(|o| out.extend(q.m[o].to_le_bytes()));
-        out.extend([0; 16]);
+        match more.and_then(|m| m.swish.as_ref()) {
+            Some(s) => (g..g + 8).for_each(|o| out.extend(s.t3[o].to_le_bytes())),
+            None => out.extend([0; 16]),
+        }
     }
     if c.res() {
         for g in (first..first + ob).step_by(8) {
@@ -668,18 +787,106 @@ fn block_params(c: &Core, q: &Conv, b: usize, out: &mut Vec<u8>) {
 
 type Dims = ([usize; 4], [usize; 4]);
 
+fn target(cols: usize) -> String {
+    match cols {
+        8 => "npu2".into(),
+        n => format!("npu2_{n}col"),
+    }
+}
+
+/// Bytes of the four buffers for all columns.
+fn total(sizes: &[usize; 4], cols: usize) -> [usize; 4] {
+    std::array::from_fn(|i| if i == PRM { sizes[i] } else { sizes[i] * cols })
+}
+
+/// Tiles, cores, tasks and FIFOs with `own` added to their names. Kernels and arguments keep theirs, and so does what
+/// is named inside a core.
+fn rename(text: &str, own: &str) -> String {
+    if own.is_empty() {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() * 5 / 4);
+    let mut rest = text;
+    while let Some(i) = rest.find(['%', '@']) {
+        let name = &rest[i + 1..];
+        let n = name
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(name.len());
+        let (head, name) = (&rest[..i + 1 + n], &name[..n]);
+        out += head;
+        let digits = |p: &str| {
+            name.strip_prefix(p)
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let ours = match &rest[i..i + 1] {
+            "@" => name == "p" || digits("p") || digits("f"),
+            _ => name == "shim" || name == "mem" || digits("c") || digits("t") || digits("run"),
+        };
+        if ours {
+            out += own;
+        }
+        rest = &rest[i + 1 + n..];
+    }
+    out + rest
+}
+
 impl Stage {
     fn prm(&self) -> usize {
         self.cores.iter().map(|c| c.prm).sum()
     }
 
-    fn device(&self, name: &str, locs: &BTreeMap<usize, Loc>, sizes: &[usize; 4]) -> String {
+    /// The device of this stage: `cols` columns doing the same with an input, output and scratch space each.
+    fn device(
+        &self,
+        name: &str,
+        locs: &BTreeMap<usize, Loc>,
+        sizes: &[usize; 4],
+        cols: usize,
+    ) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "  aie.device({}) @{name} {{", target(cols));
+        let total = total(sizes, cols);
+        let args: Vec<String> = ARGS
+            .iter()
+            .zip(&total)
+            .map(|(a, n)| format!("{a}: {}", memref(*n, "i8")))
+            .collect();
+        let mut declared = Vec::new();
+        let (mut start, mut wait, mut free) = (String::new(), String::new(), String::new());
+        for col in 0..cols {
+            // Names of the other columns end in their number.
+            let own = if col == 0 {
+                String::new()
+            } else {
+                format!("_k{col}")
+            };
+            let (tiles, run) = self.column(col, locs, sizes, &total, &mut declared);
+            s += &rename(&tiles, &own);
+            start += &rename(&run[0], &own);
+            wait += &rename(&run[1], &own);
+            free += &rename(&run[2], &own);
+        }
+        let _ = writeln!(s, "    aie.runtime_sequence @run({}) {{", args.join(", "));
+        s + &start + &wait + &free + "    }\n  }\n"
+    }
+
+    /// One column: its tiles, FIFOs and cores, and the runtime sequence's parts (start, wait, free).
+    fn column(
+        &self,
+        col: usize,
+        locs: &BTreeMap<usize, Loc>,
+        sizes: &[usize; 4],
+        total: &[usize; 4],
+        declared: &mut Vec<String>,
+    ) -> (String, [String; 3]) {
         let mut s = String::new();
         let n = self.cores.len();
-        let _ = writeln!(s, "  aie.device(npu2_1col) @{name} {{");
-        s += "    %shim = aie.tile(0, 0)\n    %mem = aie.tile(0, 1)\n";
+        let _ = writeln!(
+            s,
+            "    %shim = aie.tile({col}, 0)\n    %mem = aie.tile({col}, 1)"
+        );
         for j in 0..n {
-            let _ = writeln!(s, "    %c{j} = aie.tile(0, {})", j + 2);
+            let _ = writeln!(s, "    %c{j} = aie.tile({col}, {})", j + 2);
         }
         let fifo = |name: &str, from: &str, to: &str, depth: &str, bytes: usize| {
             format!(
@@ -692,6 +899,10 @@ impl Stage {
             Some(r) => {
                 let d = format!("[2, {}, {}]", self.depth, self.res_depth);
                 s += &fifo("f0", "%shim", &format!("%c0, %c{r}"), &d, row);
+            }
+            // A single number is raised to the window plus one; two are taken as they are.
+            None if self.depth > 1 && self.depth == self.cores[0].window() => {
+                s += &fifo("f0", "%shim", "%c0", &format!("[2, {}]", self.depth), row)
             }
             None => s += &fifo("f0", "%shim", "%c0", &format!("{} : i32", self.depth), row),
         }
@@ -743,18 +954,12 @@ impl Stage {
                 offs.join(", ")
             );
         }
-        let mut declared = Vec::new();
         for (j, c) in self.cores.iter().enumerate() {
-            s += &self.core(j, c, &mut declared);
+            s += &self.core(j, c, declared);
         }
 
         // Runtime sequence.
-        let args: Vec<String> = ARGS
-            .iter()
-            .zip(sizes)
-            .map(|(a, n)| format!("{a}: {}", memref(*n, "i8")))
-            .collect();
-        let _ = writeln!(s, "    aie.runtime_sequence @run({}) {{", args.join(", "));
+        let mut run = String::new();
         let mut task = |k: usize, fifo: &str, buf: usize, off: usize, d: Dims, token: bool| {
             let mut a = Vec::new();
             if token {
@@ -763,17 +968,23 @@ impl Stage {
             if d.0[0] > 1 {
                 a.push(format!("repeat_count = {} : i32", d.0[0] - 1));
             }
+            // The parameters are there once.
+            let off = if buf == PRM {
+                off
+            } else {
+                off + col * sizes[buf]
+            };
             let _ = writeln!(
-                s,
+                run,
                 "      %t{k} = aiex.dma_configure_task_for @{fifo} {{\n        {}\n        aie.end\n      }} {{{}}}\n      aiex.dma_start_task(%t{k})",
-                bd(ARGS[buf], sizes[buf], off, d),
+                bd(ARGS[buf], total[buf], off, d),
                 a.join(", ")
             );
         };
         let first = &self.cores[0];
         let src = locs[&self.src[0]];
         // Channel blocks step through the input, unless the first step reads all of it for each block.
-        let step = if matches!(first.kind, Kind::Dw { .. } | Kind::Up2) {
+        let step = if matches!(first.kind, Kind::Dw { .. } | Kind::Up2 | Kind::Near2) {
             row
         } else {
             0
@@ -816,12 +1027,12 @@ impl Stage {
             rows(self.nb, last.ho, out, dst.stride, out, wp(last.wo) * 8),
             true,
         );
-        s += "      aiex.dma_await_task(%t2)\n      aiex.dma_free_task(%t0)\n";
+        let mut free = "      aiex.dma_free_task(%t0)\n".to_string();
         if !with.is_empty() {
-            s += "      aiex.dma_free_task(%t1)\n";
+            free += "      aiex.dma_free_task(%t1)\n";
         }
-        s += "      aiex.dma_free_task(%t2)\n    }\n  }\n";
-        s
+        free += "      aiex.dma_free_task(%t2)\n";
+        (s, [run, "      aiex.dma_await_task(%t2)\n".into(), free])
     }
 
     fn core(&self, j: usize, c: &Core, declared: &mut Vec<String>) -> String {
@@ -836,6 +1047,7 @@ impl Stage {
             Kind::Conv3 => 3,
             Kind::Dw { .. } => 5,
             Kind::Up2 => 2,
+            Kind::Near2 => 1,
         };
         let pw = matches!(c.kind, Kind::Pw { .. });
         let mut types = vec![in_t.clone(); ptrs];
@@ -849,7 +1061,7 @@ impl Stage {
         types.push(out_t.clone());
         let ints = match c.kind {
             Kind::Pw { .. } => 1,
-            Kind::Up2 => 0,
+            Kind::Up2 | Kind::Near2 => 0,
             _ => 3,
         };
         types.extend(vec!["i32".to_string(); ints]);
@@ -933,7 +1145,7 @@ impl Stage {
                     j + 1
                 );
                 args.push(format!("%o{x}"));
-                if c.kind != Kind::Up2 {
+                if !matches!(c.kind, Kind::Up2 | Kind::Near2) {
                     args.push("%sh".into());
                 }
                 args.extend(ints.iter().map(|i| format!("%i{i}")));
@@ -1008,6 +1220,19 @@ impl Plan {
         v
     }
 
+    /// The network on `cols` inputs at once, one per column (up to 8). Input, output and scratch buffers are `cols` times
+    /// [`Plan::sizes`], one after the other; the parameters are there once.
+    pub fn wide(mut self, cols: usize) -> Plan {
+        assert!((1..=8).contains(&cols));
+        self.cols = cols;
+        self
+    }
+
+    /// Bytes of the four buffers for all columns.
+    pub fn totals(&self) -> [usize; 4] {
+        total(&self.sizes, self.cols)
+    }
+
     pub fn stages(&self) -> usize {
         self.stages.len()
     }
@@ -1030,15 +1255,23 @@ impl Plan {
 
     /// The design, entry `main:run(input, params, output, scratch)`, of the stages in `part`.
     pub fn mlir(&self, part: std::ops::Range<usize>) -> String {
-        let types = self.sizes.map(|n| memref(n, "i8"));
+        self.mlir_cut(part, &[])
+    }
+
+    /// The same with a new entry (`main:run1`, …) from every stage in `cuts` on.
+    fn mlir_cut(&self, part: std::ops::Range<usize>, cuts: &[usize]) -> String {
+        let types = self.totals().map(|n| memref(n, "i8"));
         let mut chain = Chain::new();
         for i in part {
+            if cuts.contains(&i) {
+                chain.cut();
+            }
             let name = format!("g{i}");
-            let dev = self.stages[i].device(&name, &self.locs, &self.sizes);
+            let dev = self.stages[i].device(&name, &self.locs, &self.sizes, self.cols);
             chain.stage(&name, "run", &dev, &ARGS, &types);
         }
         let params: Vec<(&str, String)> = ARGS.iter().copied().zip(types).collect();
-        chain.module("main", "npu2_1col", &params)
+        chain.module("main", &target(self.cols), &params)
     }
 
     /// Build (with `tc`) or find the design in the cache: the path of its ELF.
@@ -1049,10 +1282,34 @@ impl Plan {
         root: &Path,
         tc: Option<&Toolchain>,
     ) -> Result<PathBuf, String> {
+        self.build_text(&self.mlir(part), defs, root, tc)
+    }
+
+    /// The whole network as `cuts.len() + 1` dispatches (`main:run`, `main:run1`, …, [`crate::mlir::sequence`]), a new
+    /// one from every stage in `cuts` on: other users of the NPU get their turn in between.
+    pub fn build_cut(
+        &self,
+        cuts: &[usize],
+        root: &Path,
+        tc: Option<&Toolchain>,
+    ) -> Result<PathBuf, String> {
+        self.build_text(&self.mlir_cut(0..self.stages(), cuts), &[], root, tc)
+    }
+
+    fn build_text(
+        &self,
+        mlir: &str,
+        defs: &[String],
+        root: &Path,
+        tc: Option<&Toolchain>,
+    ) -> Result<PathBuf, String> {
         super::chain::cached_build_with(
-            &self.mlir(part),
+            mlir,
             &self.objects(defs),
-            CNN_KERNEL_SOURCES,
+            match self.swish {
+                false => CNN_KERNEL_SOURCES,
+                true => CNN_SWISH_KERNEL_SOURCES,
+            },
             FLAGS,
             root,
             tc,

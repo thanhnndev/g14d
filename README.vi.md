@@ -33,6 +33,8 @@ Trạng thái: **alpha, mới thử trên một máy.** Bản release mới nh�
   lên đầu danh sách camera của Edge, Chrome, Chromium, Brave và Vivaldi, nên app dùng luôn mà không phải chọn lại; tắt
   đi là trở lại lựa chọn trước đó. App khác tự chọn camera riêng ([từng app làm gì](docs/default-devices.md)). Lệnh:
   `g14 defaults`.
+- **Click to Do** (General): mở app anh em [Click to Do](https://github.com/thanhnndev/click-to-do-linux) (đóng băng màn hình rồi lấy chữ,
+  link, mã QR, màu hoặc một vùng), hoặc chỉ chỗ tải nếu chưa cài. Bộ tìm chữ của nó chạy bằng phần NPU của g14d.
 - **About** (General): phiên bản, tác giả, mã nguồn và nút Sponsor; link mở trong trình duyệt của bạn. Lệnh:
   `g14 about`.
 - **Listen live** (nghe lại chính mình qua G14 Mic) chỉ chạy khi cắm tai nghe: phát ra loa trong máy thì mic sẽ thu lại

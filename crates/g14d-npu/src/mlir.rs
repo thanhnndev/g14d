@@ -53,6 +53,16 @@ pub fn core_attrs(attrs: &[(&str, i64)]) -> String {
 pub struct Chain {
     devices: String,
     runs: String,
+    /// Sequences closed by [`Chain::cut`].
+    before: Vec<String>,
+}
+
+/// Name of the `i`th sequence of a [`Chain`].
+pub fn sequence(i: usize) -> String {
+    match i {
+        0 => "run".into(),
+        _ => format!("run{i}"),
+    }
 }
 
 impl Default for Chain {
@@ -66,6 +76,7 @@ impl Chain {
         Chain {
             devices: String::new(),
             runs: String::new(),
+            before: Vec::new(),
         }
     }
     /// Add a stage: `device` is the full `aie.device(...) @name { ... }` text (with a runtime sequence `@seq`),
@@ -82,14 +93,24 @@ impl Chain {
             types.join(", ")
         );
     }
+    /// What follows is a sequence of its own: the pipeline is several dispatches, `<entry>:run`, `<entry>:run1`, …, so
+    /// that others can use the NPU in between.
+    pub fn cut(&mut self) {
+        self.before.push(std::mem::take(&mut self.runs));
+    }
     /// The module, entry `<entry>:run(params...)`. `params` are `(ssa name, memref type)`.
     pub fn module(&self, entry: &str, target: &str, params: &[(&str, String)]) -> String {
         let p: Vec<String> = params.iter().map(|(n, t)| format!("{n}: {t}")).collect();
+        let p = p.join(", ");
+        let runs: String = (self.before.iter().chain([&self.runs]).enumerate())
+            .map(|(i, r)| {
+                let name = sequence(i);
+                format!("    aie.runtime_sequence @{name}({p}) {{\n{r}    }}\n")
+            })
+            .collect();
         format!(
-            "module {{\n{}  aie.device({target}) @{entry} {{\n    aie.runtime_sequence @run({}) {{\n{}    }}\n  }}\n}}\n",
-            self.devices,
-            p.join(", "),
-            self.runs
+            "module {{\n{}  aie.device({target}) @{entry} {{\n{runs}  }}\n}}\n",
+            self.devices
         )
     }
 }
